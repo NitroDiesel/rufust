@@ -20,7 +20,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  PACKAGE_VERSION: 1.2.1
+  PACKAGE_VERSION: 1.2.2
 
 jobs:
   debian:
@@ -428,7 +428,13 @@ jobs:
           capability set. It is an independent port and is not produced,
           endorsed, or supported by the upstream Rufus project.
 
-          New in 1.2.1: an ordinary USB flash drive is no longer flagged as
+          New in 1.2.2: Windows hardening. Rufust loads DLLs from System32
+          only, needs no Visual C++ runtime, rechecks the target disk before
+          every write, and never erases the drive it runs from. A
+          settings.conf beside rufust.exe makes a portable copy, and local
+          account names may contain dots again.
+
+          Since 1.2.1: an ordinary USB flash drive is no longer flagged as
           unusual. The device warning appears only for unusual targets, such
           as an internal disk, an external hard disk or SSD, or a read-only
           drive, and names the reason.
