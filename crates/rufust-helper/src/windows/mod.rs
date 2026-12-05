@@ -890,7 +890,9 @@ fn write_freedos_media(
             write: &mut write,
         };
         let kind = engine::install_freedos(&mut io, start, locale, &mut |line| report.log(line))?;
-        lock.flush()?;
+        // Flushing the dismounted volume handle fails with "device not
+        // ready"; the writes bypass the cache, so flush the disk instead.
+        disk.flush()?;
         report.stage(ProgressStage::Verifying, "Reading FreeDOS back");
         engine::verify_freedos(&mut io, locale)?;
         kind
