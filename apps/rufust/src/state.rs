@@ -1519,7 +1519,13 @@ mod tests {
         assert_eq!(format.extended_label.as_deref(), Some("My stick"));
         assert_eq!(format.label, "MY STICK");
 
-        // The pass choice is only sent with the test itself.
+        // The pass choice is only sent with the test itself. Where neither the
+        // backend nor this host has a bad-block tester (Fedora CI has no
+        // badblocks), treat the tool as installed so the request is built.
+        st.capabilities.set(
+            Capability::BadBlocksCheck,
+            rufust_core::capability::CapabilityState::Available,
+        );
         st.bad_block_passes = BadBlockPasses::FourSlc;
         assert_eq!(request(&st).1, None);
         st.check_bad_blocks = true;
