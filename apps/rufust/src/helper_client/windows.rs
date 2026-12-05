@@ -408,6 +408,7 @@ mod tests {
                     quick_format: true,
                 },
                 bad_blocks,
+                freedos: None,
             },
             action_name: "test".into(),
         })

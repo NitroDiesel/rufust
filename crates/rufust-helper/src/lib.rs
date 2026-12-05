@@ -99,6 +99,15 @@ pub enum HelperError {
     MissingTool(String),
 }
 
+impl From<rufust_boot::BootError> for HelperError {
+    fn from(error: rufust_boot::BootError) -> Self {
+        match error {
+            rufust_boot::BootError::Io(error) => Self::Io(error),
+            other => Self::Operation(other.to_string()),
+        }
+    }
+}
+
 /// Inspect virtual capacity in an unprivileged desktop process.
 ///
 /// This preview is advisory: a read-only descriptor does not prevent another
@@ -1117,7 +1126,20 @@ pub fn execute(
                 }
             }
         }
-        HelperOperation::FormatMedia { format, bad_blocks } => {
+        HelperOperation::FormatMedia {
+            format,
+            bad_blocks,
+            freedos,
+        } => {
+            let locale = freedos
+                .as_ref()
+                .map(|options| options.locale())
+                .transpose()?;
+            if locale.is_some() {
+                if let Some(identity) = observed.as_ref() {
+                    engine::require_dos_sectors(identity.logical_sector_size)?;
+                }
+            }
             if *bad_blocks && !options.dry_run {
                 run_badblocks(target_node, &options.cancel)?;
             }
@@ -1130,6 +1152,28 @@ pub fn execute(
                 cancel: &options.cancel,
             };
             run_partition_format(target_node, format, &mut format_context)?;
+            if let Some(locale) = &locale {
+                emit(
+                    &mut sink,
+                    progress(
+                        request.job_id,
+                        ProgressStage::InstallingBootloader,
+                        step,
+                        Some(stages_total),
+                        Some("Installing FreeDOS".into()),
+                    ),
+                );
+                if !options.dry_run {
+                    let target = exclusive.as_ref().ok_or_else(|| {
+                        HelperError::Operation("exclusive target handle was not available".into())
+                    })?;
+                    let job_id = request.job_id;
+                    install_freedos_raw(target, locale, &mut |line| {
+                        emit(&mut sink, HelperEvent::Log { job_id, line });
+                    })?;
+                    reread_partition_table(target_node, &options.cancel)?;
+                }
+            }
             emit(
                 &mut sink,
                 progress(
@@ -1425,6 +1469,59 @@ fn wait_for_first_partition(
         "partition {} did not appear",
         partition.display()
     )))
+}
+
+/// FreeDOS on the partition parted and mkfs.fat just made, through the
+/// locked whole-disk descriptor: boot record, files, Rufus MBR, read-back.
+#[cfg(target_os = "linux")]
+fn install_freedos_raw(
+    target: &File,
+    locale: &rufust_boot::dos_locale::DosLocale,
+    log: &mut dyn FnMut(String),
+) -> Result<(), HelperError> {
+    use std::os::unix::fs::FileExt as _;
+    // mkfs wrote through the partition node; drop this node's stale pages.
+    target.sync_all()?;
+    drop_page_cache(target)?;
+    let mut sector = [0u8; 512];
+    target.read_exact_at(&mut sector, 0)?;
+    let (start, length) = rufust_boot::freedos::first_partition(&sector)
+        .ok_or_else(|| HelperError::Operation("the new partition table has no partition".into()))?;
+    let base = u64::from(start) * 512;
+    let size = u64::from(length) * 512;
+    let mut read = |offset: u64, buffer: &mut [u8]| target.read_exact_at(buffer, base + offset);
+    let mut write = |offset: u64, bytes: &[u8]| target.write_all_at(bytes, base + offset);
+    let mut volume = engine::VolumeAt {
+        size,
+        read: &mut read,
+        write: &mut write,
+    };
+    let kind = engine::install_freedos(&mut volume, start, locale, log)?;
+    engine::patch_freedos_mbr(&mut sector, kind)?;
+    target.write_all_at(&sector, 0)?;
+    log("Using the Rufus MBR".into());
+    target.sync_all()?;
+    drop_page_cache(target)?;
+    let mut read = |offset: u64, buffer: &mut [u8]| target.read_exact_at(buffer, base + offset);
+    let mut refuse = |_: u64, _: &[u8]| Err(io::Error::other("verification does not write"));
+    engine::verify_freedos(
+        &mut engine::VolumeAt {
+            size,
+            read: &mut read,
+            write: &mut refuse,
+        },
+        locale,
+    )
+}
+
+/// Drop clean cached pages so the next reads come from the device.
+#[cfg(target_os = "linux")]
+fn drop_page_cache(file: &File) -> Result<(), HelperError> {
+    let status = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status).into());
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -1915,6 +2012,7 @@ pub fn sample_dry_request(target_node: PathBuf) -> HelperRequest {
                 quick_format: true,
             },
             bad_blocks: false,
+            freedos: None,
         },
         action_name: "Format device".into(),
     }
@@ -2019,6 +2117,7 @@ mod tests {
                     quick_format: true,
                 },
                 bad_blocks: false,
+                freedos: None,
             },
             action_name: "Format device".into(),
         }
@@ -2523,6 +2622,83 @@ mod tests {
 
         let _ = std::fs::remove_file(source_path);
         let _ = std::fs::remove_file(target_path);
+    }
+
+    /// The native helper's FreeDOS step on a disk image: dosfstools makes
+    /// the FAT16 or FAT32 volume behind an MBR, the helper adds FreeDOS, and
+    /// `fsck.fat` checks the result independently.
+    #[test]
+    #[ignore = "needs dosfstools (mkfs.fat, fsck.fat)"]
+    fn helper_installs_freedos_on_a_formatted_partition() {
+        use std::os::unix::fs::FileExt as _;
+
+        let mkfs = find_tool(tools::MKFS_FAT).expect("mkfs.fat");
+        let fsck = ["/usr/sbin/fsck.fat", "/usr/bin/fsck.fat", "/sbin/fsck.fat"]
+            .into_iter()
+            .find(|path| Path::new(path).exists())
+            .expect("fsck.fat");
+        let dir =
+            std::env::temp_dir().join(format!("rufust-helper-freedos-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        let locale = rufust_boot::dos_locale::DosLocale::new("fr", 858).expect("locale");
+        for (bits, kind) in [("16", 0x0e), ("32", 0x0c)] {
+            let image = dir.join(format!("fat{bits}.img"));
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&image)
+                .expect("image");
+            let sectors: u32 = 128 * 2048; // 128 MiB
+            file.set_len(u64::from(sectors) * 512).expect("size");
+            // What parted's mkpart leaves: one Linux partition from 1 MiB.
+            let mut mbr = [0u8; 512];
+            mbr[0x1c2] = 0x83;
+            mbr[0x1c6..0x1ca].copy_from_slice(&2048u32.to_le_bytes());
+            mbr[0x1ca..0x1ce].copy_from_slice(&(sectors - 2048).to_le_bytes());
+            mbr[0x1fe] = 0x55;
+            mbr[0x1ff] = 0xaa;
+            file.write_all_at(&mbr, 0).expect("MBR");
+            let status = Command::new(mkfs)
+                .args(["-F", bits, "-n", "FREEDOS", "--offset", "2048"])
+                .arg(&image)
+                .arg(((sectors - 2048) / 2).to_string())
+                .status()
+                .expect("run mkfs.fat");
+            assert!(status.success());
+
+            let mut lines = Vec::new();
+            install_freedos_raw(&file, &locale, &mut |line| lines.push(line))
+                .unwrap_or_else(|error| panic!("FAT{bits}: {error}"));
+            assert!(lines
+                .iter()
+                .any(|line| line.contains(&format!("FAT{bits}"))));
+
+            let mut sector = [0u8; 512];
+            file.read_exact_at(&mut sector, 0).expect("read MBR");
+            assert_eq!(&sector[..440], rufust_boot::freedos::MBR_RUFUS);
+            assert_eq!((sector[0x1be], sector[0x1c2]), (0x80, kind));
+
+            // fsck.fat has no offset option: check a copy of the partition.
+            let partition = dir.join(format!("fat{bits}.part"));
+            let mut data = vec![0u8; ((sectors - 2048) as usize) * 512];
+            file.read_exact_at(&mut data, 2048 * 512)
+                .expect("read partition");
+            std::fs::write(&partition, &data).expect("write partition copy");
+            let output = Command::new(fsck)
+                .args(["-n", "-v"])
+                .arg(&partition)
+                .output()
+                .expect("run fsck.fat");
+            assert!(
+                output.status.success(),
+                "fsck.fat FAT{bits}:\n{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     pub(super) fn anonymous_fixture(payload: &[u8]) -> File {

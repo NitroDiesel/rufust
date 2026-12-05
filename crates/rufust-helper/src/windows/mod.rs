@@ -47,6 +47,7 @@ use crate::engine::{
 use crate::windows_media::{self as winmedia, Span};
 use crate::{check_cancel, emit, fat32, hex_lower, EventSink, ExecutionOptions, HelperError};
 use disk::{AlignedBuffer, Disk, PartitionSpec, VolumeLock, GPT_BASIC_DATA};
+use rufust_boot::dos_locale::DosLocale;
 
 pub use pipe::serve_pipe;
 
@@ -368,8 +369,25 @@ pub fn execute(
                 &mut report,
             )?;
         }
-        HelperOperation::FormatMedia { format, bad_blocks } => {
+        HelperOperation::FormatMedia {
+            format,
+            bad_blocks,
+            freedos: None,
+        } => {
             format_media(&target, format, *bad_blocks, &mut report)?;
+        }
+        HelperOperation::FormatMedia {
+            format,
+            bad_blocks,
+            freedos: Some(options),
+        } => {
+            write_freedos_media(
+                &target,
+                format,
+                *bad_blocks,
+                &options.locale()?,
+                &mut report,
+            )?;
         }
         HelperOperation::CaptureImage { .. } => {
             return Err(HelperError::Operation(
@@ -806,6 +824,86 @@ fn format_media(
     })?;
     let letter = disk::hide_volume(&volume);
     format_filesystem(&disk, &volume, span, format, target, report)?;
+    disk::show_volume(&volume, letter);
+    Ok(())
+}
+
+/// FreeDOS media as upstream makes it: one active FAT16/FAT32 partition on
+/// MBR, the FreeDOS boot record and files written through the locked,
+/// dismounted volume, then the Rufus MBR.
+fn write_freedos_media(
+    target: &Target<'_>,
+    format: &FormatSpec,
+    bad_blocks: bool,
+    locale: &DosLocale,
+    report: &mut Reporter<'_>,
+) -> Result<(), HelperError> {
+    engine::require_dos_sectors(target.identity.logical_sector_size)?;
+    let (locks, disk) = target.open(report)?;
+    if bad_blocks {
+        test_bad_blocks(&disk, target.cancel, report)?;
+    }
+    check_cancel(target.cancel)?;
+    report.stage(ProgressStage::Partitioning, "MBR");
+    let span = data_span(disk.size, target.sector(), PartitionScheme::Mbr)?;
+    disk::create_layout(
+        &disk,
+        PartitionScheme::Mbr,
+        &[partition(span, mbr_type(format.filesystem), "", 0, true)],
+    )?;
+    drop(locks);
+    let volume = disk::wait_for_volume(&disk, span.offset, target.cancel)?;
+    let letter = disk::hide_volume(&volume);
+    format_filesystem(&disk, &volume, span, format, target, report)?;
+    check_cancel(target.cancel)?;
+
+    report.stage(ProgressStage::InstallingBootloader, "Installing FreeDOS");
+    let start = boot_record_start(span.offset, target.sector())?;
+    let kind = {
+        // Locked and dismounted: Windows rereads the file system afterwards
+        // instead of trusting what it cached before the files were added.
+        let lock = VolumeLock::acquire(&volume)?;
+        disk.confirm()?;
+        let mut read_staging = AlignedBuffer::new(MIB as usize);
+        let mut write_staging = AlignedBuffer::new(MIB as usize);
+        let lock_ref = &lock;
+        let mut read = |offset: u64, buffer: &mut [u8]| -> io::Result<()> {
+            for (index, chunk) in buffer.chunks_mut(MIB as usize).enumerate() {
+                let aligned = &mut read_staging.as_mut_slice()[..chunk.len()];
+                lock_ref.read_at(offset + (index as u64) * MIB, aligned)?;
+                chunk.copy_from_slice(aligned);
+            }
+            Ok(())
+        };
+        let mut write = |offset: u64, bytes: &[u8]| -> io::Result<()> {
+            disk.confirm().map_err(io::Error::other)?;
+            for (index, chunk) in bytes.chunks(MIB as usize).enumerate() {
+                let aligned = &mut write_staging.as_mut_slice()[..chunk.len()];
+                aligned.copy_from_slice(chunk);
+                lock_ref.write_at(offset + (index as u64) * MIB, aligned)?;
+            }
+            Ok(())
+        };
+        let mut io = engine::VolumeAt {
+            size: span.size,
+            read: &mut read,
+            write: &mut write,
+        };
+        let kind = engine::install_freedos(&mut io, start, locale, &mut |line| report.log(line))?;
+        lock.flush()?;
+        report.stage(ProgressStage::Verifying, "Reading FreeDOS back");
+        engine::verify_freedos(&mut io, locale)?;
+        kind
+    };
+
+    let mut first = AlignedBuffer::new(target.sector() as usize);
+    disk.read_at(0, first.as_mut_slice())?;
+    engine::patch_freedos_mbr(first.as_mut_slice(), kind)?;
+    disk.confirm()?;
+    disk.write_at(0, first.as_slice())?;
+    disk.flush()?;
+    report.log("Using the Rufus MBR");
+    disk.rescan();
     disk::show_volume(&volume, letter);
     Ok(())
 }

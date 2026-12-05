@@ -10,6 +10,9 @@ use std::fs::File;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use rufust_boot::dos_locale::DosLocale;
+use rufust_boot::fat::{DosTimestamp, FatKind, VolumeIo};
+use rufust_boot::freedos;
 use rufust_core::device::{BlockDevice, DeviceRisk};
 use rufust_core::plan::BootMode;
 use rufust_helper_protocol::{FormatSpec, HelperEvent, WindowsCustomization};
@@ -287,6 +290,90 @@ pub(crate) fn verify_hash(
 pub(crate) fn boot_record_start(data_offset: u64, sector: u64) -> Result<u32, HelperError> {
     u32::try_from(data_offset / sector)
         .map_err(|_| HelperError::Operation("partition start is beyond MBR reach".into()))
+}
+
+/// One partition reached through an engine's own raw access to the disk.
+/// Offsets are relative to the partition and never pass its end.
+pub(crate) struct VolumeAt<'a> {
+    pub(crate) size: u64,
+    pub(crate) read: &'a mut dyn FnMut(u64, &mut [u8]) -> std::io::Result<()>,
+    pub(crate) write: &'a mut dyn FnMut(u64, &[u8]) -> std::io::Result<()>,
+}
+
+impl VolumeAt<'_> {
+    fn check(&self, offset: u64, length: usize) -> std::io::Result<()> {
+        if offset
+            .checked_add(length as u64)
+            .is_none_or(|end| end > self.size)
+        {
+            return Err(std::io::Error::other(
+                "access beyond the end of the partition",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl VolumeIo for VolumeAt<'_> {
+    fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+        self.check(offset, buffer.len())?;
+        (self.read)(offset, buffer)
+    }
+
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
+        self.check(offset, bytes.len())?;
+        (self.write)(offset, bytes)
+    }
+}
+
+/// DOS media keeps only 512-byte sectors.
+pub(crate) fn require_dos_sectors(sector_size: u32) -> Result<(), HelperError> {
+    if sector_size != 512 {
+        return Err(HelperError::Operation(
+            "FreeDOS needs a drive with 512-byte sectors".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Install the FreeDOS boot record and files on a new FAT volume that starts
+/// at sector `partition_start`, as upstream `WritePBR` and `ExtractFreeDOS`
+/// do, and return the FAT type the volume came out as.
+pub(crate) fn install_freedos(
+    volume: &mut VolumeAt<'_>,
+    partition_start: u32,
+    locale: &DosLocale,
+    log: &mut dyn FnMut(String),
+) -> Result<FatKind, HelperError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let stamp = DosTimestamp::from_unix(i64::try_from(now).unwrap_or(0));
+    let installed = freedos::install(volume, partition_start, locale, stamp)?;
+    log(format!(
+        "Using the FreeDOS {} partition boot record",
+        installed.kind.as_str()
+    ));
+    log(format!(
+        "Wrote {} FreeDOS files ({} bytes)",
+        installed.files, installed.bytes
+    ));
+    log(format!("Will use DOS {}", locale.describe()));
+    Ok(installed.kind)
+}
+
+/// Read the boot record and every FreeDOS file back from the device.
+pub(crate) fn verify_freedos(
+    volume: &mut VolumeAt<'_>,
+    locale: &DosLocale,
+) -> Result<(), HelperError> {
+    Ok(freedos::verify(volume, locale)?)
+}
+
+/// Upstream's Rufus MBR with the first partition active and typed for
+/// `kind`, keeping the partition table.
+pub(crate) fn patch_freedos_mbr(sector: &mut [u8], kind: FatKind) -> Result<(), HelperError> {
+    Ok(freedos::patch_mbr(sector, kind)?)
 }
 
 /// Windows installer media as planned before anything is written.
