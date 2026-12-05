@@ -39,7 +39,8 @@ Completed product work includes:
   daemon as the desktop user, so the AppImage needs nothing installed; the
   native helper remains the fallback where udisks2 is not running;
 - Windows installer media from Windows ISOs (detected by contents) in the
-  upstream layout: NTFS/exFAT plus the signed UEFI:NTFS partition, or FAT32,
+  upstream layout: NTFS/exFAT plus the signed UEFI:NTFS partition, or FAT32
+  (splitting an `install.wim` over 4 GB into `.swm` parts, as upstream does),
   with optional Windows 7 MBR and NTFS/FAT32 boot records for BIOS, file-level
   read-back verification, and an in-process UDF/ISO 9660 reader;
 - upstream's Windows User Experience dialog on Start for Windows 10/11 ISOs
@@ -76,8 +77,8 @@ Completed product work includes:
 
 The authoritative feature truth is
 [`CAPABILITIES.md`](CAPABILITIES.md). Recognized but blocked flows include
-non-hybrid Linux ISO file-copy media, FAT32 Windows media with a WIM over
-4 GB, Windows To Go, parent-dependent/4Kn/journal-replay VHD/VHDX, FreeDOS, persistence,
+non-hybrid Linux ISO file-copy media, FAT32 Windows media with a file over
+4 GB other than a splittable `install.wim`, Windows To Go, parent-dependent/4Kn/journal-replay VHD/VHDX, FreeDOS, persistence,
 bootloader installation, Windows CA 2023 bootloaders, Secure Boot revocation
 checks, and drive capture. Keep these disabled with a reason until an
 end-to-end implementation and its fixtures, integration tests, and boot tests
@@ -334,10 +335,13 @@ These are known follow-ups, not claims that the current release is broken:
   disconnect during write. Automated tests, loop-backed udisks2 tests, and
   QEMU boots do not replace this gate.
 - Windows media follow-ups, in `PARITY.md` order: the Windows CA 2023
-  bootloader option (needs a WIM/LZX extractor for `boot.wim`), split WIM for
-  FAT32, then non-hybrid Linux ISO file-copy with Syslinux/GRUB. Rufust
-  does not rewrite `boot.wim`, so the hardware bypass always uses upstream's
-  `RunSynchronous` fallback from the root `autounattend.xml`.
+  bootloader option (needs a WIM/LZX extractor for `boot.wim`), then
+  non-hybrid Linux ISO file-copy with Syslinux/GRUB. FAT32 media splits a
+  `sources/install.wim` over 4 GB into `.swm` parts
+  (`rufust-image/src/wim_split.rs`); boot-testing Setup from split media is
+  still open. Rufust does not rewrite `boot.wim`, so the hardware bypass
+  always uses upstream's `RunSynchronous` fallback from the root
+  `autounattend.xml`.
 - Desktop theme startup currently uses `RUFUST_THEME` or `GTK_THEME`.
   On Windows it uses `RUFUST_THEME` or the app-mode setting.
   Portal-backed system theme detection and persistence of a manual
