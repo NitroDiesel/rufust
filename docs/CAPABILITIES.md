@@ -11,7 +11,7 @@ Rufust preserves upstream concepts where each platform has a safe implementation
 | Raw image write | Bounded streaming copy to an exclusively locked target | Supports `.img`, `.raw`, and other raw disk images. Source size, target identity and target capacity are rechecked. |
 | ISOHybrid disk-image write | Same raw writer | Hybrid ISO media is written byte-for-byte. |
 | Windows installer media | In-process UDF/ISO 9660 extraction onto udisks2-created partitions | Upstream layout: NTFS or exFAT plus a 1 MiB UEFI:NTFS partition (GPT basic data named `UEFI:NTFS` with the no-drive-letter attribute, or MBR type 0xEF), or a single FAT32 partition when every file fits. MBR "BIOS or UEFI" adds the Windows 7 MBR, an active partition, and the ms-sys NTFS/FAT32 boot record. Every copied file is hashed and read back. Needs udisks2. |
-| Windows User Experience options | Generated answer file written with the Windows media | Upstream's dialog on Start for Windows 10/11 ISOs: bypass TPM/Secure Boot/RAM, no online account, local account, this computer's regional options, no data collection, silent erase-and-install, no BitLocker, QoL improvements, SkuSiPolicy.p7b, and S-Mode (Advanced open). `autounattend.xml` goes to the media root, or `sources/$OEM$/$$/Panther/unattend.xml` without Setup-pass options. The bypass also empties `sources/appraiserres.dll` and, for build 26000+, adds upstream's signed Setup wrapper. Added files are read back like the rest. |
+| Windows User Experience options | Generated answer file written with the Windows media | Upstream's dialog on Start for Windows 10/11 ISOs: bypass TPM/Secure Boot/RAM, no online account, local account, this computer's regional options, no data collection, silent erase-and-install, no BitLocker, QoL improvements, SkuSiPolicy.p7b, and S-Mode (Advanced open or expert mode on). `autounattend.xml` goes to the media root, or `sources/$OEM$/$$/Panther/unattend.xml` without Setup-pass options. The bypass also empties `sources/appraiserres.dll` and, for build 26000+, adds upstream's signed Setup wrapper. Added files are read back like the rest. |
 | Compressed raw images | Fixed-path gzip, bzip2, xz/lzma, zstd and bsdtar providers | Decompressed output is capacity-bounded. Decoder failure or size mismatch is fatal. ZIP input should contain one disk image. |
 | VHD/VHDX conversion | Read-only `qemu-nbd` + `nbdcopy` stream of a protected source copy | Requires `qemu-nbd`, `nbdinfo`, and `nbdcopy`. Container bytes are never copied as a disk image. Parent-dependent, 4Kn, journal-replay, and ambiguous-CHS images stay rejected. |
 | Write verification | SHA-256 of the bytes streamed, followed by target readback | Success is reported only after hash match, `fsync`, and block cache flush. |
@@ -21,6 +21,10 @@ Rufust preserves upstream concepts where each platform has a safe implementation
 | Bad-block overwrite test | Four-pattern write/read test (0xAA, 0x55, 0xFF, 0x00) like `badblocks -w` | Separate destructive confirmation. Built in on the udisks2 path; the native helper uses e2fsprogs `badblocks`. |
 | MD5, SHA-1, SHA-256, SHA-512 | RustCrypto | Runs off the UI thread. MD5/SHA-1 are comparison hashes, never trust decisions. |
 | Light and dark presentation | Device Workbench Slint UI | Fixed-size 560x720 dialog laid out like Rufus; content scrolls when Expert options are open. Device identity is shown in the device list and the destructive confirmation, with a continuous write-progress track. |
+| Image drag-and-drop | Files dropped on the window, delivered by winit's X11 (XDND) drop events | The first dropped file is selected exactly as Select would: same inspection, same boot-selection rules. It is ignored during an operation, an image inspection, or any dialog, and a folder or a second file is skipped with a log line. A window running natively on Wayland receives no drops, because winit has no Wayland drag-and-drop; use Select there. |
+| Log window: Save and persistent log | The portal's save dialog; `rufust.log` beside `settings.conf` | Save writes the log as shown through the native save dialog, as upstream's Log dialog. Nothing is written to disk on its own. Ctrl+P turns on the opt-in persistent log, which appends each session's log (timestamped, at most 1 MiB before it rotates to `rufust.log.old`) when the window closes. The log holds the plan, device identity, stage changes, warnings and errors; it never holds passwords, tokens, or device contents. |
+| Remembered settings | `$XDG_CONFIG_HOME/rufust/settings.conf` | Display units, Windows User Experience choices (never the silent install), the open Advanced section, expert mode, the persistent log, and a manual theme (system, light, or dark; `RUFUST_THEME` overrides it). Like upstream, the format options, the verification and bad-block checks, and the USB-hard-disk and fixed-disk listing are not remembered, so each session starts from the safe defaults. |
+| Rufus key chords | Window key events | Ctrl+L Log, Ctrl+P persistent log, Alt+F list USB hard drives, Ctrl+Alt+E expert mode (S Mode in the Windows dialog without opening Advanced), Ctrl+Alt+D switch the theme. Each toggle logs upstream's "<feature> enabled/disabled" line. They are blocked behind any dialog, and all but the log and theme chords wait for an operation to end. Chords for features Rufust lacks stay unbound. |
 | Arch, Debian and Fedora integration | PKGBUILD, complete Debian metadata, RPM spec, desktop/AppStream/polkit metadata | Release URLs and checksums are finalized by release automation. |
 | Portable x86_64 desktop | AppImage built against glibc 2.28 with FUSE extraction fallback | Plug and play: inspection, checksums, writing, formatting, and Windows media work with nothing installed beyond the host's udisks2. |
 
@@ -63,12 +67,23 @@ applies.
 | Windows installer media | Same layout and boot records | The MBR UEFI:NTFS partition becomes type 0xEF once its files are in. Copied files are read back after a dismount. |
 | Bad-block test, verification, cancellation | Built into the engine | Cancellation is a `cancel` line on the control pipe or the window closing it. |
 | Light and dark presentation | Same Slint workbench | Follows the Windows app mode; `%APPDATA%\Rufust\settings.conf`. |
+| Drag-and-drop, log Save, remembered settings, key chords | Same code; winit's OLE drop target; the common Save dialog | As in the Linux table. Drops work because the window never runs elevated (an elevated window would not receive drops from a normal Explorer). `rufust.log` sits beside `settings.conf`, so a portable copy keeps its log with its settings. Log files are saved with Windows line endings. |
 | Installer | `rufust-<version>-windows-x86_64-setup.exe` (Inno Setup) | Per-machine install into Program Files with a Start menu entry and uninstaller; not code-signed yet. |
 | Portable desktop | `rufust-<version>-windows-x86_64.exe` | The executable itself, nothing to extract, with an `asInvoker` manifest; not code-signed yet. |
 
 Blocked only on Windows: ext2/3/4 creation (no Windows formatter) and ReFS
 creation (only Pro for Workstations, Enterprise, and Server editions allow it,
 through VDS).
+
+## Unreleased
+
+Desktop conveniences from upstream Rufus: drop an image on the window to select
+it; save the log from the Log window and, with Ctrl+P, keep each session's log
+in `rufust.log` beside the settings; the Advanced section, expert mode, the
+persistent log and a manually chosen theme are remembered; and the Rufus key
+chords that match a Rufust feature (Ctrl+L, Ctrl+P, Alt+F, Ctrl+Alt+E,
+Ctrl+Alt+D) work. No disk operation changed. Nothing is written to the log
+file unless the user saves it or turns the persistent log on.
 
 ## Changes in 1.2.2
 
@@ -200,11 +215,11 @@ bundle those providers. This does not prove every guest will boot.
 - Signed in-app download catalog with explicit image selection.
 - Package-manager-aware update policy.
 - Full gettext/Fluent catalogs and RTL layouts.
-- Settings persistence, log export, image drag-and-drop, and CLI preselection.
+- CLI preselection, and remembering the settings of features Rufust does not have yet (Rufus MBR, VDS, file indexing, and the like) as those features arrive.
 - VHD/VHDX capture after safe file-descriptor passing is available.
 
 ## Expert controls
 
-USB hard drives and fixed/internal disks remain separated from ordinary removable devices and require an explicit session opt-in. Enabling visibility never bypasses root/boot/home, swap, holder, identity, source-on-target, size, unmount, lock, or flush checks.
+USB hard drives and fixed/internal disks remain separated from ordinary removable devices and require an explicit session opt-in. The opt-in is never saved: it is off at every start. Alt+F (upstream's chord) toggles the USB hard drive listing like its checkbox; fixed/internal disks have no chord. Enabling visibility never bypasses root/boot/home, swap, holder, identity, source-on-target, size, unmount, lock, or flush checks.
 
 Controls that weaken the safety boundary—ignoring size checks, shared writes, silent target selection, or arbitrary helper commands—are not accepted as feature-parity requirements.
