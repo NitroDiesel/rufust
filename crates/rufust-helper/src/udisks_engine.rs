@@ -1056,7 +1056,7 @@ mod tests {
     /// daemon, the parts pass read-back, and they rebuild the original.
     #[test]
     #[ignore = "needs udisks2 and an active desktop session; attaches loop devices"]
-    fn loop_device_fat32_media_splits_install_wim() {
+    fn loop_devices_split_install_wim_for_fat32() {
         use rufust_image::isofs::fixture::{self, Node};
         use winmedia::tests::{assert_parts_rebuild, split_fixture_wim, SMALL_SPLIT};
 
