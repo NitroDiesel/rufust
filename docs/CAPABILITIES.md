@@ -70,6 +70,21 @@ Blocked only on Windows: ext2/3/4 creation (no Windows formatter) and ReFS
 creation (only Pro for Workstations, Enterprise, and Server editions allow it,
 through VDS).
 
+## Changes in 1.2.2
+
+Windows hardening. Both executables load DLLs from System32 only and link the
+C runtime statically, so a planted DLL beside `rufust.exe` is not loaded and
+no Visual C++ redistributable is needed. The elevated worker writes through
+the disk's device interface path and rechecks its number, size, sector size,
+and serial before locking its volumes, before every raw write, and before
+each volume step, so a different disk that takes the same number is refused.
+The disk holding `rufust.exe` is never listed or written, and the worker
+refuses to write when it cannot tell which disk that is.
+
+A `settings.conf` beside `rufust.exe` makes that copy portable. The Windows
+User Experience local account name may contain dots again, as in Rufus 4.16;
+a name made only of dots drops the option.
+
 ## Changes in 1.2.1
 
 The warning under the device picker appears only for unusual targets and

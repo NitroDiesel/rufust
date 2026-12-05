@@ -1,5 +1,5 @@
 Name:           rufust
-Version:        1.2.1
+Version:        1.2.2
 Release:        1%{?dist}
 Summary:        Format and create bootable USB drives
 License:        GPL-3.0-or-later
@@ -57,6 +57,10 @@ done
 %{_datadir}/icons/hicolor/*/apps/io.github.nitrodiesel.rufust.png
 
 %changelog
+* Fri Dec 04 2026 Rufust contributors - 1.2.2-1
+- Windows: System32-only DLL loading, static C runtime, disk rechecks
+- Portable settings.conf; dots allowed in local account names
+
 * Fri Nov 13 2026 Rufust contributors - 1.2.1-1
 - Warn only about unusual targets; a mounted flash drive is no longer flagged
 

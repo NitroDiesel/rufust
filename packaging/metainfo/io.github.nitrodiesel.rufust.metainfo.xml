@@ -26,6 +26,14 @@
   </replaces>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.2.2" date="2026-12-04">
+      <description>
+        <p>Windows hardening: Rufust loads system DLLs only from System32,
+        no longer needs the Visual C++ runtime, rechecks the target disk
+        before every write, and never erases the drive it runs from. Local
+        account names may contain dots again.</p>
+      </description>
+    </release>
     <release version="1.2.1" date="2026-11-13">
       <description>
         <p>An ordinary USB flash drive is no longer flagged as unusual. The

@@ -36,8 +36,9 @@ const RESERVED_ACCOUNT_NAMES: [&str; 15] = [
     "SYSTEM",
 ];
 
-/// Upstream's `USERNAME_INVALID_CHARS`, replaced by `_`.
-const INVALID_ACCOUNT_CHARS: &str = "/\\[]:;|=.,+*?<>%@&\"";
+/// Upstream's `USERNAME_INVALID_CHARS`, replaced by `_`. Dots are allowed
+/// again since Rufus 4.16.
+const INVALID_ACCOUNT_CHARS: &str = "/\\[]:;|=,+*?<>%@&\"";
 
 pub(crate) const ROOT_ANSWER_FILE: &str = "autounattend.xml";
 pub(crate) const PANTHER_ANSWER_FILE: &str = "sources/$OEM$/$$/Panther/unattend.xml";
@@ -56,7 +57,8 @@ pub(crate) fn has_setup_pass(options: &WindowsCustomization) -> bool {
 }
 
 /// Upstream's account name clean-up: invalid characters become `_`, the
-/// ends are trimmed, and reserved names drop the option.
+/// ends are trimmed, and reserved names, or names of only dots (which
+/// Windows refuses), drop the option.
 pub(crate) fn account_name(requested: &str) -> Result<String, String> {
     let cleaned: String = requested
         .chars()
@@ -71,6 +73,11 @@ pub(crate) fn account_name(requested: &str) -> Result<String, String> {
     let cleaned = cleaned.trim().to_owned();
     if cleaned.is_empty() {
         return Err("an empty local account name".into());
+    }
+    if cleaned.chars().all(|c| c == '.' || c.is_whitespace()) {
+        return Err(format!(
+            "'{cleaned}' is not allowed as a local account name"
+        ));
     }
     if RESERVED_ACCOUNT_NAMES
         .iter()
@@ -555,7 +562,10 @@ mod tests {
 
     #[test]
     fn reserved_or_empty_account_names_drop_the_option() {
-        assert_eq!(account_name(" a.b@c ").as_deref(), Ok("a_b_c"));
+        assert_eq!(account_name(" a.b@c ").as_deref(), Ok("a.b_c"));
+        assert_eq!(account_name("john.doe").as_deref(), Ok("john.doe"));
+        assert!(account_name("...").is_err());
+        assert!(account_name(". .").is_err());
         assert!(account_name("administrator").is_err());
         assert!(account_name("Администратор").is_err());
         assert!(account_name("   ").is_err());
