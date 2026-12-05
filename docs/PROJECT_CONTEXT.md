@@ -57,8 +57,12 @@ Completed product work includes:
 - safe formatting for MBR, GPT, and super-floppy layouts using installed FAT,
   FAT32, exFAT, NTFS, UDF, and ext2/3/4 providers;
 - bounded raw, compressed-raw, and ISOHybrid writing, optional readback
-  verification, checksums, bad-block testing, cancellation, flush, and clear
-  terminal status reporting;
+  verification, checksums, bad-block testing with upstream's one, two, and
+  four-pass (SLC, MLC, TLC) choices, cancellation, flush, and clear terminal
+  status reporting;
+- upstream's "Create extended label and icon files": an `autorun.inf` with the
+  label as typed and an `autorun.ico` from the Rufus icon set, written after
+  plain formats and Windows media by every engine (`autorun.rs`);
 - a short-lived polkit-authorized helper with target revalidation, source file
   descriptor binding, symlink rejection, fixed-path tool allowlists, privilege
   dropping for decoders, managed child process groups, cooperative
@@ -140,7 +144,8 @@ Repository ownership is divided as follows:
   external-provider discovery.
 - `crates/rufust-image/` owns bounded image recognition and analysis.
 - `crates/rufust-helper-protocol/` owns the versioned and size-bounded NDJSON
-  request/event contract.
+  request/event contract (version 2: the bad-block choice is a typed pass
+  list and `FormatSpec` carries the extended label).
 - `crates/rufust-helper/` owns all destructive disk operations: the udisks2
   engine (`udisks.rs`, `udisks_engine.rs`, `windows_media.rs` with the bundled
   UEFI:NTFS and ms-sys boot-record assets) and the narrow privileged

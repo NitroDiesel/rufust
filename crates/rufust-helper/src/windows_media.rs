@@ -18,7 +18,7 @@ use rufust_core::progress::CancellationToken;
 use rufust_image::isofs::{self, IsoEntry, IsoListing};
 use sha2::{Digest, Sha256};
 
-use crate::{check_cancel, HelperError};
+use crate::{autorun, check_cancel, HelperError};
 
 const MIB: u64 = 1024 * 1024;
 /// Largest file FAT32 can hold.
@@ -412,6 +412,42 @@ fn add_file(
         sha256: Sha256::digest(bytes).into(),
     });
     Ok(())
+}
+
+/// Upstream's `SetAutorun`: add `autorun.inf` with the full `label` and the
+/// icon it names to the root of the mounted volume, unless the volume already
+/// has an `autorun.inf` (an image's own stays, in any case of letters). The
+/// files are verified with the others. Returns whether anything was added.
+pub(crate) fn add_autorun_files(
+    root: &Path,
+    label: &str,
+    copies: &mut Vec<CopiedFile>,
+    log: &mut dyn FnMut(String),
+) -> Result<bool, HelperError> {
+    let exists = |name: &str| -> io::Result<bool> {
+        for entry in std::fs::read_dir(root)? {
+            if entry?
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(name)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    if exists(autorun::INF)? {
+        log(format!("{} already exists - keeping it", autorun::INF));
+        return Ok(false);
+    }
+    add_file(root, autorun::INF, &autorun::inf(label), copies)?;
+    if exists(autorun::ICON)? {
+        log(format!("{} already exists - keeping it", autorun::ICON));
+    } else {
+        add_file(root, autorun::ICON, &autorun::icon(), copies)?;
+    }
+    log(format!("Created {} and {}", autorun::INF, autorun::ICON));
+    Ok(true)
 }
 
 /// The copied file at `relative`, matched without regard to case as the
