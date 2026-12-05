@@ -357,6 +357,91 @@ fn builds_windows_installer_media() {
     }
 }
 
+/// FAT32 media from an image whose `install.wim` exceeds the (lowered)
+/// FAT32 limit: the worker splits it into `.swm` parts, reads them back, and
+/// the parts on the volume rebuild the original WIM.
+#[test]
+#[ignore = "needs an elevated shell and an attached VHD in RUFUST_TEST_DISK"]
+fn splits_install_wim_for_fat32_media() {
+    use winmedia::tests::{assert_parts_rebuild, split_fixture_wim, SMALL_SPLIT};
+
+    let Some(identity) = target("RUFUST_TEST_DISK") else {
+        return;
+    };
+    let wim = split_fixture_wim();
+    let iso = scratch("windows-split.iso");
+    std::fs::write(
+        &iso,
+        fixture::udf(vec![
+            Node::File("bootmgr", 50_000),
+            Node::Dir(
+                "sources",
+                vec![
+                    Node::File("boot.wim", 70_000),
+                    Node::Bytes("install.wim", wim.bytes.clone()),
+                ],
+            ),
+            Node::Dir(
+                "efi",
+                vec![Node::Dir("boot", vec![Node::File("bootx64.efi", 30_000)])],
+            ),
+        ]),
+    )
+    .expect("ISO fixture");
+    let size = std::fs::metadata(&iso).expect("size").len();
+    let mut spec = format(PartitionScheme::Mbr, FileSystem::Fat32, "CCCOMA_X64F");
+    spec.boot_mode = BootMode::Dual;
+    // The worker runs the job on this thread, so the lowered limit applies.
+    winmedia::TEST_SPLIT_LIMITS.with(|limits| limits.set(Some(SMALL_SPLIT)));
+    let result = std::panic::catch_unwind(|| {
+        run(
+            &identity,
+            HelperOperation::WriteMedia {
+                write_mode: WriteMode::IsoFileCopy,
+                source: SourceSpec {
+                    path: iso.clone(),
+                    kind: ImageSourceKind::Iso,
+                    size_bytes: size,
+                    decompressed_size_bytes: None,
+                    expected_sha256: None,
+                },
+                format: spec,
+                verification: VerificationLevel::FullReadback,
+                bad_blocks: false,
+                install_bootloader: None,
+                windows_customization: None,
+            },
+        )
+    });
+    winmedia::TEST_SPLIT_LIMITS.with(|limits| limits.set(None));
+    let events = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        HelperEvent::Log { line, .. } if line.contains("will be split into sources/install.swm")
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        HelperEvent::Progress {
+            stage: ProgressStage::Verifying,
+            ..
+        }
+    )));
+    let (name, _, root) = describe(&identity, MIB);
+    assert_eq!(name, "FAT32");
+    let sources = root.join("sources");
+    assert!(!sources.join("install.wim").exists());
+    let mut parts = Vec::new();
+    for number in 1.. {
+        let name = rufust_image::wim_split::part_name("install", number);
+        match std::fs::read(sources.join(&name)) {
+            Ok(bytes) => parts.push(bytes),
+            Err(_) => break,
+        }
+    }
+    assert!(parts.len() >= 4, "{} parts", parts.len());
+    assert_parts_rebuild(&parts, &wim);
+}
+
 fn winmedia_mbr() -> Vec<u8> {
     let mut sector = vec![0u8; 512];
     winmedia::patch_mbr(&mut sector).expect("patch");

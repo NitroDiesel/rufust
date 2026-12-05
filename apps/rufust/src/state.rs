@@ -25,8 +25,6 @@ use crate::wue::{self, WueOption};
 pub const DEFAULT_VOLUME_LABEL: &str = "RUFUST";
 /// Upstream's name for a whole-device filesystem without a partition table.
 pub const SUPER_FLOPPY_LABEL: &str = "Super Floppy Disk";
-/// Largest file FAT32 can store.
-const FAT32_MAX_FILE: u64 = 4 * 1024 * 1024 * 1024 - 1;
 const REFS_UNAVAILABLE: &str = if cfg!(windows) {
     "ReFS creation is not available on Windows."
 } else {
@@ -545,15 +543,12 @@ impl AppState {
         ) {
             return Some("Windows installer media needs NTFS, exFAT, or FAT32.".into());
         }
-        if filesystem == FileSystem::Fat32
-            && report
-                .largest_file_bytes
-                .is_some_and(|size| size > FAT32_MAX_FILE)
-        {
-            return Some(
-                "This image has a file larger than 4 GB, which FAT32 cannot store. Choose NTFS."
-                    .into(),
-            );
+        // A lone install.wim over 4 GB is split into .swm parts; anything
+        // else FAT32 cannot hold blocks it, with the reason.
+        if filesystem == FileSystem::Fat32 {
+            if let Some(reason) = &report.fat32_blocker {
+                return Some(reason.clone());
+            }
         }
         let scheme = self.parse_scheme();
         if scheme == PartitionScheme::SuperFloppy {
@@ -1501,11 +1496,20 @@ mod tests {
             WriteMode::IsoFileCopy
         );
 
+        // An 8 GB install.wim that can be split does not block FAT32.
         st.filesystem_label = "FAT32".into();
+        assert_eq!(st.windows_media_unavailable_reason(), None);
+        st.image_report.as_mut().expect("report").fat32_blocker = Some(
+            "sources/install.esd is larger than 4 GB, which FAT32 cannot store. Choose NTFS."
+                .into(),
+        );
         let reason = st
             .windows_media_unavailable_reason()
-            .expect("FAT32 too small");
+            .expect("FAT32 cannot hold the image");
         assert!(reason.contains("larger than 4 GB"), "{reason}");
+        st.filesystem_label = "NTFS".into();
+        assert_eq!(st.windows_media_unavailable_reason(), None);
+        st.image_report.as_mut().expect("report").fat32_blocker = None;
 
         st.filesystem_label = "exFAT".into();
         assert_eq!(st.windows_media_unavailable_reason(), None);
