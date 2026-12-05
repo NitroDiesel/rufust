@@ -101,10 +101,18 @@ get-info access, which needs no elevation.
 
 ## Desktop integration
 
-- File chooser: the common Open dialog, owned by the workbench window.
-- Theme: `RUFUST_THEME`, else the "app mode" (`AppsUseLightTheme`) setting.
+- File chooser: the common Open dialog, owned by the workbench window. The
+  Log window's Save uses the common Save dialog (it asks before replacing a
+  file) and writes Windows line endings.
+- Drag-and-drop: winit registers the window as an OLE drop target and reports
+  `DroppedFile`. The window never runs elevated, so Explorer can drop onto it
+  (UIPI would block a drop onto an elevated window).
+- Theme: `RUFUST_THEME`, else a theme chosen by hand and saved (Ctrl+Alt+D or
+  Switch theme), else the "app mode" (`AppsUseLightTheme`) setting.
 - Settings: `%APPDATA%\Rufust\settings.conf`, or a `settings.conf` that
   already sits beside `rufust.exe`, which makes that copy portable.
+- Persistent log (Ctrl+P): `rufust.log` in the same folder as `settings.conf`,
+  so a portable copy keeps its log beside its settings.
 - Regional options for the Windows User Experience dialog: the system and user
   locales, display language, keyboard layout, and time zone key name, read
   from Windows as upstream does.
