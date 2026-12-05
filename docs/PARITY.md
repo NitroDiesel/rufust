@@ -40,8 +40,8 @@ remains the authority on what a release enables.
 | File system FAT, FAT32, exFAT, NTFS, UDF, ext2/3/4 | done | ReFS has no Linux formatter. |
 | Cluster size | done | |
 | Quick format / slow format | done | |
-| Check device for bad blocks | partial | Four-pattern write/read test; upstream pass-count choice planned. |
-| Create extended label and icon files (autorun.inf) | planned | |
+| Check device for bad blocks | done | Upstream's list of passes beside the box (enabled with it): 1 pass (0x55, the default), 2 passes (0x55, 0xAA), and 4 passes for SLC, MLC, or TLC NAND with upstream's patterns. Each pass writes a pattern over the whole device and reads it back; progress and the log name the pass. The first pass stamps every 512 KiB block with its number to catch fake capacity, and the test stops at 256 bad blocks, as upstream. The pass choice is not remembered, as upstream. The pkexec fallback runs `badblocks` once per pattern, without the stamps. |
+| Create extended label and icon files (autorun.inf) | done | On by default, as upstream, and off for ext2/3/4 and disk-image writes. Writes `autorun.inf` (UTF-16LE, with the label as typed instead of the file system's shortened one) and `autorun.ico` (the Rufus icon set) after a plain format or Windows media, and keeps an `autorun.inf` the image already has. A volume that cannot take the files only logs, as upstream. |
 
 ## Windows media
 
@@ -83,7 +83,7 @@ remains the authority on what a release enables.
    the Windows CA 2023 bootloader option remains.
 3. ~~Plug-and-play AppImage through udisks2~~ (0.1.6).
 4. Non-hybrid Linux ISO file-copy with Syslinux/GRUB, then persistence.
-5. FreeDOS, bad-block passes, extended label/icon, old-BIOS fixes, Rufus MBR.
+5. FreeDOS, ~~bad-block passes, extended label/icon~~, old-BIOS fixes, Rufus MBR.
 6. Drive capture, Windows To Go, ISO download, revocation checks, i18n.
 
 Each step ships as its own reviewed PR and release with tests, and updates
