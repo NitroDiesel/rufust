@@ -360,6 +360,7 @@ fn builds_windows_installer_media() {
 /// FAT32 media from an image whose `install.wim` exceeds the (lowered)
 /// FAT32 limit: the worker splits it into `.swm` parts, reads them back, and
 /// the parts on the volume rebuild the original WIM.
+/// Every other file stays under the lowered limit, so only install.wim is split.
 #[test]
 #[ignore = "needs an elevated shell and an attached VHD in RUFUST_TEST_DISK"]
 fn splits_install_wim_for_fat32_media() {
@@ -373,17 +374,17 @@ fn splits_install_wim_for_fat32_media() {
     std::fs::write(
         &iso,
         fixture::udf(vec![
-            Node::File("bootmgr", 50_000),
+            Node::File("bootmgr", 4096),
             Node::Dir(
                 "sources",
                 vec![
-                    Node::File("boot.wim", 70_000),
+                    Node::File("boot.wim", 7000),
                     Node::Bytes("install.wim", wim.bytes.clone()),
                 ],
             ),
             Node::Dir(
                 "efi",
-                vec![Node::Dir("boot", vec![Node::File("bootx64.efi", 30_000)])],
+                vec![Node::Dir("boot", vec![Node::File("bootx64.efi", 9000)])],
             ),
         ]),
     )
