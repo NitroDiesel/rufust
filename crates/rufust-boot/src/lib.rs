@@ -1,7 +1,10 @@
-//! Bootloader selection and FreeDOS / UEFI:NTFS asset planning.
-//!
-//! Actual installation is performed by the privileged helper using distribution
-//! tools or verified packaged assets. This crate only decides *what* is needed.
+//! Bootloader selection and FreeDOS / UEFI:NTFS asset planning, plus the
+//! shared FreeDOS media code (boot records, files, and locale) that every
+//! disk engine runs on its own raw access to the target.
+
+pub mod dos_locale;
+pub mod fat;
+pub mod freedos;
 
 use rufust_core::plan::{BootMode, FileSystem, ImageSourceKind, WriteMode};
 use thiserror::Error;
@@ -12,6 +15,10 @@ pub enum BootError {
     Unavailable(String),
     #[error("incompatible boot options: {0}")]
     Incompatible(String),
+    #[error("{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,7 +94,7 @@ pub fn plan_boot(
                     "FreeDOS requires a FAT/FAT32 filesystem".into(),
                 ));
             }
-            if matches!(boot_mode, BootMode::Uefi) {
+            if boot_mode != BootMode::Bios {
                 return Err(BootError::Incompatible("FreeDOS is BIOS-only".into()));
             }
             Ok(BootPlan {
@@ -184,7 +191,7 @@ pub fn provider_hint(kind: BootloaderKind) -> Option<&'static str> {
         }
         BootloaderKind::Grub2 => Some("grub package (grub-install / grub2-install)"),
         BootloaderKind::Grub4Dos => Some("packaged GRUB4DOS assets"),
-        BootloaderKind::FreeDos => Some("packaged FreeDOS assets under assets/freedos"),
+        BootloaderKind::FreeDos => None,
     }
 }
 

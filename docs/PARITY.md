@@ -18,7 +18,7 @@ remains the authority on what a release enables.
 | List USB hard drives (advanced) | done | Expert option. |
 | Boot selection: Disk or ISO image | partial | Raw, ISOHybrid, compressed, VHD/VHDX, and Windows ISOs done (0.1.6); non-hybrid Linux ISO file-copy planned. |
 | Boot selection: Non bootable | done | Format only. |
-| Boot selection: FreeDOS | planned | Needs redistributable FreeDOS files and boot sectors. |
+| Boot selection: FreeDOS | done | Upstream's layout on Linux (udisks2 and the native helper) and Windows: MBR with the Rufus MBR, one active FAT16 ("FAT") or FAT32 partition for BIOS, the ms-sys FreeDOS boot record, upstream's FreeDOS 1.4 files, and `AUTOEXEC.BAT`/`CONFIG.SYS` for the keyboard and code page chosen from the system locale as `dos_locale.c` does. Label defaults to `FREEDOS`. A QEMU/SeaBIOS boot test is a follow-up. |
 | Boot selection: Syslinux, ReactOS, GRUB, GRUB4DOS, UEFI:NTFS (cheat mode) | planned | UEFI:NTFS payload is bundled (0.1.6); the cheat-mode entries follow bootloader installation. |
 | Image option: Standard Windows installation | done | 0.1.6. |
 | Image option: Windows To Go | planned | Needs wimlib apply, BCD, and offline registry. |
@@ -83,7 +83,8 @@ remains the authority on what a release enables.
    the Windows CA 2023 bootloader option remains.
 3. ~~Plug-and-play AppImage through udisks2~~ (0.1.6).
 4. Non-hybrid Linux ISO file-copy with Syslinux/GRUB, then persistence.
-5. FreeDOS, bad-block passes, extended label/icon, old-BIOS fixes, Rufus MBR.
+5. ~~FreeDOS~~; bad-block passes, extended label/icon, old-BIOS fixes, Rufus
+   MBR with a BIOS ID choice (FreeDOS already writes the Rufus MBR with 0x80).
 6. Drive capture, Windows To Go, ISO download, revocation checks, i18n.
 
 Each step ships as its own reviewed PR and release with tests, and updates

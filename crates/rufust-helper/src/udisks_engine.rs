@@ -10,6 +10,7 @@ use fs2::FileExt as _;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
+use rufust_boot::dos_locale::DosLocale;
 use rufust_core::plan::ImageSourceKind;
 use rufust_helper_protocol::WindowsCustomization;
 
@@ -377,8 +378,25 @@ pub fn execute_with_udisks(
                 &mut report,
             )?;
         }
-        HelperOperation::FormatMedia { format, bad_blocks } => {
+        HelperOperation::FormatMedia {
+            format,
+            bad_blocks,
+            freedos: None,
+        } => {
             format_media(&target, format, *bad_blocks, &mut report)?;
+        }
+        HelperOperation::FormatMedia {
+            format,
+            bad_blocks,
+            freedos: Some(options),
+        } => {
+            write_freedos_media(
+                &target,
+                format,
+                *bad_blocks,
+                &options.locale()?,
+                &mut report,
+            )?;
         }
         HelperOperation::CaptureImage { .. } => {
             return Err(HelperError::Operation(
@@ -607,6 +625,105 @@ fn format_media(
     check_cancel(target.cancel)?;
     report.stage(ProgressStage::Formatting, format.filesystem.as_str());
     format_volume(target.udisks, &volume, format)
+}
+
+/// FreeDOS media as upstream makes it: one active FAT16/FAT32 partition on
+/// MBR, the FreeDOS boot record and files written through the raw device
+/// (asks once, like BIOS boot code), then the Rufus MBR.
+fn write_freedos_media(
+    target: &Target<'_>,
+    format: &FormatSpec,
+    bad_blocks: bool,
+    locale: &DosLocale,
+    report: &mut Reporter<'_>,
+) -> Result<(), HelperError> {
+    engine::require_dos_sectors(target.identity.logical_sector_size)?;
+    let udisks = target.udisks;
+    if bad_blocks {
+        report.stage(ProgressStage::Authorizing, "Opening the device");
+        let device = target.open_raw()?;
+        test_bad_blocks(&device, target.identity.size_bytes, target.cancel, report)?;
+    }
+    check_cancel(target.cancel)?;
+    let data = partition_for_freedos(target, format, report)?;
+
+    report.stage(ProgressStage::InstallingBootloader, "Installing FreeDOS");
+    // A desktop automounter may have mounted the new volume.
+    unmount_all(udisks, target.disk)?;
+    let device = target.open_raw()?;
+    device.try_lock_exclusive().map_err(|error| {
+        HelperError::Operation(format!("target is busy or could not be locked: {error}"))
+    })?;
+    install_freedos_on(&device, data.offset, data.size, locale, report)
+}
+
+/// One active FAT partition from 1 MiB to the end of an MBR disk, formatted.
+fn partition_for_freedos(
+    target: &Target<'_>,
+    format: &FormatSpec,
+    report: &mut Reporter<'_>,
+) -> Result<Span, HelperError> {
+    let udisks = target.udisks;
+    report.stage(ProgressStage::Partitioning, "dos");
+    udisks.format(target.disk, "dos", None, &[], false, false)?;
+    let data = udisks.create_partition(
+        target.disk,
+        MIB,
+        0,
+        partition_type(format.filesystem, PartitionScheme::Mbr),
+        "",
+    )?;
+    let geometry = udisks.partition_geometry(&data)?;
+    udisks.set_partition_flags(&data, winmedia::MBR_ACTIVE)?;
+    check_cancel(target.cancel)?;
+    report.stage(ProgressStage::Formatting, format.filesystem.as_str());
+    format_volume(udisks, &data, format)?;
+    check_cancel(target.cancel)?;
+    Ok(Span {
+        offset: geometry.offset,
+        size: geometry.size,
+    })
+}
+
+/// The raw part of FreeDOS media on the whole-disk descriptor: the boot
+/// record and files in the partition at `base`, the Rufus MBR, read-back.
+fn install_freedos_on(
+    device: &File,
+    base: u64,
+    size: u64,
+    locale: &DosLocale,
+    report: &mut Reporter<'_>,
+) -> Result<(), HelperError> {
+    // mkfs wrote through the partition device; read what it wrote.
+    drop_cached_pages(device)?;
+    let start = boot_record_start(base, 512)?;
+    let mut read = |offset: u64, buffer: &mut [u8]| device.read_exact_at(buffer, base + offset);
+    let mut write = |offset: u64, bytes: &[u8]| device.write_all_at(bytes, base + offset);
+    let mut volume = engine::VolumeAt {
+        size,
+        read: &mut read,
+        write: &mut write,
+    };
+    let kind = engine::install_freedos(&mut volume, start, locale, &mut |line| report.log(line))?;
+    let mut sector = [0u8; 512];
+    device.read_exact_at(&mut sector, 0)?;
+    engine::patch_freedos_mbr(&mut sector, kind)?;
+    device.write_all_at(&sector, 0)?;
+    report.log("Using the Rufus MBR");
+    device.sync_all()?;
+
+    report.stage(ProgressStage::Verifying, "Reading FreeDOS back");
+    drop_cached_pages(device)?;
+    let mut read = |offset: u64, buffer: &mut [u8]| device.read_exact_at(buffer, base + offset);
+    let mut refuse = |_: u64, _: &[u8]| Err(io::Error::other("verification does not write"));
+    engine::verify_freedos(
+        &mut engine::VolumeAt {
+            size,
+            read: &mut read,
+            write: &mut refuse,
+        },
+        locale,
+    )
 }
 
 struct WindowsMediaOptions<'a> {
@@ -1387,6 +1504,132 @@ mod tests {
                 )
                 .expect("keep disk image");
             }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FreeDOS media through the real daemon: udisks2 partitions and formats
+    /// FAT16 and FAT32, the raw step runs on the backing file (the daemon
+    /// would ask for authorization), and the kernel's vfat driver then reads
+    /// every file back.
+    #[test]
+    #[ignore = "needs udisks2 and an active desktop session; attaches loop devices"]
+    fn loop_devices_become_freedos_media() {
+        use rufust_boot::freedos::{LOCALE_FILES, MBR_RUFUS, SYSTEM_FILES};
+
+        let udisks = Udisks::connect().expect("udisks2");
+        let dir = std::env::temp_dir().join(format!("rufust-freedos-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("fixture directory");
+        let locale = DosLocale::new("gr", 858).expect("locale");
+        for (filesystem, mbr_type) in [(FileSystem::Fat, 0x0e), (FileSystem::Fat32, 0x0c)] {
+            let disk_file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(dir.join("disk.img"))
+                .expect("backing file");
+            disk_file.set_len(320 * MIB).expect("size backing file");
+            let block = udisks.loop_setup(&disk_file).expect("loop setup");
+            let disk = LoopDisk {
+                udisks: &udisks,
+                block,
+            };
+            let number = udisks.device_number(&disk.block).expect("device number");
+            let identity = DeviceIdentity {
+                node: PathBuf::from("/dev/loop"),
+                sysfs_path: PathBuf::from("/sys/devices/virtual/block/loop"),
+                kernel_name: "loop".into(),
+                major: libc::major(number),
+                minor: libc::minor(number),
+                size_bytes: udisks.size(&disk.block).expect("size"),
+                logical_sector_size: 512,
+                model: String::new(),
+                vendor: String::new(),
+                serial: String::new(),
+                transport: String::new(),
+                removable: true,
+                read_only: false,
+            };
+            let cancel = CancellationToken::new();
+            let target = Target {
+                udisks: &udisks,
+                disk: &disk.block,
+                identity: &identity,
+                cancel: &cancel,
+            };
+            let format = FormatSpec {
+                scheme: PartitionScheme::Mbr,
+                boot_mode: BootMode::Bios,
+                filesystem,
+                label: "FREEDOS".into(),
+                cluster_size: None,
+                persistence_bytes: 0,
+                quick_format: true,
+            };
+            let mut sink: EventSink = Box::new(|_| {});
+            let mut report = Reporter {
+                job_id: JobId::new(1),
+                sink: &mut sink,
+                step: 0,
+                total: 9,
+            };
+            let span = partition_for_freedos(&target, &format, &mut report)
+                .unwrap_or_else(|error| panic!("{filesystem:?}: {error}"));
+            assert_eq!(span.offset, MIB);
+            unmount_all(&udisks, &disk.block).expect("unmount");
+            install_freedos_on(&disk_file, span.offset, span.size, &locale, &mut report)
+                .unwrap_or_else(|error| panic!("{filesystem:?} FreeDOS: {error}"));
+            drop_cached_pages(&disk_file).expect("drop cache");
+            udisks.rescan(&disk.block).expect("rescan");
+
+            let mut mbr = [0u8; 512];
+            disk_file.read_exact_at(&mut mbr, 0).expect("read MBR");
+            assert_eq!(&mbr[..MBR_RUFUS.len()], MBR_RUFUS);
+            assert_eq!(mbr[0x1be], 0x80);
+            assert_eq!(mbr[0x1c2], mbr_type);
+            let mut boot = [0u8; 512];
+            disk_file.read_exact_at(&mut boot, MIB).expect("read PBR");
+            assert!(boot.windows(11).any(|name| name == b"KERNEL  SYS"));
+            assert_eq!(&boot[0x1c..0x20], &2048u32.to_le_bytes());
+
+            let data = (0..100)
+                .find_map(|_| {
+                    std::thread::sleep(Duration::from_millis(100));
+                    udisks
+                        .partitions(&disk.block)
+                        .ok()?
+                        .into_iter()
+                        .find(|part| {
+                            udisks
+                                .partition_geometry(part)
+                                .is_ok_and(|geometry| geometry.number == 1)
+                                && udisks.mount_points(part).is_ok()
+                        })
+                })
+                .expect("data partition after rescan");
+            let mounted = Mounted::new(&udisks, &data, "ro")
+                .unwrap_or_else(|error| panic!("{filesystem:?} mount: {error}"));
+            for (file, bytes) in SYSTEM_FILES {
+                assert_eq!(std::fs::read(mounted.path.join(file)).expect(file), bytes);
+            }
+            for (file, bytes) in LOCALE_FILES {
+                let actual = std::fs::read(mounted.path.join("LOCALE").join(file))
+                    .or_else(|_| {
+                        std::fs::read(mounted.path.join("locale").join(file.to_lowercase()))
+                    })
+                    .expect(file);
+                assert_eq!(actual, bytes, "{file}");
+            }
+            let read = |name: &str| {
+                std::fs::read(mounted.path.join(name))
+                    .or_else(|_| std::fs::read(mounted.path.join(name.to_lowercase())))
+                    .expect(name)
+            };
+            assert_eq!(read("AUTOEXEC.BAT"), locale.autoexec_bat());
+            assert_eq!(Some(read("CONFIG.SYS")), locale.config_sys());
+            mounted.unmount().expect("unmount");
+            drop(disk);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

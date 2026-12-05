@@ -845,10 +845,8 @@ pub(super) fn probe_capabilities() -> CapabilityReport {
         Capability::ImageCaptureFfu,
         unavailable("ffu", "FFU apply and capture are not implemented"),
     );
-    report.set(
-        Capability::FreeDos,
-        unavailable("assets/freedos", "FreeDOS assets not packaged yet"),
-    );
+    // Built in (rufust-boot/assets); Windows formats the FAT volume.
+    report.set(Capability::FreeDos, CapabilityState::Available);
     report.set(
         Capability::Syslinux,
         unavailable("syslinux", "Syslinux installation is not available yet"),
