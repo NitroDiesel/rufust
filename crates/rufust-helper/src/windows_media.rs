@@ -171,7 +171,7 @@ pub(crate) fn plan_layout(
     };
     if data_end <= MIB + 64 * MIB {
         return Err(HelperError::Operation(
-            "the device is too small for Windows installer media".into(),
+            "the device is too small for this media".into(),
         ));
     }
     Ok(Layout {
@@ -215,14 +215,25 @@ pub(crate) fn check_fits(
 }
 
 pub(crate) struct CopiedFile {
-    path: PathBuf,
-    size: u64,
-    sha256: [u8; 32],
+    pub(crate) path: PathBuf,
+    pub(crate) size: u64,
+    pub(crate) sha256: [u8; 32],
+}
+
+impl CopiedFile {
+    /// A record for bytes Rufust itself wrote to `path`.
+    pub(crate) fn of(path: PathBuf, bytes: &[u8]) -> Self {
+        Self {
+            path,
+            size: bytes.len() as u64,
+            sha256: Sha256::digest(bytes).into(),
+        }
+    }
 }
 
 /// Destination for one entry. `IsoEntry::path` is already made of safe
 /// names; refuse anything else rather than trust it.
-fn destination(root: &Path, relative: &str) -> Result<PathBuf, HelperError> {
+pub(crate) fn destination(root: &Path, relative: &str) -> Result<PathBuf, HelperError> {
     let relative = Path::new(relative);
     if relative.as_os_str().is_empty()
         || !relative
@@ -241,7 +252,7 @@ fn destination(root: &Path, relative: &str) -> Result<PathBuf, HelperError> {
     Ok(path)
 }
 
-fn create_new(path: &Path) -> io::Result<File> {
+pub(crate) fn create_new(path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -253,7 +264,7 @@ fn create_new(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-fn ensure_parent(path: &Path, root: &Path) -> Result<(), HelperError> {
+pub(crate) fn ensure_parent(path: &Path, root: &Path) -> Result<(), HelperError> {
     if let Some(parent) = path.parent() {
         if parent != root {
             std::fs::create_dir_all(parent)?;

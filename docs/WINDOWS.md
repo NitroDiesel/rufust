@@ -93,6 +93,11 @@ Hot-plug polls disk interfaces and volume names twice a second.
 - **Windows installer media.** The shared `windows_media.rs` layout, copy,
   customization, and boot-record code. On MBR, the UEFI:NTFS partition is
   created as FAT12 for its files and switched to type 0xEF afterwards.
+- **Linux ISO media (ISO file copy).** The same layout and copy code, from
+  `linux_media.rs`. Syslinux and GRUB boot code go to the MBR and the gap
+  before the partition through the disk handle, and Syslinux's boot record
+  and patched `ldlinux.sys` through the locked, still-mounted volume, like
+  the Windows boot records; BIOS loaders need 512-byte sectors.
 - **Verification.** Image writes are read back from the disk and hashed;
   copied files are read back after a dismount so the cache is not trusted.
 

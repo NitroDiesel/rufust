@@ -1,6 +1,6 @@
 //! Code shared by the udisks2 and Windows disk engines: progress reporting,
 //! the target's blocking risks, the raw bad-block and read-back loops, and
-//! the platform-neutral steps of Windows installer media.
+//! the platform-neutral steps of ISO file-copy media (Windows and Linux).
 //!
 //! Each engine keeps its own device access, locking, mounting, and flushing.
 //! The loops here reach the device only through closures the engine supplies,
@@ -16,6 +16,7 @@ use rufust_helper_protocol::{FormatSpec, HelperEvent, WindowsCustomization};
 use rufust_image::isofs;
 use sha2::{Digest, Sha256};
 
+use crate::linux_media;
 use crate::windows_media::{self as winmedia, CopiedFile};
 use crate::{
     check_cancel, emit, progress, unattend, Cancellability, CancellationToken, EventSink,
@@ -291,19 +292,115 @@ pub(crate) fn boot_record_start(data_offset: u64, sector: u64) -> Result<u32, He
 
 /// Windows installer media as planned before anything is written.
 pub(crate) struct WindowsMediaPlan<'a> {
-    pub(crate) needs: winmedia::Requirements,
-    pub(crate) layout: winmedia::Layout,
+    needs: winmedia::Requirements,
+    layout: winmedia::Layout,
     iso: File,
     listing: isofs::IsoListing,
     customization: Option<((unattend::AnswerFile, u32), &'a WindowsCustomization)>,
 }
 
+/// ISO file-copy media as planned before anything is written: Windows
+/// installer media, or a Linux (or other) image with Syslinux/GRUB.
+pub(crate) enum IsoMedia<'a> {
+    Windows(WindowsMediaPlan<'a>),
+    Linux(Box<linux_media::LinuxMediaPlan>),
+}
+
+impl IsoMedia<'_> {
+    pub(crate) fn needs(&self) -> winmedia::Requirements {
+        match self {
+            Self::Windows(plan) => plan.needs,
+            Self::Linux(plan) => plan.needs,
+        }
+    }
+
+    pub(crate) fn layout(&self) -> winmedia::Layout {
+        match self {
+            Self::Windows(plan) => plan.layout,
+            Self::Linux(plan) => plan.layout,
+        }
+    }
+
+    pub(crate) fn is_windows(&self) -> bool {
+        matches!(self, Self::Windows(_))
+    }
+
+    /// What the copy stage says it copies.
+    pub(crate) fn copy_detail(&self) -> &'static str {
+        if self.is_windows() {
+            "Copying Windows files"
+        } else {
+            "Copying ISO files"
+        }
+    }
+}
+
+/// Whether an image listing is Windows installer media, as the image scan
+/// decides it (an `install.wim`/`.esd`/`.swm` in `sources`).
+fn lists_windows(listing: &isofs::IsoListing) -> bool {
+    [
+        "sources/install.wim",
+        "sources/install.esd",
+        "sources/install.swm",
+    ]
+    .iter()
+    .any(|path| listing.has_file(path))
+}
+
 /// Check the image and the target and plan the layout, before the first
-/// write: a Windows ISO with the boot files the target system needs, a
-/// layout and file system the files fit in, and customization the image can
-/// take. `sector` is the engine's logical sector size for the layout.
-pub(crate) fn plan_windows_media<'a>(
+/// write. `sector` is the engine's logical sector size for the layout, and
+/// `source_path` the image path the request named (only its file name is
+/// used, as upstream does for netinstall media).
+pub(crate) fn plan_iso_media<'a>(
     source: &File,
+    source_path: &Path,
+    format: &FormatSpec,
+    customization: Option<&'a WindowsCustomization>,
+    disk_size: u64,
+    sector: u64,
+    report: &mut Reporter<'_>,
+) -> Result<IsoMedia<'a>, HelperError> {
+    let mut iso = source.try_clone()?;
+    let listing = isofs::list(&mut iso)?
+        .ok_or_else(|| HelperError::Operation("the ISO file system could not be read".into()))?;
+    if lists_windows(&listing) {
+        return plan_windows_media(
+            iso,
+            listing,
+            format,
+            customization,
+            disk_size,
+            sector,
+            report,
+        )
+        .map(IsoMedia::Windows);
+    }
+    if customization.is_some() {
+        return Err(HelperError::Operation(
+            "Windows User Experience options need Windows installer media".into(),
+        ));
+    }
+    let name = source_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let plan = linux_media::plan(
+        iso,
+        listing,
+        format,
+        disk_size,
+        sector,
+        &name,
+        &mut |line| report.log(line),
+    )?;
+    Ok(IsoMedia::Linux(Box::new(plan)))
+}
+
+/// Windows media: the boot files the target system needs, a layout and file
+/// system the files fit in, and customization the image can take.
+fn plan_windows_media<'a>(
+    mut iso: File,
+    listing: isofs::IsoListing,
     format: &FormatSpec,
     customization: Option<&'a WindowsCustomization>,
     disk_size: u64,
@@ -311,15 +408,7 @@ pub(crate) fn plan_windows_media<'a>(
     report: &mut Reporter<'_>,
 ) -> Result<WindowsMediaPlan<'a>, HelperError> {
     let needs = winmedia::requirements(format.filesystem, format.scheme, format.boot_mode)?;
-    let mut iso = source.try_clone()?;
-    let listing = isofs::list(&mut iso)?
-        .ok_or_else(|| HelperError::Operation("the ISO file system could not be read".into()))?;
     let has = |path: &str| listing.has_file(path);
-    if !(has("sources/install.wim") || has("sources/install.esd") || has("sources/install.swm")) {
-        return Err(HelperError::Operation(
-            "this ISO is not Windows installation media".into(),
-        ));
-    }
     if needs.bios_boot && !has("bootmgr") {
         return Err(HelperError::Operation(
             "this image has no BIOS boot manager; choose UEFI".into(),
@@ -361,9 +450,39 @@ pub(crate) fn plan_windows_media<'a>(
 }
 
 /// Copy the image's files into the mounted data volume at `root`, then
-/// apply the customization, if any. The caller has already reported the
-/// copy stage and mounted the volume.
-pub(crate) fn copy_windows_files(
+/// apply the Windows customization or add what the Linux boot loaders need.
+/// The caller has already reported the copy stage and mounted the volume.
+pub(crate) fn copy_iso_files(
+    plan: &mut IsoMedia<'_>,
+    root: &Path,
+    cancel: &CancellationToken,
+    report: &mut Reporter<'_>,
+) -> Result<Vec<CopiedFile>, HelperError> {
+    match plan {
+        IsoMedia::Windows(plan) => copy_windows_files(plan, root, cancel, report),
+        IsoMedia::Linux(plan) => {
+            let mut meter = Meter::new(plan.total_file_bytes());
+            let mut lines = Vec::new();
+            let copies = {
+                let mut on_progress = |done: u64, path: &str| {
+                    report.bytes(
+                        ProgressStage::ExtractingFiles,
+                        &mut meter,
+                        done,
+                        &format!("Copying {path}"),
+                    )
+                };
+                plan.copy_files(root, cancel, &mut on_progress, &mut |line| lines.push(line))
+            };
+            for line in lines {
+                report.log(line);
+            }
+            copies
+        }
+    }
+}
+
+fn copy_windows_files(
     plan: &mut WindowsMediaPlan<'_>,
     root: &Path,
     cancel: &CancellationToken,
@@ -405,7 +524,7 @@ pub(crate) fn copy_windows_files(
 /// Read the copied files back from the volume, now mounted at `read_root`,
 /// and compare them with what was written under `written_root`. The caller
 /// has already reported the stage and remounted the volume.
-pub(crate) fn verify_windows_files(
+pub(crate) fn verify_copied_files(
     copies: &[CopiedFile],
     written_root: &Path,
     read_root: &Path,

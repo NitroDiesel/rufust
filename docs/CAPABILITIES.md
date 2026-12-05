@@ -11,6 +11,7 @@ Rufust preserves upstream concepts where each platform has a safe implementation
 | Raw image write | Bounded streaming copy to an exclusively locked target | Supports `.img`, `.raw`, and other raw disk images. Source size, target identity and target capacity are rechecked. |
 | ISOHybrid disk-image write | Same raw writer | Hybrid ISO media is written byte-for-byte. |
 | Windows installer media | In-process UDF/ISO 9660 extraction onto udisks2-created partitions | Upstream layout: NTFS or exFAT plus a 1 MiB UEFI:NTFS partition (GPT basic data named `UEFI:NTFS` with the no-drive-letter attribute, or MBR type 0xEF), or a single FAT32 partition when every file fits. MBR "BIOS or UEFI" adds the Windows 7 MBR, an active partition, and the ms-sys NTFS/FAT32 boot record. Every copied file is hashed and read back. Needs udisks2. |
+| Linux and other ISOs in ISO (file copy) mode | In-process ISO 9660/Joliet/UDF extraction onto udisks2-created partitions | Upstream layout: one FAT32 partition, or NTFS/exFAT plus UEFI:NTFS for UEFI. UEFI uses the image's `boot*.efi` loaders, or the files of its `efi*.img` or El Torito UEFI image when it has none or a broken one. BIOS (MBR) installs Syslinux 4.07 for any Syslinux 4 image or 6.04-pre1 for that exact version (`ldlinux.sys`, boot record, Syslinux MBR, and a root `syslinux.cfg` that loads the image's configuration) on FAT32, or GRUB 2.16 (`boot.img` and `core.img`) for images with that version. Boot configurations naming the ISO label are patched to the USB label (`fix_config`), with the Red Hat 8+ `inst.repo` fix. Every file, including the patched `ldlinux.sys`, is read back. ISOHybrid images ask on Start for ISO or DD mode. Needs udisks2. |
 | Windows User Experience options | Generated answer file written with the Windows media | Upstream's dialog on Start for Windows 10/11 ISOs: bypass TPM/Secure Boot/RAM, no online account, local account, this computer's regional options, no data collection, silent erase-and-install, no BitLocker, QoL improvements, SkuSiPolicy.p7b, and S-Mode (Advanced open). `autounattend.xml` goes to the media root, or `sources/$OEM$/$$/Panther/unattend.xml` without Setup-pass options. The bypass also empties `sources/appraiserres.dll` and, for build 26000+, adds upstream's signed Setup wrapper. Added files are read back like the rest. |
 | Compressed raw images | Fixed-path gzip, bzip2, xz/lzma, zstd and bsdtar providers | Decompressed output is capacity-bounded. Decoder failure or size mismatch is fatal. ZIP input should contain one disk image. |
 | VHD/VHDX conversion | Read-only `qemu-nbd` + `nbdcopy` stream of a protected source copy | Requires `qemu-nbd`, `nbdinfo`, and `nbdcopy`. Container bytes are never copied as a disk image. Parent-dependent, 4Kn, journal-replay, and ambiguous-CHS images stay rejected. |
@@ -28,7 +29,7 @@ Rufust preserves upstream concepts where each platform has a safe implementation
 
 | Capability | Why it is blocked |
 |---|---|
-| Non-hybrid Linux ISO file-copy media | Extraction exists; Syslinux/GRUB installation and per-distro boot tests do not. |
+| BIOS boot of Linux ISOs that use another Syslinux 5+ or GRUB version | Upstream downloads the matching `ldlinux.sys` or `core.img` from rufus.ie; Rufust does not download, so Start names the version and asks for UEFI (non CSM). Syslinux on NTFS, GRUB4DOS, ReactOS, and KolibriOS loaders are not installed yet. No per-distribution boot tests exist yet. |
 | Windows media on FAT32 with a WIM over 4 GB | Upstream splits `install.wim`; that needs a WIM splitter. Start explains to choose NTFS. |
 | Windows media through the native helper alone | Windows media is built through udisks2 only. |
 | Windows To Go | A WIM/ESD cannot be raw-copied. A real implementation needs partition, wimlib apply, BCD and offline-registry work. |
@@ -38,7 +39,7 @@ Rufust preserves upstream concepts where each platform has a safe implementation
 | FreeDOS | Redistributable system files and exact boot-sector provenance are not packaged yet. |
 | MS-DOS | Proprietary Microsoft system files are never bundled or fetched. |
 | Linux persistence | Partition layout and distro-specific `persistence.conf`/casper behavior need image fixtures and boot tests. |
-| Syslinux, GRUB2, GRUB4DOS and ReactOS installation | Planning types exist, but no incomplete bootloader path is exposed as success. |
+| Syslinux, GRUB2, GRUB4DOS and ReactOS as boot selections (cheat mode) | They are installed for ISO images only; the stand-alone boot selections are not offered. |
 | Windows CA 2023 signed bootloaders | Needs `EFI_EX`/`Fonts_EX` extracted from the LZX-compressed `boot.wim`; the option is not shown yet. |
 | UEFI runtime validation and Secure Boot revocation checks | Verified payload, SBAT/SVN/DBX parsing and signed update data are not packaged. |
 | Drive capture | Root must write through a user-opened file descriptor; arbitrary root-owned output paths are intentionally rejected. |
@@ -69,6 +70,18 @@ applies.
 Blocked only on Windows: ext2/3/4 creation (no Windows formatter) and ReFS
 creation (only Pro for Workstations, Enterprise, and Server editions allow it,
 through VDS).
+
+## Unreleased: Linux ISOs in ISO (file copy) mode
+
+Non-hybrid Linux (and other) ISOs are written file by file, as upstream's
+ISO Image mode: the image's UEFI loaders (or those inside its `efi.img` or
+El Torito UEFI image), and for BIOS on MBR, Syslinux 4.07 or 6.04-pre1 or
+GRUB 2.16 when the image uses a compatible version. Boot configurations that
+name the ISO label are pointed at the USB label. Images that need another
+Syslinux 5+ or GRUB version are refused for BIOS with that reason and can be
+written for UEFI; Rufust does not download boot files. ISOHybrid images now
+ask on Start whether to write in ISO Image mode (recommended) or DD Image
+mode, unless upstream treats them as DD only. Persistence stays blocked.
 
 ## Changes in 1.2.2
 

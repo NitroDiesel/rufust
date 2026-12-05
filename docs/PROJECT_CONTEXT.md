@@ -333,9 +333,15 @@ These are known follow-ups, not claims that the current release is broken:
   formatting, raw writing, Windows media, verification, cancellation, and
   disconnect during write. Automated tests, loop-backed udisks2 tests, and
   QEMU boots do not replace this gate.
+- Linux ISO file-copy follow-ups (first slice landed: UEFI, Syslinux 4/6 on
+  FAT32, GRUB 2.16 on MBR, label patching, the ISOHybrid ISO/DD choice):
+  Syslinux on NTFS, GRUB4DOS, ReactOS/KolibriOS, Rock Ridge long names and
+  symlinks (the reader uses Joliet), QEMU boot tests of real distributions,
+  then persistence. Code: `rufust-image` `linux.rs`/`fat.rs`, helper
+  `linux_media.rs`/`syslinux.rs`, dispatched from `engine::plan_iso_media`.
 - Windows media follow-ups, in `PARITY.md` order: the Windows CA 2023
   bootloader option (needs a WIM/LZX extractor for `boot.wim`), split WIM for
-  FAT32, then non-hybrid Linux ISO file-copy with Syslinux/GRUB. Rufust
+  FAT32. Rufust
   does not rewrite `boot.wim`, so the hardware bypass always uses upstream's
   `RunSynchronous` fallback from the root `autounattend.xml`.
 - Desktop theme startup currently uses `RUFUST_THEME` or `GTK_THEME`.

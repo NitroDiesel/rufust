@@ -80,6 +80,19 @@ dialog, and UAC. The Windows zip ships `LICENSE.txt` and this file.
 - `crates/rufust-helper/assets/ms-sys/`: Windows 7 MBR and NTFS/FAT32 boot
   record byte arrays from upstream Rufus `src/ms-sys/inc/` (ms-sys,
   GPL-2.0-or-later), converted unchanged; see `PROVENANCE.md` there.
+- `crates/rufust-helper/assets/syslinux/`: Syslinux 4.07 and 6.04-pre1
+  `ldlinux.sys`/`ldlinux.bss` from upstream Rufus `res/syslinux/` (Syslinux,
+  GPL-2.0-or-later), unchanged; source:
+  <https://www.kernel.org/pub/linux/utils/boot/syslinux/>. Digests are in
+  `PROVENANCE.md` there; a unit test pins them. Their installer logic is
+  ported from Syslinux `libinstaller` (GPL-2.0-or-later).
+- `crates/rufust-helper/assets/grub2/core.img`: GNU GRUB 2.16 `core.img`
+  from upstream Rufus `res/grub2/` (GPL-3.0-or-later), unchanged; source:
+  <https://www.gnu.org/software/grub/>. Build commands and digest are in
+  `PROVENANCE.md` there.
+- `crates/rufust-helper/assets/ms-sys/mbr_syslinux_0x0.bin` and
+  `mbr_grub2_0x0.bin`: the Syslinux 6.02 `mbr.bin` and GRUB 2.16 `boot.img`
+  MBR code arrays from upstream Rufus `src/ms-sys/inc/`, converted unchanged.
 - `crates/rufust-helper/assets/setup/`: upstream Rufus's signed Windows 11
   Setup wrapper (`res/setup/setup_x64.exe`, `setup_arm64.exe`) and its source
   `setup.c` (GPL-3.0-or-later), unchanged. Digests are in `PROVENANCE.md`
