@@ -91,6 +91,9 @@ export component AppWindow inherits Window {
     in-out property <bool> show-silent-warning: false;
     in-out property <bool> show-log: false;
     in-out property <string> log-text: "";
+    // One line beside the Log title: where it was saved, or that the
+    // persistent log is on.
+    in-out property <string> log-note: "";
     in-out property <bool> show-about: false;
     in-out property <bool> show-advanced: false;
     in-out property <string> capability-hint: "";
@@ -118,6 +121,7 @@ export component AppWindow inherits Window {
     callback silent-accepted();
     callback silent-rejected();
     callback toggle-log();
+    callback save-log();
     callback toggle-about();
     callback toggle-advanced();
     callback toggle-theme();
@@ -576,7 +580,10 @@ export component AppWindow inherits Window {
     if root.show-log: ModalOverlay {
         dismiss => { root.toggle-log(); }
         restore-focus => { log-close.focus-button(); }
-        advance-focus => { log-close.focus-button(); }
+        advance-focus => {
+            if log-save.has-keyboard-focus { log-close.focus-button(); }
+            else { log-save.focus-button(); }
+        }
         DialogPanel {
             width: min(560px, parent.width - 32px);
             height: min(460px, parent.height - 32px);
@@ -588,13 +595,31 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     spacing: Theme.space-2;
                     Text {
-                        horizontal-stretch: 1;
                         text: "Log";
                         color: Theme.text;
                         font-family: Theme.display-font;
                         font-size: 16px;
                         font-weight: 600;
                         vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: root.log-note;
+                        color: Theme.muted;
+                        font-family: Theme.body-font;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        accessible-role: text;
+                        accessible-label: root.log-note;
+                    }
+                    log-save := WorkbenchButton {
+                        text: "Save";
+                        enabled: root.log-text != "";
+                        handles-escape: true;
+                        clicked => { root.save-log(); }
+                        escape-pressed => { root.toggle-log(); }
                     }
                     log-close := WorkbenchButton {
                         text: "Close";

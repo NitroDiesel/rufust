@@ -23,6 +23,8 @@ use crate::units::{SizeUnit, SpeedUnit};
 use crate::wue::{self, WueOption};
 
 pub const DEFAULT_VOLUME_LABEL: &str = "RUFUST";
+/// The Log window keeps this many of the newest lines.
+const MAX_LOG_LINES: usize = 500;
 /// Upstream's name for a whole-device filesystem without a partition table.
 pub const SUPER_FLOPPY_LABEL: &str = "Super Floppy Disk";
 /// Largest file FAT32 can store.
@@ -57,6 +59,11 @@ impl BootSelection {
             "Windows To Go" => Self::WindowsToGo,
             _ => Self::DiskOrIso,
         }
+    }
+
+    /// Whether this choice writes an image, so the Select button is shown.
+    pub fn uses_image(self) -> bool {
+        matches!(self, Self::DiskOrIso | Self::WindowsToGo)
     }
 }
 
@@ -111,6 +118,8 @@ pub struct AppState {
     pub status_active: bool,
     pub status_line: String,
     pub log: Vec<String>,
+    /// Oldest log lines `push_log` has discarded to keep the log bounded.
+    log_dropped: usize,
     pub capability_hint: String,
     capabilities: rufust_core::capability::CapabilityReport,
     /// How writes run here, or why they cannot.
@@ -159,6 +168,7 @@ impl AppState {
             status_active: false,
             status_line: "Select a device and image, then Start.".into(),
             log: vec![format!("Rufust {} ready.", env!("CARGO_PKG_VERSION"))],
+            log_dropped: 0,
             capability_hint: String::new(),
             capabilities,
             backend: detect_backend(),
@@ -174,8 +184,73 @@ impl AppState {
 
     pub fn push_log(&mut self, line: String) {
         self.log.push(line);
-        if self.log.len() > 500 {
-            self.log.drain(0..self.log.len() - 500);
+        if self.log.len() > MAX_LOG_LINES {
+            let excess = self.log.len() - MAX_LOG_LINES;
+            self.log.drain(0..excess);
+            self.log_dropped += excess;
+        }
+    }
+
+    /// Whether the Windows User Experience dialog offers the expert-only
+    /// choices: while Advanced is open, or after Ctrl+Alt+E, as upstream's
+    /// `ExpertMode`.
+    pub fn expert(&self, advanced_open: bool) -> bool {
+        advanced_open || self.settings.expert_mode
+    }
+
+    pub fn set_show_advanced(&mut self, show: bool) {
+        self.settings.show_advanced = show;
+        self.settings.save();
+    }
+
+    pub fn toggle_expert_mode(&mut self) -> bool {
+        let on = self.settings.toggle_expert_mode();
+        self.settings.save();
+        on
+    }
+
+    pub fn toggle_persistent_log(&mut self) -> bool {
+        let on = self.settings.toggle_persistent_log();
+        self.settings.save();
+        on
+    }
+
+    /// The window switched to `dark` by hand.
+    pub fn remember_theme(&mut self, dark: bool) {
+        self.settings
+            .remember_theme(dark, crate::desktop::prefers_dark());
+        self.settings.save();
+    }
+
+    /// A dropped image is meant to be written, so the boot selection moves to
+    /// an image choice if it is not on one, as picking it with Select would
+    /// have required.
+    pub fn prepare_for_dropped_image(&mut self) {
+        if !self.boot_selection.uses_image() {
+            self.select_boot(BootSelection::DiskOrIso);
+            self.push_log(format!(
+                "Boot selection changed to {} for the dropped image.",
+                BootSelection::DiskOrIso.label()
+            ));
+        }
+    }
+
+    /// With the persistent log on, append this session's log to `rufust.log`
+    /// beside the settings. Failing to write only loses the log.
+    pub fn persist_session_log(&self) {
+        if !self.settings.persistent_log {
+            return;
+        }
+        let Some(dir) = crate::settings::directory() else {
+            return;
+        };
+        if let Err(error) = crate::session_log::append_session(
+            &dir,
+            std::time::SystemTime::now(),
+            self.log_dropped,
+            &self.log,
+        ) {
+            eprintln!("Could not append to the persistent log: {error}");
         }
     }
 
@@ -414,10 +489,7 @@ impl AppState {
         self.capability_hint = hints.join(" ");
 
         let has_device = self.selected().is_some();
-        let needs_image = matches!(
-            self.boot_selection,
-            BootSelection::DiskOrIso | BootSelection::WindowsToGo
-        );
+        let needs_image = self.boot_selection.uses_image();
         let has_image = self.image_path.is_some();
         self.can_start = has_device
             && !self.is_busy
@@ -1556,6 +1628,62 @@ mod tests {
             ..Default::default()
         });
         report
+    }
+
+    #[test]
+    fn expert_mode_offers_s_mode_without_opening_advanced() {
+        let mut st = AppState::new();
+        st.settings = Settings::default();
+        st.devices = vec![sample_device()];
+        st.selected_device = Some(0);
+        inspect(&mut st, windows_11_report());
+        st.filesystem_label = "NTFS".into();
+        st.recompute();
+
+        assert!(!st.expert(false));
+        assert!(st.expert(true));
+        let offered = |st: &AppState, advanced: bool| {
+            st.wue_prompt(st.expert(advanced))
+                .expect("prompt")
+                .options
+                .contains(&WueOption::ForceSMode)
+        };
+        assert!(!offered(&st, false));
+        assert!(offered(&st, true));
+        st.settings.expert_mode = true;
+        assert!(offered(&st, false));
+    }
+
+    #[test]
+    fn a_dropped_image_moves_the_boot_selection_to_an_image_choice() {
+        let mut st = AppState::new();
+        st.select_boot(BootSelection::NonBootable);
+        st.prepare_for_dropped_image();
+        assert_eq!(st.boot_selection, BootSelection::DiskOrIso);
+        assert!(st
+            .log
+            .last()
+            .is_some_and(|line| line.contains("Disk or ISO image")));
+        // Windows To Go also takes an image, so it is left alone.
+        st.select_boot(BootSelection::WindowsToGo);
+        let lines = st.log.len();
+        st.prepare_for_dropped_image();
+        assert_eq!(st.boot_selection, BootSelection::WindowsToGo);
+        assert_eq!(st.log.len(), lines);
+        assert!(!BootSelection::NonBootable.uses_image());
+        assert!(!BootSelection::FreeDos.uses_image());
+    }
+
+    #[test]
+    fn the_bounded_log_counts_what_it_drops() {
+        let mut st = AppState::new();
+        let kept = st.log.len();
+        for index in 0..(MAX_LOG_LINES + 10) {
+            st.push_log(format!("line {index}"));
+        }
+        assert_eq!(st.log.len(), MAX_LOG_LINES);
+        assert_eq!(st.log_dropped, kept + 10);
+        assert_eq!(st.log.last().map(String::as_str), Some("line 509"));
     }
 
     #[test]
