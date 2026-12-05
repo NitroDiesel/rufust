@@ -41,10 +41,11 @@ use windows_sys::Win32::Storage::FileSystem::SetVolumeLabelW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use crate::engine::{
-    self, boot_record_start, copy_windows_files, plan_windows_media, refuse_blocking_risks,
-    verify_windows_files, Meter, RawDisk, Reporter, BAD_BLOCK_CHUNK, MIB, VERIFY_CHUNK,
+    self, boot_record_start, copy_iso_files, plan_iso_media, refuse_blocking_risks,
+    verify_copied_files, IsoMedia, Meter, RawDisk, Reporter, BAD_BLOCK_CHUNK, MIB, VERIFY_CHUNK,
 };
-use crate::windows_media::{self as winmedia, Span};
+use crate::linux_media::{self, BootDisk, LinuxMediaPlan};
+use crate::windows_media::{self as winmedia, CopiedFile, Span};
 use crate::{check_cancel, emit, fat32, hex_lower, EventSink, ExecutionOptions, HelperError};
 use disk::{AlignedBuffer, Disk, PartitionSpec, VolumeLock, GPT_BASIC_DATA};
 
@@ -119,12 +120,16 @@ pub fn validate_request(request: &HelperRequest) -> Result<(), HelperError> {
                     }
                 },
                 WriteMode::IsoFileCopy => {
-                    if source.kind != ImageSourceKind::Iso {
+                    if !matches!(
+                        source.kind,
+                        ImageSourceKind::Iso | ImageSourceKind::IsoHybrid
+                    ) {
                         return Err(HelperError::Operation(
                             "file-copy media needs an ISO image".into(),
                         ));
                     }
-                    winmedia::requirements(format.filesystem, format.scheme, format.boot_mode)?;
+                    // Windows media also refuses exFAT for BIOS once the image is listed.
+                    linux_media::requirements(format.filesystem, format.scheme, format.boot_mode)?;
                     format::provider_name(format.filesystem)?;
                 }
                 _ => {
@@ -345,6 +350,7 @@ pub fn execute(
             )?;
         }
         HelperOperation::WriteMedia {
+            source,
             format,
             verification,
             bad_blocks,
@@ -354,10 +360,11 @@ pub fn execute(
             let file = source_file
                 .as_ref()
                 .ok_or_else(|| HelperError::Operation("bound source missing".into()))?;
-            write_windows_media(
+            write_iso_media(
                 &target,
                 file,
                 MediaOptions {
+                    source_path: &source.path,
                     format,
                     verification: *verification,
                     bad_blocks: *bad_blocks,
@@ -819,19 +826,21 @@ fn partition_label(scheme: PartitionScheme) -> &'static str {
 }
 
 struct MediaOptions<'a> {
+    source_path: &'a Path,
     format: &'a FormatSpec,
     verification: VerificationLevel,
     bad_blocks: bool,
     customization: Option<&'a WindowsCustomization>,
 }
 
-fn write_windows_media(
+fn write_iso_media(
     target: &Target<'_>,
     source: &File,
     options: MediaOptions<'_>,
     report: &mut Reporter<'_>,
 ) -> Result<(), HelperError> {
     let MediaOptions {
+        source_path,
         format,
         verification,
         bad_blocks,
@@ -839,15 +848,16 @@ fn write_windows_media(
     } = options;
     let cancel = target.cancel;
     // Everything that can be checked is checked before the first write.
-    let mut plan = plan_windows_media(
+    let mut plan = plan_iso_media(
         source,
+        source_path,
         format,
         customization,
         target.identity.size_bytes,
         target.sector(),
         report,
     )?;
-    let (needs, layout) = (plan.needs, plan.layout);
+    let (needs, layout) = (plan.needs(), plan.layout());
 
     let (locks, disk) = target.open(report)?;
     if bad_blocks {
@@ -908,10 +918,10 @@ fn write_windows_media(
     }
     check_cancel(cancel)?;
 
-    report.stage(ProgressStage::ExtractingFiles, "Copying Windows files");
+    report.stage(ProgressStage::ExtractingFiles, plan.copy_detail());
     let root = volume_root(&data, cancel)?;
     disk.confirm()?;
-    let copies = copy_windows_files(&mut plan, &root, cancel, report)?;
+    let mut copies = copy_iso_files(&mut plan, &root, cancel, report)?;
     report.stage(ProgressStage::Syncing, "Flushing the copied files");
     disk::flush_volume(&data)?;
     check_cancel(cancel)?;
@@ -921,8 +931,19 @@ fn write_windows_media(
             ProgressStage::InstallingBootloader,
             "Writing BIOS boot code",
         );
-        install_bios_boot_code(&disk, &data, layout.data.offset, format.filesystem)?;
-        report.log("Installed the Windows 7 MBR and the partition boot record.");
+        match &plan {
+            IsoMedia::Windows(_) => {
+                install_bios_boot_code(&disk, &data, layout.data.offset, format.filesystem)?;
+                report.log("Installed the Windows 7 MBR and the partition boot record.");
+            }
+            IsoMedia::Linux(linux) => {
+                if let Some(ldlinux) =
+                    install_linux_bios(&disk, &data, linux, layout.data.offset, report)?
+                {
+                    copies.push(CopiedFile::of(root.join("ldlinux.sys"), &ldlinux));
+                }
+            }
+        }
     }
     if uefi.is_some() && !gpt {
         disk::set_mbr_type(&disk, 1, 0xef)?;
@@ -933,10 +954,77 @@ fn write_windows_media(
         // A dismount drops the cache, so the files are read from the device.
         disk::cycle_volume(&data)?;
         let root = volume_root(&data, cancel)?;
-        verify_windows_files(&copies, &root, &root, cancel, report)?;
+        verify_copied_files(&copies, &root, &root, cancel, report)?;
     }
     disk::show_volume(&data, letter);
     Ok(())
+}
+
+/// Syslinux or GRUB 2 for a Linux image. Sectors before the data partition
+/// (the MBR and GRUB's core.img) are written through the disk; the
+/// partition's own sectors (Syslinux's boot record and `ldlinux.sys`)
+/// through the locked, still-mounted volume, as the Windows boot records
+/// are. Returns the patched `ldlinux.sys` contents for verification.
+fn install_linux_bios(
+    disk: &Disk,
+    data: &Volume,
+    plan: &LinuxMediaPlan,
+    data_offset: u64,
+    report: &mut Reporter<'_>,
+) -> Result<Option<Vec<u8>>, HelperError> {
+    if disk.sector != 512 {
+        return Err(HelperError::Operation(
+            "BIOS boot loaders are installed on 512-byte-sector drives only".into(),
+        ));
+    }
+    let lock = VolumeLock::acquire_mounted(data)?;
+    let mut read = |offset: u64, buf: &mut [u8]| -> Result<(), HelperError> {
+        let mut staged = AlignedBuffer::new(buf.len());
+        if offset < data_offset {
+            if offset + buf.len() as u64 > data_offset {
+                return Err(HelperError::Operation(
+                    "boot code read crosses the partition".into(),
+                ));
+            }
+            disk.read_at(offset, staged.as_mut_slice())?;
+        } else {
+            lock.read_at(offset - data_offset, staged.as_mut_slice())?;
+        }
+        buf.copy_from_slice(staged.as_slice());
+        Ok(())
+    };
+    let mut write = |offset: u64, buf: &[u8]| -> Result<(), HelperError> {
+        let mut staged = AlignedBuffer::new(buf.len());
+        staged.as_mut_slice().copy_from_slice(buf);
+        disk.confirm()?;
+        if offset < data_offset {
+            if offset + buf.len() as u64 > data_offset {
+                return Err(HelperError::Operation(
+                    "boot code write crosses the partition".into(),
+                ));
+            }
+            disk.write_at(offset, staged.as_slice())
+        } else {
+            Ok(lock.write_at(offset - data_offset, staged.as_slice())?)
+        }
+    };
+    let mut lines = Vec::new();
+    let ldlinux = plan.install_bios(
+        &mut BootDisk {
+            read: &mut read,
+            write: &mut write,
+        },
+        data_offset,
+        &mut |line| lines.push(line),
+    )?;
+    lock.flush()?;
+    disk.flush()?;
+    drop(lock);
+    disk.rescan();
+    for line in lines {
+        report.log(line);
+    }
+    Ok(ldlinux)
 }
 
 fn install_bios_boot_code(

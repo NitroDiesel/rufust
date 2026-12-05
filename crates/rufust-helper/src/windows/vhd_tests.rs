@@ -357,6 +357,112 @@ fn builds_windows_installer_media() {
     }
 }
 
+/// A non-hybrid Linux ISO in ISO (file copy) mode: Syslinux 4 for BIOS on
+/// FAT32 with config files pointed at the USB label, and UEFI on NTFS with
+/// the UEFI:NTFS partition.
+#[test]
+#[ignore = "needs an elevated shell and an attached VHD in RUFUST_TEST_DISK"]
+fn builds_linux_iso_file_copy_media() {
+    let Some(identity) = target("RUFUST_TEST_DISK") else {
+        return;
+    };
+    let iso = scratch("live.iso");
+    std::fs::write(
+        &iso,
+        crate::linux_media::fixture::live_image("4.07", "2.12"),
+    )
+    .expect("ISO fixture");
+    let size = std::fs::metadata(&iso).expect("size").len();
+    for (scheme, boot_mode, filesystem, label) in [
+        (
+            PartitionScheme::Mbr,
+            BootMode::Dual,
+            FileSystem::Fat32,
+            "LIVE MEDIA",
+        ),
+        (
+            PartitionScheme::Gpt,
+            BootMode::Uefi,
+            FileSystem::Ntfs,
+            "Live Media",
+        ),
+    ] {
+        let mut spec = format(scheme, filesystem, label);
+        spec.boot_mode = boot_mode;
+        let events = run(
+            &identity,
+            HelperOperation::WriteMedia {
+                write_mode: WriteMode::IsoFileCopy,
+                source: SourceSpec {
+                    path: iso.clone(),
+                    kind: ImageSourceKind::Iso,
+                    size_bytes: size,
+                    decompressed_size_bytes: None,
+                    expected_sha256: None,
+                },
+                format: spec,
+                verification: VerificationLevel::FullReadback,
+                bad_blocks: false,
+                install_bootloader: None,
+                windows_customization: None,
+            },
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            HelperEvent::Progress {
+                stage: ProgressStage::Verifying,
+                ..
+            }
+        )));
+        let (name, volume_label, root) = describe(&identity, MIB);
+        assert_eq!(name, filesystem.as_str());
+        assert_eq!(volume_label, label);
+        let vmlinuz = std::fs::read(root.join("live").join("vmlinuz")).expect("vmlinuz");
+        assert_eq!(vmlinuz.len(), 70_000);
+        assert!(root.join("efi").join("boot").join("bootx64.efi").is_file());
+        let isolinux = std::fs::read_to_string(root.join("isolinux").join("isolinux.cfg"))
+            .expect("isolinux.cfg");
+        let patched = if filesystem == FileSystem::Fat32 {
+            "LIVE\\x20MEDIA"
+        } else {
+            "Live\\x20Media"
+        };
+        assert!(isolinux.contains(patched), "{isolinux}");
+
+        let mbr = read_disk(&identity, 0, 512);
+        if scheme == PartitionScheme::Mbr {
+            // Syslinux: its MBR, an active partition, its boot sector, and
+            // a patched ldlinux.sys (verified with the other files).
+            assert_eq!(&mbr[..440], crate::syslinux::MBR_SYSLINUX);
+            assert_eq!(mbr[446], 0x80);
+            let ld = crate::syslinux::Ldlinux::embedded(false);
+            let vbr = read_disk(&identity, MIB, 512);
+            assert_eq!(&vbr[3..11], &ld.bss[3..11]);
+            assert_eq!(&vbr[0x52..0x5a], b"FAT32   ");
+            let written = std::fs::read(root.join("ldlinux.sys")).expect("ldlinux.sys");
+            assert_eq!(written.len(), ld.file_bytes().len());
+            assert_ne!(written, ld.file_bytes(), "ldlinux.sys was patched");
+            let cfg = std::fs::read_to_string(root.join("syslinux.cfg")).expect("syslinux.cfg");
+            assert!(cfg.contains("CONFIG /isolinux/isolinux.cfg"), "{cfg}");
+        } else {
+            assert_eq!(mbr[446 + 4], 0xee, "protective MBR");
+            assert!(!root.join("ldlinux.sys").exists());
+            let span = winmedia::plan_layout(
+                identity.size_bytes,
+                u64::from(identity.logical_sector_size),
+                scheme,
+                true,
+            )
+            .expect("layout")
+            .uefi_ntfs
+            .expect("UEFI:NTFS");
+            let (name, _, root) = describe(&identity, span.offset);
+            assert_eq!(name, "FAT");
+            assert!(root.join("EFI").join("Boot").join("bootx64.efi").is_file());
+        }
+    }
+}
+
 fn winmedia_mbr() -> Vec<u8> {
     let mut sector = vec![0u8; 512];
     winmedia::patch_mbr(&mut sector).expect("patch");

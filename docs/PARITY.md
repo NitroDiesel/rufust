@@ -16,7 +16,8 @@ remains the authority on what a release enables.
 |---|---|---|
 | Device list with hot-plug refresh | done | sysfs + mountinfo; system disks rejected. |
 | List USB hard drives (advanced) | done | Expert option. |
-| Boot selection: Disk or ISO image | partial | Raw, ISOHybrid, compressed, VHD/VHDX, and Windows ISOs done (0.1.6); non-hybrid Linux ISO file-copy planned. |
+| Boot selection: Disk or ISO image | partial | Raw, ISOHybrid, compressed, VHD/VHDX, and Windows ISOs done (0.1.6). Linux and other ISOs in ISO (file copy) mode: UEFI loaders (as files or from `efi.img`/El Torito), Syslinux 4.07 or 6.04-pre1 and GRUB 2.16 for BIOS, label patching of boot configs; upstream downloads other Syslinux/GRUB versions, Rufust refuses BIOS for those with the reason and still writes them for UEFI. GRUB4DOS, ReactOS, KolibriOS, and Syslinux on NTFS are not installed yet. |
+| ISOHybrid: "Write in ISO Image mode (Recommended)" or "DD Image mode" | done | Asked on Start, as upstream, unless the image is DD-only (Manjaro, Pop!_OS, Proxmox, openSUSE installers, UEFI GRUB without FAT); ISO mode is shown disabled with its reason when the options cannot build it. |
 | Boot selection: Non bootable | done | Format only. |
 | Boot selection: FreeDOS | planned | Needs redistributable FreeDOS files and boot sectors. |
 | Boot selection: Syslinux, ReactOS, GRUB, GRUB4DOS, UEFI:NTFS (cheat mode) | planned | UEFI:NTFS payload is bundled (0.1.6); the cheat-mode entries follow bootloader installation. |
@@ -82,7 +83,7 @@ remains the authority on what a release enables.
 2. ~~Windows User Experience options through `autounattend.xml`~~ (1.0.0);
    the Windows CA 2023 bootloader option remains.
 3. ~~Plug-and-play AppImage through udisks2~~ (0.1.6).
-4. Non-hybrid Linux ISO file-copy with Syslinux/GRUB, then persistence.
+4. ~~Non-hybrid Linux ISO file-copy with Syslinux/GRUB~~ (first slice: UEFI, Syslinux 4/6 on FAT32, GRUB 2.16); remaining: Syslinux on NTFS, GRUB4DOS, ReactOS/KolibriOS, Rock Ridge names, boot tests; then persistence.
 5. FreeDOS, bad-block passes, extended label/icon, old-BIOS fixes, Rufus MBR.
 6. Drive capture, Windows To Go, ISO download, revocation checks, i18n.
 

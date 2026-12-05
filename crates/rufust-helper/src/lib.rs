@@ -60,8 +60,11 @@ const DECODER_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 mod engine;
 #[cfg(any(windows, test))]
 mod fat32;
+mod linux_media;
+pub use linux_media::bios_boot_unavailable;
 #[cfg(target_os = "linux")]
 mod source_snapshot;
+mod syslinux;
 #[cfg(target_os = "linux")]
 mod udisks;
 #[cfg(target_os = "linux")]
