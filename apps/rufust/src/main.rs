@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use helper_client::{RunningHelper, WorkerMessage};
 use hotplug::BlockDeviceWatcher;
+use rufust_core::plan::BadBlockPasses;
 use rufust_helper_protocol::{HelperEvent, HelperResult};
 use slint::{
     CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
@@ -126,6 +127,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "32 KB",
         "64 KB",
     ]));
+    ui.set_bad_block_pass_choices(ModelRc::new(VecModel::from(
+        BadBlockPasses::ALL
+            .iter()
+            .map(|passes| SharedString::from(passes.label()))
+            .collect::<Vec<_>>(),
+    )));
     ui.set_size_unit_choices(ModelRc::new(VecModel::from(
         units::SizeUnit::ALL
             .iter()
@@ -413,6 +420,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
+        ui.on_bad_block_passes_selected(move |v| {
+            if let Some(ui) = ui_weak.upgrade() {
+                state.borrow_mut().bad_block_passes =
+                    BadBlockPasses::from_label(&v).unwrap_or_default();
+                apply_state_to_ui(&ui, &state.borrow());
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
         ui.on_size_unit_selected(move |v| {
             if let Some(ui) = ui_weak.upgrade() {
                 state
@@ -442,6 +460,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut st = state.borrow_mut();
                 st.quick_format = ui.get_quick_format();
                 st.check_bad_blocks = ui.get_check_bad_blocks();
+                st.read_extended_label(ui.get_extended_label());
                 st.verify_write = ui.get_verify_write();
                 st.list_usb_hdd = ui.get_list_usb_hdd();
                 st.list_fixed_disks = ui.get_list_fixed_disks();
@@ -486,6 +505,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 st.volume_label = ui.get_volume_label().to_string();
                 st.quick_format = ui.get_quick_format();
                 st.check_bad_blocks = ui.get_check_bad_blocks();
+                st.read_extended_label(ui.get_extended_label());
                 st.verify_write = ui.get_verify_write();
                 st.windows_customization = None;
                 if st.build_confirm().is_ok() {
@@ -955,6 +975,9 @@ fn apply_state_to_ui(ui: &AppWindow, state: &AppState) {
     ui.set_cluster_size(state.cluster_label.clone().into());
     ui.set_volume_label(state.volume_label.clone().into());
     ui.set_volume_label_note(state.volume_label_note().into());
+    ui.set_bad_block_passes(state.bad_block_passes.label().into());
+    ui.set_extended_label_enabled(state.extended_label_applies());
+    ui.set_extended_label(state.extended_label && state.extended_label_applies());
     ui.set_persistence_enabled(state.persistence_enabled);
     ui.set_persistence_max_gb(state.persistence_max_gb as f32);
     ui.set_persistence_gb(state.persistence_gb as f32);
