@@ -7,14 +7,16 @@ use std::path::PathBuf;
 
 use rufust_core::device::{DeviceFingerprint, DeviceNumber};
 use rufust_core::plan::{
-    BootMode, FileSystem, ImageSourceKind, PartitionScheme, VerificationLevel, WriteMode,
+    BadBlockPasses, BootMode, FileSystem, ImageSourceKind, PartitionScheme, VerificationLevel,
+    WriteMode,
 };
 use rufust_core::progress::{Cancellability, JobId, ProgressStage, ProgressUnit};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Bump on any incompatible wire change.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Bump on any incompatible wire change. Version 2 replaced the bad-block
+/// flag with the passes to run and added the extended label.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Hard ceiling for one request or event. Protocol messages are normally only
 /// a few kilobytes; the bound prevents an untrusted peer from growing memory
@@ -51,6 +53,42 @@ pub struct FormatSpec {
     pub cluster_size: Option<u32>,
     pub persistence_bytes: u64,
     pub quick_format: bool,
+    /// The label as typed, before it was shortened for the file system. When
+    /// set, the engine adds an `autorun.inf` and an `autorun.ico` that give the
+    /// volume this label and the Rufus icon, unless the volume already has an
+    /// `autorun.inf`: upstream's "Create extended label and icon files".
+    #[serde(default)]
+    pub extended_label: Option<String>,
+}
+
+/// Longest extended label: upstream's 128-character buffer, less its NUL.
+pub const MAX_EXTENDED_LABEL_CHARS: usize = 127;
+
+impl FormatSpec {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if let Some(label) = &self.extended_label {
+            // The label becomes a line of an INF file, so a line break would
+            // let it add keys of its own.
+            if label.chars().count() > MAX_EXTENDED_LABEL_CHARS
+                || label.chars().any(char::is_control)
+            {
+                return Err(ProtocolError::InvalidRequest(
+                    "invalid extended label".into(),
+                ));
+            }
+            // Windows reads autorun.inf; upstream turns the option off for
+            // the file systems it cannot use on, as these.
+            if matches!(
+                self.filesystem,
+                FileSystem::Ext2 | FileSystem::Ext3 | FileSystem::Ext4 | FileSystem::Refs
+            ) {
+                return Err(ProtocolError::InvalidRequest(
+                    "extended label files need a FAT, exFAT, NTFS, or UDF volume".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Longest local account name accepted, as upstream's `MAX_USERNAME_LENGTH`.
@@ -162,7 +200,8 @@ pub enum HelperOperation {
         source: SourceSpec,
         format: FormatSpec,
         verification: VerificationLevel,
-        bad_blocks: bool,
+        /// Test the whole device first, with these passes and patterns.
+        bad_blocks: Option<BadBlockPasses>,
         install_bootloader: Option<String>,
         /// Windows User Experience choices for Windows installer media.
         #[serde(default)]
@@ -171,7 +210,8 @@ pub enum HelperOperation {
     /// Format only.
     FormatMedia {
         format: FormatSpec,
-        bad_blocks: bool,
+        /// Test the whole device first, with these passes and patterns.
+        bad_blocks: Option<BadBlockPasses>,
     },
     /// Capture the device to a raw image file (user-owned path via fd in future).
     CaptureImage {
@@ -208,10 +248,19 @@ impl HelperRequest {
         }
         match &self.operation {
             HelperOperation::WriteMedia {
+                write_mode,
                 source,
+                format,
                 windows_customization,
                 ..
             } => {
+                format.validate()?;
+                // A disk image brings its own partitions and files.
+                if *write_mode == WriteMode::DdImage && format.extended_label.is_some() {
+                    return Err(ProtocolError::InvalidRequest(
+                        "extended label files do not apply to a disk-image write".into(),
+                    ));
+                }
                 if !source.path.is_absolute() {
                     return Err(ProtocolError::InvalidRequest(
                         "source path must be absolute".into(),
@@ -228,7 +277,7 @@ impl HelperRequest {
                     ));
                 }
             }
-            HelperOperation::FormatMedia { .. } => {}
+            HelperOperation::FormatMedia { format, .. } => format.validate()?,
         }
         Ok(())
     }
@@ -387,9 +436,10 @@ mod tests {
                     cluster_size: None,
                     persistence_bytes: 0,
                     quick_format: true,
+                    extended_label: None,
                 },
                 verification: VerificationLevel::FullReadback,
-                bad_blocks: false,
+                bad_blocks: None,
                 install_bootloader: None,
                 windows_customization: None,
             },
@@ -453,6 +503,148 @@ mod tests {
         assert!(!json.contains("windows_customization"));
         let decoded: HelperRequest = decode_line(json.as_bytes()).expect("decode");
         assert_eq!(decoded, sample_request());
+    }
+
+    #[test]
+    fn bad_block_passes_and_extended_label_round_trip() {
+        let mut req = sample_request();
+        if let HelperOperation::WriteMedia {
+            write_mode,
+            bad_blocks,
+            format,
+            ..
+        } = &mut req.operation
+        {
+            *write_mode = WriteMode::IsoFileCopy;
+            *bad_blocks = Some(BadBlockPasses::FourTlc);
+            format.extended_label = Some("My stick – 日本語".into());
+        }
+        let bytes = encode_line(&req).expect("encode");
+        let json = String::from_utf8(bytes.clone()).expect("UTF-8");
+        assert!(json.contains("\"bad_blocks\":\"FourTlc\""), "{json}");
+        let decoded: HelperRequest = decode_line(&bytes).expect("decode");
+        assert_eq!(decoded, req);
+        decoded.validate().expect("valid");
+
+        // Only the listed choices exist.
+        assert!(
+            decode_line::<HelperRequest>(json.replace("FourTlc", "FiveHundred").as_bytes())
+                .is_err()
+        );
+        assert!(
+            decode_line::<HelperRequest>(json.replace("\"FourTlc\"", "true").as_bytes()).is_err()
+        );
+    }
+
+    #[test]
+    fn requests_without_an_extended_label_still_decode() {
+        let json = String::from_utf8(encode_line(&sample_request()).expect("encode"))
+            .expect("UTF-8")
+            .replace(",\"extended_label\":null", "");
+        assert!(!json.contains("extended_label"));
+        let decoded: HelperRequest = decode_line(json.as_bytes()).expect("decode");
+        assert_eq!(decoded, sample_request());
+    }
+
+    #[test]
+    fn an_extended_label_cannot_add_inf_keys_or_grow_without_bound() {
+        let check = |label: &str| {
+            let mut req = sample_request();
+            if let HelperOperation::WriteMedia {
+                write_mode, format, ..
+            } = &mut req.operation
+            {
+                *write_mode = WriteMode::IsoFileCopy;
+                format.extended_label = Some(label.into());
+            }
+            req.validate()
+        };
+        assert!(check("").is_ok());
+        assert!(check(&"ü".repeat(MAX_EXTENDED_LABEL_CHARS)).is_ok());
+        assert!(check(&"ü".repeat(MAX_EXTENDED_LABEL_CHARS + 1)).is_err());
+        for hostile in [
+            "a\nopen = evil.exe",
+            "a\r\nb",
+            "tab\there",
+            "nul\0",
+            "\u{85}",
+        ] {
+            assert!(check(hostile).is_err(), "{hostile:?}");
+        }
+        // Format-only requests are checked too.
+        let mut req = sample_request();
+        let HelperOperation::WriteMedia { format, .. } = req.operation.clone() else {
+            unreachable!("sample is a write")
+        };
+        let format_only = |format: FormatSpec| HelperOperation::FormatMedia {
+            format,
+            bad_blocks: None,
+        };
+        req.operation = format_only(FormatSpec {
+            extended_label: Some("a\nb".into()),
+            ..format.clone()
+        });
+        assert!(req.validate().is_err());
+        req.operation = format_only(FormatSpec {
+            extended_label: Some("Fine".into()),
+            ..format.clone()
+        });
+        req.validate().expect("a format with an extended label");
+    }
+
+    #[test]
+    fn an_extended_label_needs_a_file_system_windows_can_read_and_a_file_copy() {
+        let mut req = sample_request();
+        let HelperOperation::WriteMedia { format, .. } = req.operation.clone() else {
+            unreachable!("sample is a write")
+        };
+        let format = FormatSpec {
+            extended_label: Some("Label".into()),
+            ..format
+        };
+        // A disk image brings its own partitions and files.
+        assert!(req.validate().is_ok());
+        if let HelperOperation::WriteMedia {
+            format: slot,
+            write_mode,
+            ..
+        } = &mut req.operation
+        {
+            *slot = format.clone();
+            assert_eq!(*write_mode, WriteMode::DdImage);
+        }
+        assert!(req.validate().is_err());
+        for filesystem in [
+            FileSystem::Ext2,
+            FileSystem::Ext3,
+            FileSystem::Ext4,
+            FileSystem::Refs,
+        ] {
+            req.operation = HelperOperation::FormatMedia {
+                format: FormatSpec {
+                    filesystem,
+                    ..format.clone()
+                },
+                bad_blocks: None,
+            };
+            assert!(req.validate().is_err(), "{filesystem:?}");
+        }
+        for filesystem in [
+            FileSystem::Fat,
+            FileSystem::Fat32,
+            FileSystem::ExFat,
+            FileSystem::Ntfs,
+            FileSystem::Udf,
+        ] {
+            req.operation = HelperOperation::FormatMedia {
+                format: FormatSpec {
+                    filesystem,
+                    ..format.clone()
+                },
+                bad_blocks: None,
+            };
+            assert!(req.validate().is_ok(), "{filesystem:?}");
+        }
     }
 
     #[test]

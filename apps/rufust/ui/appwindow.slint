@@ -57,6 +57,11 @@ export component AppWindow inherits Window {
 
     in-out property <bool> quick-format: true;
     in-out property <bool> check-bad-blocks: false;
+    in-out property <[string]> bad-block-pass-choices;
+    in-out property <string> bad-block-passes: "1 pass";
+    in-out property <bool> extended-label: true;
+    // False for ext2/3/4 and disk images, where upstream disables the option.
+    in property <bool> extended-label-enabled: true;
     in-out property <bool> verify-write: true;
     in-out property <bool> list-usb-hdd: false;
     in-out property <bool> list-fixed-disks: false;
@@ -109,6 +114,7 @@ export component AppWindow inherits Window {
     callback target-selected(string);
     callback filesystem-selected(string);
     callback cluster-selected(string);
+    callback bad-block-passes-selected(string);
     callback size-unit-selected(string);
     callback speed-unit-selected(string);
     callback start-clicked();
@@ -296,34 +302,59 @@ export component AppWindow inherits Window {
                                 released(v) => { root.persistence-changed(v); }
                             }
                         }
-                        HorizontalLayout {
-                            spacing: Theme.space-3;
-                            VerticalLayout {
-                                // Equal halves line up with the select columns above.
-                                width: (parent.width - Theme.space-3) / 2;
-                                spacing: Theme.space-2;
-                                CheckRow {
-                                    text: "Quick format";
-                                    checked <=> root.quick-format;
-                                    enabled: root.can-configure;
-                                    toggled => { root.option-changed(); }
+                        VerticalLayout {
+                            spacing: Theme.space-2;
+                            HorizontalLayout {
+                                spacing: Theme.space-3;
+                                VerticalLayout {
+                                    // Equal halves line up with the select columns above.
+                                    width: (parent.width - Theme.space-3) / 2;
+                                    alignment: start;
+                                    CheckRow {
+                                        text: "Quick format";
+                                        checked <=> root.quick-format;
+                                        enabled: root.can-configure;
+                                        toggled => { root.option-changed(); }
+                                    }
                                 }
-                                CheckRow {
-                                    text: "Check device for bad blocks";
-                                    checked <=> root.check-bad-blocks;
-                                    enabled: root.can-configure;
-                                    toggled => { root.option-changed(); }
+                                VerticalLayout {
+                                    width: (parent.width - Theme.space-3) / 2;
+                                    alignment: start;
+                                    CheckRow {
+                                        text: "Verify once written";
+                                        checked <=> root.verify-write;
+                                        enabled: root.can-configure;
+                                        toggled => { root.option-changed(); }
+                                    }
                                 }
                             }
-                            VerticalLayout {
-                                // Equal halves line up with the select columns above.
-                                width: (parent.width - Theme.space-3) / 2;
-                                alignment: start;
-                                CheckRow {
-                                    text: "Verify once written";
-                                    checked <=> root.verify-write;
-                                    enabled: root.can-configure;
-                                    toggled => { root.option-changed(); }
+                            // Upstream's order: label files, then the bad-block test
+                            // with its number of passes beside it.
+                            CheckRow {
+                                text: "Create extended label and icon files";
+                                checked <=> root.extended-label;
+                                enabled: root.can-configure && root.extended-label-enabled;
+                                toggled => { root.option-changed(); }
+                            }
+                            HorizontalLayout {
+                                spacing: Theme.space-3;
+                                VerticalLayout {
+                                    width: (parent.width - Theme.space-3) / 2;
+                                    alignment: center;
+                                    CheckRow {
+                                        text: "Check device for bad blocks";
+                                        checked <=> root.check-bad-blocks;
+                                        enabled: root.can-configure;
+                                        toggled => { root.option-changed(); }
+                                    }
+                                }
+                                SelectField {
+                                    horizontal-stretch: 1;
+                                    accessible-name: "Number of passes";
+                                    choices: root.bad-block-pass-choices;
+                                    value <=> root.bad-block-passes;
+                                    enabled: root.can-configure && root.check-bad-blocks;
+                                    selected(v) => { root.bad-block-passes-selected(v); }
                                 }
                             }
                         }

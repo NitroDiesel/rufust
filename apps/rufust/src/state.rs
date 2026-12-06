@@ -5,14 +5,14 @@ use std::path::PathBuf;
 use rufust_core::capability::Capability;
 use rufust_core::device::{BlockDevice, DeviceClass};
 use rufust_core::plan::{
-    build_steps, BootMode, FileSystem, ImageSource, ImageSourceKind, OperationPlan, PartitionPlan,
-    PartitionScheme, PlanError, VerificationLevel, WriteMode,
+    build_steps, BadBlockPasses, BootMode, FileSystem, ImageSource, ImageSourceKind, OperationPlan,
+    PartitionPlan, PartitionScheme, PlanError, VerificationLevel, WriteMode,
 };
 use rufust_core::progress::{CancellationToken, JobId, ProgressStage};
 use rufust_core::safety::{confirmation_message, SafetyPolicy, SafetySnapshot};
 use rufust_helper_protocol::{
     FormatSpec, HelperEvent, HelperOperation, HelperRequest, HelperResult, SourceSpec,
-    TargetIdentity, WindowsCustomization, PROTOCOL_VERSION,
+    TargetIdentity, WindowsCustomization, MAX_EXTENDED_LABEL_CHARS, PROTOCOL_VERSION,
 };
 use rufust_image::ImageReport;
 use rufust_platform::{list_block_devices, probe_capabilities};
@@ -27,8 +27,6 @@ pub const DEFAULT_VOLUME_LABEL: &str = "RUFUST";
 const MAX_LOG_LINES: usize = 500;
 /// Upstream's name for a whole-device filesystem without a partition table.
 pub const SUPER_FLOPPY_LABEL: &str = "Super Floppy Disk";
-/// Largest file FAT32 can store.
-const FAT32_MAX_FILE: u64 = 4 * 1024 * 1024 * 1024 - 1;
 const REFS_UNAVAILABLE: &str = if cfg!(windows) {
     "ReFS creation is not available on Windows."
 } else {
@@ -98,6 +96,10 @@ pub struct AppState {
     pub volume_label_edited: bool,
     pub quick_format: bool,
     pub check_bad_blocks: bool,
+    /// Passes and patterns of the bad-block test, as upstream's list.
+    pub bad_block_passes: BadBlockPasses,
+    /// "Create extended label and icon files", on at startup as upstream.
+    pub extended_label: bool,
     pub verify_write: bool,
     pub list_usb_hdd: bool,
     pub list_fixed_disks: bool,
@@ -149,6 +151,8 @@ impl AppState {
             volume_label_edited: false,
             quick_format: true,
             check_bad_blocks: false,
+            bad_block_passes: BadBlockPasses::default(),
+            extended_label: true,
             verify_write: true,
             list_usb_hdd: false,
             list_fixed_disks: false,
@@ -617,15 +621,12 @@ impl AppState {
         ) {
             return Some("Windows installer media needs NTFS, exFAT, or FAT32.".into());
         }
-        if filesystem == FileSystem::Fat32
-            && report
-                .largest_file_bytes
-                .is_some_and(|size| size > FAT32_MAX_FILE)
-        {
-            return Some(
-                "This image has a file larger than 4 GB, which FAT32 cannot store. Choose NTFS."
-                    .into(),
-            );
+        // A lone install.wim over 4 GB is split into .swm parts; anything
+        // else FAT32 cannot hold blocks it, with the reason.
+        if filesystem == FileSystem::Fat32 {
+            if let Some(reason) = &report.fat32_blocker {
+                return Some(reason.clone());
+            }
         }
         let scheme = self.parse_scheme();
         if scheme == PartitionScheme::SuperFloppy {
@@ -807,7 +808,47 @@ impl AppState {
             body.push_str("\n\n");
             body.push_str(extra);
         }
+        if self.check_bad_blocks {
+            body.push_str(&format!(
+                "\nBad-block test: {}.",
+                self.bad_block_passes.label()
+            ));
+        }
         Ok(body)
+    }
+
+    /// Whether "Create extended label and icon files" can apply: as upstream,
+    /// not to ext2/3/4 (Windows cannot read them) and not to a disk image,
+    /// which brings its own partitions and files. ReFS is never formatted.
+    pub fn extended_label_applies(&self) -> bool {
+        self.parse_filesystem().is_ok_and(|filesystem| {
+            !matches!(
+                filesystem,
+                FileSystem::Ext2 | FileSystem::Ext3 | FileSystem::Ext4 | FileSystem::Refs
+            )
+        }) && self.write_mode() != WriteMode::DdImage
+    }
+
+    /// Take the checkbox's value from the window. While the option does not
+    /// apply the box shows unchecked and disabled, as upstream does, and the
+    /// earlier choice is kept for when it applies again.
+    pub fn read_extended_label(&mut self, checked: bool) {
+        if self.extended_label_applies() {
+            self.extended_label = checked;
+        }
+    }
+
+    /// The label as typed, for the extended label files, when they are
+    /// wanted: upstream writes what is in the label field, not the version
+    /// shortened for the file system.
+    fn extended_label_text(&self) -> Option<String> {
+        (self.extended_label && self.extended_label_applies()).then(|| {
+            self.volume_label
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_EXTENDED_LABEL_CHARS)
+                .collect()
+        })
     }
 
     fn request_customization(&self, write_mode: WriteMode) -> Option<&WindowsCustomization> {
@@ -1001,12 +1042,11 @@ impl AppState {
             cluster_size: plan.partition.cluster_size,
             persistence_bytes: plan.partition.persistence_bytes,
             quick_format: plan.partition.quick_format,
+            extended_label: self.extended_label_text(),
         };
+        let bad_blocks = self.check_bad_blocks.then_some(self.bad_block_passes);
         let operation = match plan.write_mode {
-            WriteMode::FormatOnly => HelperOperation::FormatMedia {
-                format,
-                bad_blocks: self.check_bad_blocks,
-            },
+            WriteMode::FormatOnly => HelperOperation::FormatMedia { format, bad_blocks },
             other => {
                 let source = plan.source.ok_or("Image required")?;
                 HelperOperation::WriteMedia {
@@ -1020,7 +1060,7 @@ impl AppState {
                     },
                     format,
                     verification: plan.verification,
-                    bad_blocks: self.check_bad_blocks,
+                    bad_blocks,
                     install_bootloader: None,
                     windows_customization: customization.map(Box::new),
                 }
@@ -1473,6 +1513,105 @@ mod tests {
     }
 
     #[test]
+    fn the_extended_label_follows_upstreams_rules_and_keeps_the_typed_label() {
+        let mut st = AppState::new();
+        st.devices = vec![sample_device()];
+        st.selected_device = Some(0);
+        st.boot_selection = BootSelection::NonBootable;
+        let typed = "Ünï étiquette longer than eleven characters";
+        st.edit_volume_label(typed);
+
+        // On at startup, and it carries the label, not the file system's.
+        st.filesystem_label = "FAT32".into();
+        assert!(st.extended_label && st.extended_label_applies());
+        assert_eq!(st.extended_label_text().as_deref(), Some(typed));
+        assert_eq!(
+            st.build_plan().expect("plan").partition.label,
+            "_N_ _TIQUET"
+        );
+
+        // ext2/3/4 and ReFS: not offered; the choice returns with FAT or NTFS.
+        for filesystem in ["ext2", "ext3", "ext4", "ReFS"] {
+            st.filesystem_label = filesystem.into();
+            assert!(!st.extended_label_applies(), "{filesystem}");
+            st.read_extended_label(false);
+            assert!(st.extended_label, "{filesystem}: the choice is kept");
+            assert_eq!(st.extended_label_text(), None);
+        }
+        st.filesystem_label = "NTFS".into();
+        assert!(st.extended_label_applies());
+        st.read_extended_label(false);
+        assert!(!st.extended_label);
+        assert_eq!(st.extended_label_text(), None);
+        st.read_extended_label(true);
+
+        // Whatever the keyboard produced, no control character reaches the INF.
+        st.edit_volume_label("a\u{7}b\nc");
+        assert_eq!(st.extended_label_text().as_deref(), Some("abc"));
+        st.edit_volume_label(&"x".repeat(300));
+        assert_eq!(
+            st.extended_label_text().expect("label").chars().count(),
+            127
+        );
+
+        // A disk image brings its own partitions and files.
+        let image = std::env::temp_dir().join(format!("rufust-raw-{}.img", std::process::id()));
+        std::fs::write(&image, vec![0u8; 4096]).expect("raw image fixture");
+        st.boot_selection = BootSelection::DiskOrIso;
+        st.set_image(image.clone());
+        std::fs::remove_file(image).expect("remove image fixture");
+        assert_eq!(st.write_mode(), WriteMode::DdImage);
+        assert!(!st.extended_label_applies());
+        assert_eq!(st.extended_label_text(), None);
+    }
+
+    #[test]
+    fn the_request_carries_the_passes_and_label_when_the_options_are_on() {
+        let mut st = AppState::new();
+        st.devices = vec![sample_device()];
+        st.selected_device = Some(0);
+        st.boot_selection = BootSelection::NonBootable;
+        st.filesystem_label = "FAT32".into();
+        st.edit_volume_label("My stick");
+        st.recompute();
+        if st.operation_unavailable_reason().is_some() {
+            return;
+        }
+        let request = |st: &AppState| match st.build_helper_request().expect("request").operation {
+            HelperOperation::FormatMedia { format, bad_blocks } => (format, bad_blocks),
+            other => panic!("unexpected {other:?}"),
+        };
+        let (format, bad_blocks) = request(&st);
+        assert_eq!(bad_blocks, None);
+        assert_eq!(format.extended_label.as_deref(), Some("My stick"));
+        assert_eq!(format.label, "MY STICK");
+
+        // The pass choice is only sent with the test itself. Where neither the
+        // backend nor this host has a bad-block tester (Fedora CI has no
+        // badblocks), treat the tool as installed so the request is built.
+        st.capabilities.set(
+            Capability::BadBlocksCheck,
+            rufust_core::capability::CapabilityState::Available,
+        );
+        st.bad_block_passes = BadBlockPasses::FourSlc;
+        assert_eq!(request(&st).1, None);
+        st.check_bad_blocks = true;
+        assert_eq!(request(&st).1, Some(BadBlockPasses::FourSlc));
+        for passes in BadBlockPasses::ALL {
+            st.bad_block_passes = passes;
+            assert_eq!(request(&st).1, Some(passes));
+            assert!(st
+                .build_confirm()
+                .expect("confirmation")
+                .contains(&format!("Bad-block test: {}.", passes.label())));
+        }
+
+        st.extended_label = false;
+        assert_eq!(request(&st).0.extended_label, None);
+        assert!(!st.build_confirm().expect("confirmation").is_empty());
+    }
+
+    #[test]
     fn image_inspection_respects_active_operations_and_shutdown() {
         let mut st = AppState::new();
         st.is_busy = true;
@@ -1573,11 +1712,20 @@ mod tests {
             WriteMode::IsoFileCopy
         );
 
+        // An 8 GB install.wim that can be split does not block FAT32.
         st.filesystem_label = "FAT32".into();
+        assert_eq!(st.windows_media_unavailable_reason(), None);
+        st.image_report.as_mut().expect("report").fat32_blocker = Some(
+            "sources/install.esd is larger than 4 GB, which FAT32 cannot store. Choose NTFS."
+                .into(),
+        );
         let reason = st
             .windows_media_unavailable_reason()
-            .expect("FAT32 too small");
+            .expect("FAT32 cannot hold the image");
         assert!(reason.contains("larger than 4 GB"), "{reason}");
+        st.filesystem_label = "NTFS".into();
+        assert_eq!(st.windows_media_unavailable_reason(), None);
+        st.image_report.as_mut().expect("report").fat32_blocker = None;
 
         st.filesystem_label = "exFAT".into();
         assert_eq!(st.windows_media_unavailable_reason(), None);

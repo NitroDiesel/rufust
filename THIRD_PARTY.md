@@ -10,7 +10,10 @@ The application icons under `assets/icons/rufust-*.png` are unmodified,
 independently sized copies of upstream Rufus `res/icons/rufus-*.png`, anchored
 to upstream content commit `2d63a109200a6921d803f824e8d4fee08ff9bd78`.
 Upstream's asset-specific notice places `rufus*.*` in the **Public Domain**,
-courtesy of PC Unleashed. See `assets/icons/LICENSE.txt`. This independent
+courtesy of PC Unleashed. See `assets/icons/LICENSE.txt`. The
+seven sizes from 16 to 256 pixels are also compiled into `rufust-helper`, which
+writes them as `autorun.ico` on media made with "Create extended label and
+icon files", as upstream does with its own icon. This independent
 port's non-endorsement notice remains prominent in the README, AppStream
 description, and application About text.
 

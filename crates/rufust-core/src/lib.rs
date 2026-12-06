@@ -11,8 +11,8 @@ pub use device::{
     BlockDevice, DeviceClass, DeviceFingerprint, DeviceNumber, DeviceRisk, Transport,
 };
 pub use plan::{
-    BootMode, FileSystem, ImageSource, ImageSourceKind, OperationPlan, PartitionPlan,
-    PartitionScheme, PlanError, PlanStep, VerificationLevel, WriteMode,
+    BadBlockPasses, BootMode, FileSystem, ImageSource, ImageSourceKind, OperationPlan,
+    PartitionPlan, PartitionScheme, PlanError, PlanStep, VerificationLevel, WriteMode,
 };
 pub use progress::{
     Cancellability, CancellationState, CancellationToken, JobId, Progress, ProgressStage,

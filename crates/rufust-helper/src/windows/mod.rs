@@ -23,7 +23,7 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use rufust_core::plan::{
-    FileSystem, ImageSourceKind, PartitionScheme, VerificationLevel, WriteMode,
+    BadBlockPasses, FileSystem, ImageSourceKind, PartitionScheme, VerificationLevel, WriteMode,
 };
 use rufust_core::progress::{CancellationToken, ProgressStage};
 use rufust_helper_protocol::{
@@ -429,12 +429,12 @@ fn write_disk_image(
     file: &File,
     spec: &SourceSpec,
     verification: VerificationLevel,
-    bad_blocks: bool,
+    bad_blocks: Option<BadBlockPasses>,
     report: &mut Reporter<'_>,
 ) -> Result<(), HelperError> {
     let (locks, disk) = target.open(report)?;
-    if bad_blocks {
-        test_bad_blocks(&disk, target.cancel, report)?;
+    if let Some(passes) = bad_blocks {
+        test_bad_blocks(passes, &disk, target.cancel, report)?;
     }
     report.stage(ProgressStage::WritingImage, "Writing the image");
     let mut attached = None;
@@ -593,8 +593,10 @@ fn verify_disk(
     )
 }
 
-/// `badblocks -w`: write each pattern over the device, then read it back.
+/// Upstream's bad-block test: each pass writes a pattern over the device, then
+/// reads it back.
 fn test_bad_blocks(
+    passes: BadBlockPasses,
     disk: &Disk,
     cancel: &CancellationToken,
     report: &mut Reporter<'_>,
@@ -602,6 +604,7 @@ fn test_bad_blocks(
     let mut written = AlignedBuffer::new(BAD_BLOCK_CHUNK);
     let mut read = AlignedBuffer::new(BAD_BLOCK_CHUNK);
     engine::test_bad_blocks(
+        passes,
         disk.size,
         written.as_mut_slice(),
         read.as_mut_slice(),
@@ -770,12 +773,12 @@ fn volume_root(volume: &Volume, cancel: &CancellationToken) -> Result<PathBuf, H
 fn format_media(
     target: &Target<'_>,
     format: &FormatSpec,
-    bad_blocks: bool,
+    bad_blocks: Option<BadBlockPasses>,
     report: &mut Reporter<'_>,
 ) -> Result<(), HelperError> {
     let (locks, disk) = target.open(report)?;
-    if bad_blocks {
-        test_bad_blocks(&disk, target.cancel, report)?;
+    if let Some(passes) = bad_blocks {
+        test_bad_blocks(passes, &disk, target.cancel, report)?;
     }
     check_cancel(target.cancel)?;
     report.stage(ProgressStage::Partitioning, partition_label(format.scheme));
@@ -806,6 +809,12 @@ fn format_media(
     })?;
     let letter = disk::hide_volume(&volume);
     format_filesystem(&disk, &volume, span, format, target, report)?;
+    if let Some(label) = &format.extended_label {
+        disk.confirm()?;
+        let root = volume_root(&volume, target.cancel)?;
+        engine::add_extended_label(&root, label, &mut Vec::new(), report);
+        disk::flush_volume(&volume)?;
+    }
     disk::show_volume(&volume, letter);
     Ok(())
 }
@@ -821,7 +830,7 @@ fn partition_label(scheme: PartitionScheme) -> &'static str {
 struct MediaOptions<'a> {
     format: &'a FormatSpec,
     verification: VerificationLevel,
-    bad_blocks: bool,
+    bad_blocks: Option<BadBlockPasses>,
     customization: Option<&'a WindowsCustomization>,
 }
 
@@ -850,8 +859,8 @@ fn write_windows_media(
     let (needs, layout) = (plan.needs, plan.layout);
 
     let (locks, disk) = target.open(report)?;
-    if bad_blocks {
-        test_bad_blocks(&disk, cancel, report)?;
+    if let Some(passes) = bad_blocks {
+        test_bad_blocks(passes, &disk, cancel, report)?;
     }
     check_cancel(cancel)?;
 
@@ -911,7 +920,10 @@ fn write_windows_media(
     report.stage(ProgressStage::ExtractingFiles, "Copying Windows files");
     let root = volume_root(&data, cancel)?;
     disk.confirm()?;
-    let copies = copy_windows_files(&mut plan, &root, cancel, report)?;
+    let mut copies = copy_windows_files(&mut plan, &root, cancel, report)?;
+    if let Some(label) = &format.extended_label {
+        engine::add_extended_label(&root, label, &mut copies, report);
+    }
     report.stage(ProgressStage::Syncing, "Flushing the copied files");
     disk::flush_volume(&data)?;
     check_cancel(cancel)?;

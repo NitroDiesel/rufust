@@ -53,7 +53,7 @@ Additional confirmations are required for:
 
 - a fixed disk or non-USB removable disk;
 - multiple existing partitions;
-- a bad-block/fake-capacity test;
+- a bad-block/fake-capacity test (the confirmation names its passes);
 - full zeroing or fast zeroing;
 - a Windows installer configured to erase a destination silently.
 
@@ -99,7 +99,21 @@ them on an active local session without a password; the in-app destructive
 confirmation is the guard there, exactly as for desktop disk utilities.
 The same revalidation, source-on-target, size, and identity checks as the
 helper run immediately before the first destructive call. Mounts made for
-file copies are always released through udisks2, including on failure.
+file copies are always released through udisks2, including on failure. The
+extended label files are written through the same kind of mount, as the user.
+
+The pkexec helper has one mount of its own, for the extended label files of
+a plain format: after it formats the partition, it mounts that partition
+at a fresh `0700` directory under `/run` with `nosuid,nodev,noexec`, using the
+fixed-path `mount` and `umount` with a cleared environment (`mount` gets a
+fixed `PATH` like the formatters), writes `autorun.inf` and `autorun.ico`
+(fixed content plus a label the protocol bounds and rejects control
+characters in, so it cannot add INF keys), and unmounts and removes the
+directory again before the request ends. A volume that will not
+mount or take the files is only logged; one that will not unmount is an error.
+The request carries the bad-block choice as a closed enum, so no free text
+reaches the `badblocks` arguments, which are fixed apart from its pattern
+number.
 
 ## Polkit policy
 

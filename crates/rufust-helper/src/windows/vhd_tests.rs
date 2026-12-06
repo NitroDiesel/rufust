@@ -18,7 +18,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use rufust_core::plan::{
-    BootMode, FileSystem, ImageSourceKind, PartitionScheme, VerificationLevel, WriteMode,
+    BadBlockPasses, BootMode, FileSystem, ImageSourceKind, PartitionScheme, VerificationLevel,
+    WriteMode,
 };
 use rufust_core::progress::{CancellationToken, JobId};
 use rufust_helper_protocol::{
@@ -108,6 +109,7 @@ fn format(scheme: PartitionScheme, filesystem: FileSystem, label: &str) -> Forma
         cluster_size: None,
         persistence_bytes: 0,
         quick_format: true,
+        extended_label: None,
     }
 }
 
@@ -183,7 +185,7 @@ fn formats_with_each_windows_provider() {
             &identity,
             HelperOperation::FormatMedia {
                 format: format(scheme, filesystem, &filesystem.volume_label(label)),
-                bad_blocks: false,
+                bad_blocks: None,
             },
         );
         let (name, volume_label, root) = describe(&identity, MIB);
@@ -236,7 +238,7 @@ fn writes_and_verifies_raw_and_compressed_images() {
                 },
                 format: format(PartitionScheme::Mbr, FileSystem::Fat32, ""),
                 verification: VerificationLevel::FullReadback,
-                bad_blocks: false,
+                bad_blocks: None,
                 install_bootloader: None,
                 windows_customization: None,
             },
@@ -298,7 +300,7 @@ fn builds_windows_installer_media() {
                 },
                 format: spec,
                 verification: VerificationLevel::FullReadback,
-                bad_blocks: false,
+                bad_blocks: None,
                 install_bootloader: None,
                 windows_customization: None,
             },
@@ -357,6 +359,92 @@ fn builds_windows_installer_media() {
     }
 }
 
+/// FAT32 media from an image whose `install.wim` exceeds the (lowered)
+/// FAT32 limit: the worker splits it into `.swm` parts, reads them back, and
+/// the parts on the volume rebuild the original WIM.
+/// Every other file stays under the lowered limit, so only install.wim is split.
+#[test]
+#[ignore = "needs an elevated shell and an attached VHD in RUFUST_TEST_DISK"]
+fn splits_install_wim_for_fat32_media() {
+    use winmedia::tests::{assert_parts_rebuild, split_fixture_wim, SMALL_SPLIT};
+
+    let Some(identity) = target("RUFUST_TEST_DISK") else {
+        return;
+    };
+    let wim = split_fixture_wim();
+    let iso = scratch("windows-split.iso");
+    std::fs::write(
+        &iso,
+        fixture::udf(vec![
+            Node::File("bootmgr", 4096),
+            Node::Dir(
+                "sources",
+                vec![
+                    Node::File("boot.wim", 7000),
+                    Node::Bytes("install.wim", wim.bytes.clone()),
+                ],
+            ),
+            Node::Dir(
+                "efi",
+                vec![Node::Dir("boot", vec![Node::File("bootx64.efi", 9000)])],
+            ),
+        ]),
+    )
+    .expect("ISO fixture");
+    let size = std::fs::metadata(&iso).expect("size").len();
+    let mut spec = format(PartitionScheme::Mbr, FileSystem::Fat32, "CCCOMA_X64F");
+    spec.boot_mode = BootMode::Dual;
+    // The worker runs the job on this thread, so the lowered limit applies.
+    winmedia::TEST_SPLIT_LIMITS.with(|limits| limits.set(Some(SMALL_SPLIT)));
+    let result = std::panic::catch_unwind(|| {
+        run(
+            &identity,
+            HelperOperation::WriteMedia {
+                write_mode: WriteMode::IsoFileCopy,
+                source: SourceSpec {
+                    path: iso.clone(),
+                    kind: ImageSourceKind::Iso,
+                    size_bytes: size,
+                    decompressed_size_bytes: None,
+                    expected_sha256: None,
+                },
+                format: spec,
+                verification: VerificationLevel::FullReadback,
+                bad_blocks: None,
+                install_bootloader: None,
+                windows_customization: None,
+            },
+        )
+    });
+    winmedia::TEST_SPLIT_LIMITS.with(|limits| limits.set(None));
+    let events = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        HelperEvent::Log { line, .. } if line.contains("will be split into sources/install.swm")
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        HelperEvent::Progress {
+            stage: ProgressStage::Verifying,
+            ..
+        }
+    )));
+    let (name, _, root) = describe(&identity, MIB);
+    assert_eq!(name, "FAT32");
+    let sources = root.join("sources");
+    assert!(!sources.join("install.wim").exists());
+    let mut parts = Vec::new();
+    for number in 1.. {
+        let name = rufust_image::wim_split::part_name("install", number);
+        match std::fs::read(sources.join(&name)) {
+            Ok(bytes) => parts.push(bytes),
+            Err(_) => break,
+        }
+    }
+    assert!(parts.len() >= 4, "{} parts", parts.len());
+    assert_parts_rebuild(&parts, &wim);
+}
+
 fn winmedia_mbr() -> Vec<u8> {
     let mut sector = vec![0u8; 512];
     winmedia::patch_mbr(&mut sector).expect("patch");
@@ -374,7 +462,7 @@ fn formats_large_fat32_itself() {
         &identity,
         HelperOperation::FormatMedia {
             format: format(PartitionScheme::Mbr, FileSystem::Fat32, "big fat"),
-            bad_blocks: false,
+            bad_blocks: None,
         },
     );
     let (name, label, root) = describe(&identity, MIB);
@@ -415,9 +503,203 @@ fn writes_a_virtual_disk_image() {
             },
             format: format(PartitionScheme::Mbr, FileSystem::Fat32, ""),
             verification: VerificationLevel::FullReadback,
-            bad_blocks: false,
+            bad_blocks: None,
             install_bootloader: None,
             windows_customization: None,
         },
+    );
+}
+
+/// A label that no file system stores whole: more than 11 characters,
+/// accents, and CJK.
+const EXTENDED_LABEL: &str = "Rufust – étiquette 日本語, long";
+
+#[test]
+#[ignore = "needs an elevated shell and an attached VHD in RUFUST_TEST_DISK"]
+fn writes_the_extended_label_files_only_on_request() {
+    let Some(identity) = target("RUFUST_TEST_DISK") else {
+        return;
+    };
+    for (scheme, filesystem) in [
+        (PartitionScheme::Gpt, FileSystem::Ntfs),
+        (PartitionScheme::Mbr, FileSystem::Fat32),
+        (PartitionScheme::Mbr, FileSystem::ExFat),
+        (PartitionScheme::Gpt, FileSystem::Udf),
+    ] {
+        for wanted in [true, false] {
+            let stored = filesystem.volume_label("Rufust label");
+            let mut spec = format(scheme, filesystem, &stored);
+            spec.extended_label = wanted.then(|| EXTENDED_LABEL.to_owned());
+            let events = run(
+                &identity,
+                HelperOperation::FormatMedia {
+                    format: spec,
+                    bad_blocks: None,
+                },
+            );
+            let (_, label, root) = describe(&identity, MIB);
+            // The file system keeps its own, shortened label either way.
+            assert_eq!(label, stored);
+            let inf = std::fs::read(root.join("autorun.inf"));
+            let ico = std::fs::read(root.join("autorun.ico"));
+            let logged = events.iter().any(|event| {
+                matches!(event, HelperEvent::Log { line, .. }
+                    if line == "Created autorun.inf and autorun.ico")
+            });
+            if wanted {
+                // The label as typed, in UTF-16LE, and the Rufus icon set.
+                assert_eq!(
+                    inf.expect("autorun.inf"),
+                    crate::autorun::inf(EXTENDED_LABEL),
+                    "{scheme:?} {filesystem:?}"
+                );
+                assert_eq!(ico.expect("autorun.ico"), crate::autorun::icon());
+                assert!(logged);
+            } else {
+                assert!(inf.is_err() && ico.is_err(), "{scheme:?} {filesystem:?}");
+                assert!(!logged);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs an elevated shell and an attached VHD in RUFUST_TEST_DISK"]
+fn windows_media_keeps_an_images_autorun_inf_and_adds_one_otherwise() {
+    let Some(identity) = target("RUFUST_TEST_DISK") else {
+        return;
+    };
+    let iso = |name: &str, autorun: bool| {
+        let mut files = vec![
+            Node::File("bootmgr", 50_000),
+            Node::Dir("sources", vec![Node::File("install.wim", 2_000_000)]),
+            Node::Dir(
+                "efi",
+                vec![Node::Dir("boot", vec![Node::File("bootx64.efi", 100_000)])],
+            ),
+        ];
+        if autorun {
+            files.push(Node::File("autorun.inf", 120));
+        }
+        let path = scratch(name);
+        std::fs::write(&path, fixture::udf(files)).expect("ISO fixture");
+        path
+    };
+    for own_autorun in [true, false] {
+        let path = iso(&format!("autorun-{own_autorun}.iso"), own_autorun);
+        let size = std::fs::metadata(&path).expect("size").len();
+        let mut spec = format(PartitionScheme::Gpt, FileSystem::Ntfs, "CCCOMA_X64FRE");
+        spec.boot_mode = BootMode::Uefi;
+        spec.extended_label = Some(EXTENDED_LABEL.into());
+        let events = run(
+            &identity,
+            HelperOperation::WriteMedia {
+                write_mode: WriteMode::IsoFileCopy,
+                source: SourceSpec {
+                    path,
+                    kind: ImageSourceKind::Iso,
+                    size_bytes: size,
+                    decompressed_size_bytes: None,
+                    expected_sha256: None,
+                },
+                format: spec,
+                verification: VerificationLevel::FullReadback,
+                bad_blocks: None,
+                install_bootloader: None,
+                windows_customization: None,
+            },
+        );
+        let (_, _, root) = describe(&identity, MIB);
+        let inf = std::fs::read(root.join("autorun.inf")).expect("autorun.inf");
+        let logged = |wanted: &str| {
+            events.iter().any(
+                |event| matches!(event, HelperEvent::Log { line, .. } if line.starts_with(wanted)),
+            )
+        };
+        if own_autorun {
+            // The image's own file stays, and no icon is added for it.
+            assert_eq!(inf, (0..120).map(fixture::pattern).collect::<Vec<_>>());
+            assert!(!root.join("autorun.ico").exists());
+            assert!(logged("autorun.inf already exists - keeping it"));
+        } else {
+            assert_eq!(inf, crate::autorun::inf(EXTENDED_LABEL));
+            assert_eq!(
+                std::fs::read(root.join("autorun.ico")).expect("autorun.ico"),
+                crate::autorun::icon()
+            );
+            assert!(logged("Created autorun.inf and autorun.ico"));
+        }
+        // Verification read the added files back with the copied ones.
+        assert!(events.iter().any(|event| matches!(
+            event,
+            HelperEvent::Progress {
+                stage: ProgressStage::Verifying,
+                ..
+            }
+        )));
+    }
+}
+
+#[test]
+#[ignore = "needs an elevated shell and an attached VHD in RUFUST_TEST_DISK"]
+fn runs_a_two_pass_bad_block_test_before_formatting() {
+    let Some(identity) = target("RUFUST_TEST_DISK") else {
+        return;
+    };
+    let mut spec = format(PartitionScheme::Gpt, FileSystem::Ntfs, "TWO PASSES");
+    spec.extended_label = Some(EXTENDED_LABEL.into());
+    let events = run(
+        &identity,
+        HelperOperation::FormatMedia {
+            format: spec,
+            bad_blocks: Some(BadBlockPasses::Two),
+        },
+    );
+    let logged: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            HelperEvent::Log { line, .. } if line.starts_with("Bad-block test") => {
+                Some(line.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        logged,
+        [
+            "Bad-block test: 2 passes",
+            "Bad-block test: pass 1 of 2, pattern 0x55",
+            "Bad-block test: pass 2 of 2, pattern 0xAA",
+            "Bad-block test passed.",
+        ]
+    );
+    // Progress ran across both passes and ended at the total: two passes
+    // each write and read the whole device.
+    let progress: Vec<(u64, u64, &str)> = events
+        .iter()
+        .filter_map(|event| match event {
+            HelperEvent::Progress {
+                stage: ProgressStage::TestingMedia,
+                unit: rufust_core::progress::ProgressUnit::Bytes,
+                completed,
+                total: Some(total),
+                detail: Some(detail),
+                ..
+            } => Some((*completed, *total, detail.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert!(progress
+        .iter()
+        .any(|(_, _, detail)| detail.contains("pass 2 of 2")));
+    let (done, total, _) = *progress.last().expect("progress");
+    assert_eq!(done, total);
+    assert_eq!(total, identity.size_bytes * 4);
+    // The device is then formatted as asked, with the label files.
+    let (name, label, root) = describe(&identity, MIB);
+    assert_eq!((name.as_str(), label.as_str()), ("NTFS", "TWO PASSES"));
+    assert_eq!(
+        std::fs::read(root.join("autorun.inf")).expect("autorun.inf"),
+        crate::autorun::inf(EXTENDED_LABEL)
     );
 }
