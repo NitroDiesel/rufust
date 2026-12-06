@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 
 use rufust_core::device::{DeviceFingerprint, DeviceNumber};
+pub use rufust_core::plan::{BiosBootOptions, BiosDriveId};
 use rufust_core::plan::{
     BootMode, FileSystem, ImageSourceKind, PartitionScheme, VerificationLevel, WriteMode,
 };
@@ -51,6 +52,10 @@ pub struct FormatSpec {
     pub cluster_size: Option<u32>,
     pub persistence_bytes: u64,
     pub quick_format: bool,
+    /// "Add fixes for old BIOSes" and the Rufus MBR with its BIOS drive ID.
+    /// Older desktops omit it, which means neither.
+    #[serde(default)]
+    pub bios: BiosBootOptions,
 }
 
 /// Longest local account name accepted, as upstream's `MAX_USERNAME_LENGTH`.
@@ -208,7 +213,9 @@ impl HelperRequest {
         }
         match &self.operation {
             HelperOperation::WriteMedia {
+                write_mode,
                 source,
+                format,
                 windows_customization,
                 ..
             } => {
@@ -217,6 +224,13 @@ impl HelperRequest {
                         "source path must be absolute".into(),
                     ));
                 }
+                // A disk image brings its own boot code and partitions.
+                if *write_mode == WriteMode::DdImage && !format.bios.is_default() {
+                    return Err(ProtocolError::InvalidRequest(
+                        "the BIOS options do not apply to a disk image write".into(),
+                    ));
+                }
+                format.validate_bios()?;
                 if let Some(customization) = windows_customization {
                     customization.validate()?;
                 }
@@ -228,9 +242,26 @@ impl HelperRequest {
                     ));
                 }
             }
-            HelperOperation::FormatMedia { .. } => {}
+            HelperOperation::FormatMedia { format, .. } => {
+                // Upstream disables both options for "Non bootable".
+                if !format.bios.is_default() {
+                    return Err(ProtocolError::InvalidRequest(
+                        "the BIOS options need bootable media".into(),
+                    ));
+                }
+            }
         }
         Ok(())
+    }
+}
+
+impl FormatSpec {
+    /// The BIOS options only make sense where a BIOS boots an MBR disk
+    /// (upstream `EnableOldBiosFixes`).
+    pub fn validate_bios(&self) -> Result<(), ProtocolError> {
+        self.bios
+            .validate(self.scheme, self.boot_mode)
+            .map_err(ProtocolError::InvalidRequest)
     }
 }
 
@@ -387,6 +418,7 @@ mod tests {
                     cluster_size: None,
                     persistence_bytes: 0,
                     quick_format: true,
+                    bios: BiosBootOptions::default(),
                 },
                 verification: VerificationLevel::FullReadback,
                 bad_blocks: false,
@@ -395,6 +427,127 @@ mod tests {
             },
             action_name: "Write image".into(),
         }
+    }
+
+    /// A Windows-style file-copy request for an MBR disk a BIOS boots.
+    fn file_copy_request(bios: BiosBootOptions) -> HelperRequest {
+        let mut req = sample_request();
+        if let HelperOperation::WriteMedia {
+            write_mode, format, ..
+        } = &mut req.operation
+        {
+            *write_mode = WriteMode::IsoFileCopy;
+            format.scheme = PartitionScheme::Mbr;
+            format.boot_mode = BootMode::Dual;
+            format.filesystem = FileSystem::Ntfs;
+            format.bios = bios;
+        }
+        req
+    }
+
+    #[test]
+    fn bios_options_round_trip_and_older_requests_still_decode() {
+        let options = BiosBootOptions {
+            old_bios_fixes: true,
+            rufus_mbr: BiosDriveId::new(0x81),
+        };
+        let req = file_copy_request(options);
+        let bytes = encode_line(&req).expect("encode");
+        let json = String::from_utf8(bytes.clone()).expect("UTF-8");
+        // The drive ID travels as the plain number.
+        assert!(json.contains("\"rufus_mbr\":129"), "{json}");
+        let decoded: HelperRequest = decode_line(&bytes).expect("decode");
+        assert_eq!(decoded, req);
+        assert!(decoded.validate().is_ok());
+
+        // A request from a desktop that predates the options has no field.
+        let older = file_copy_request(BiosBootOptions::default());
+        let json = String::from_utf8(encode_line(&older).expect("encode"))
+            .expect("UTF-8")
+            .replace(
+                ",\"bios\":{\"old_bios_fixes\":false,\"rufus_mbr\":null}",
+                "",
+            );
+        assert!(!json.contains("bios"), "{json}");
+        assert_eq!(
+            decode_line::<HelperRequest>(json.as_bytes()).expect("decode"),
+            older
+        );
+    }
+
+    #[test]
+    fn bios_drive_ids_outside_the_offered_range_do_not_decode() {
+        let req = file_copy_request(BiosBootOptions {
+            old_bios_fixes: false,
+            rufus_mbr: BiosDriveId::new(0x81),
+        });
+        let json = String::from_utf8(encode_line(&req).expect("encode")).expect("UTF-8");
+        for bad in ["0", "127", "136", "255", "-1", "256", "\"0x81\""] {
+            let tampered = json.replace("\"rufus_mbr\":129", &format!("\"rufus_mbr\":{bad}"));
+            assert!(
+                decode_line::<HelperRequest>(tampered.as_bytes()).is_err(),
+                "ID {bad} must not decode"
+            );
+        }
+        for good in ["128", "129", "135"] {
+            let tampered = json.replace("\"rufus_mbr\":129", &format!("\"rufus_mbr\":{good}"));
+            assert!(decode_line::<HelperRequest>(tampered.as_bytes()).is_ok());
+        }
+    }
+
+    #[test]
+    fn bios_options_are_refused_where_nothing_can_use_them() {
+        let on = BiosBootOptions {
+            old_bios_fixes: true,
+            rufus_mbr: None,
+        };
+        let rufus = BiosBootOptions {
+            old_bios_fixes: false,
+            rufus_mbr: Some(BiosDriveId::DEFAULT),
+        };
+        for options in [on, rufus] {
+            assert!(file_copy_request(options).validate().is_ok());
+            // GPT, UEFI-only and non-bootable media have no BIOS to fix.
+            for (scheme, mode) in [
+                (PartitionScheme::Gpt, BootMode::Dual),
+                (PartitionScheme::SuperFloppy, BootMode::Bios),
+                (PartitionScheme::Mbr, BootMode::Uefi),
+                (PartitionScheme::Mbr, BootMode::NonBootable),
+            ] {
+                let mut req = file_copy_request(options);
+                if let HelperOperation::WriteMedia { format, .. } = &mut req.operation {
+                    format.scheme = scheme;
+                    format.boot_mode = mode;
+                }
+                assert!(req.validate().is_err(), "{scheme:?} {mode:?}");
+            }
+            // A disk image brings its own boot code.
+            let mut req = file_copy_request(options);
+            if let HelperOperation::WriteMedia { write_mode, .. } = &mut req.operation {
+                *write_mode = WriteMode::DdImage;
+            }
+            assert!(req.validate().is_err());
+            // Format-only media is not bootable.
+            let mut req = file_copy_request(options);
+            if let HelperOperation::WriteMedia { format, .. } = req.operation.clone() {
+                req.operation = HelperOperation::FormatMedia {
+                    format,
+                    bad_blocks: false,
+                };
+            }
+            assert!(req.validate().is_err());
+        }
+        let mut req = file_copy_request(BiosBootOptions::default());
+        if let HelperOperation::WriteMedia { format, .. } = req.operation.clone() {
+            req.operation = HelperOperation::FormatMedia {
+                format: FormatSpec {
+                    boot_mode: BootMode::NonBootable,
+                    ..format
+                },
+                bad_blocks: false,
+            };
+        }
+        assert!(req.validate().is_ok(), "plain formats carry no options");
     }
 
     #[test]

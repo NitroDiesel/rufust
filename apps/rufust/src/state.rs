@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use rufust_core::capability::Capability;
 use rufust_core::device::{BlockDevice, DeviceClass};
 use rufust_core::plan::{
-    build_steps, BootMode, FileSystem, ImageSource, ImageSourceKind, OperationPlan, PartitionPlan,
-    PartitionScheme, PlanError, VerificationLevel, WriteMode,
+    build_steps, BiosBootOptions, BiosDriveId, BootMode, FileSystem, ImageSource, ImageSourceKind,
+    OperationPlan, PartitionPlan, PartitionScheme, PlanError, VerificationLevel, WriteMode,
 };
 use rufust_core::progress::{CancellationToken, JobId, ProgressStage};
 use rufust_core::safety::{confirmation_message, SafetyPolicy, SafetySnapshot};
@@ -23,6 +23,27 @@ use crate::units::{SizeUnit, SpeedUnit};
 use crate::wue::{self, WueOption};
 
 pub const DEFAULT_VOLUME_LABEL: &str = "RUFUST";
+
+/// What the BIOS drive ID choice shows for `id`: `0x80 (Default)`, `0x81`, ...
+pub fn bios_id_label(id: BiosDriveId) -> String {
+    if id == BiosDriveId::DEFAULT {
+        format!("{:#04x} (Default)", id.get())
+    } else {
+        format!("{:#04x}", id.get())
+    }
+}
+
+/// Every BIOS drive ID the choice offers, in order.
+pub fn bios_id_choices() -> Vec<String> {
+    BiosDriveId::all().map(bios_id_label).collect()
+}
+
+/// The ID a choice names; anything unrecognized is the default `0x80`.
+pub fn parse_bios_id(label: &str) -> BiosDriveId {
+    BiosDriveId::all()
+        .find(|id| bios_id_label(*id) == label)
+        .unwrap_or_default()
+}
 /// Upstream's name for a whole-device filesystem without a partition table.
 pub const SUPER_FLOPPY_LABEL: &str = "Super Floppy Disk";
 /// Largest file FAT32 can store.
@@ -94,6 +115,12 @@ pub struct AppState {
     pub verify_write: bool,
     pub list_usb_hdd: bool,
     pub list_fixed_disks: bool,
+    /// "Add fixes for old BIOSes", as the user last set it. It only takes
+    /// effect where [`AppState::bios_options_available`] holds.
+    pub old_bios_fixes: bool,
+    /// "Use Rufus MBR with BIOS ID", with the ID chosen next to it.
+    pub rufus_mbr: bool,
+    pub bios_id_label: String,
     pub persistence_enabled: bool,
     pub persistence_gb: f64,
     pub persistence_max_gb: f64,
@@ -143,6 +170,9 @@ impl AppState {
             verify_write: true,
             list_usb_hdd: false,
             list_fixed_disks: false,
+            old_bios_fixes: false,
+            rufus_mbr: false,
+            bios_id_label: bios_id_label(BiosDriveId::DEFAULT),
             persistence_enabled: false,
             persistence_gb: 0.0,
             persistence_max_gb: 0.0,
@@ -731,6 +761,16 @@ impl AppState {
             body.push_str("\n\n");
             body.push_str(&wue::summary(customization));
         }
+        let bios = plan.partition.bios;
+        if !bios.is_default() {
+            body.push_str("\n\nBIOS options:");
+            if bios.old_bios_fixes {
+                body.push_str("\n• Fixes for old BIOSes (extra hidden partition, aligned layout)");
+            }
+            if let Some(id) = bios.rufus_mbr {
+                body.push_str(&format!("\n• Rufus MBR with BIOS ID {:#04x}", id.get()));
+            }
+        }
         for extra in policy.extra_confirmations(dev, &snapshot, 1) {
             body.push_str("\n\n");
             body.push_str(extra);
@@ -812,6 +852,66 @@ impl AppState {
         }
     }
 
+    /// Why "Add fixes for old BIOSes" and the Rufus MBR are disabled now, or
+    /// `None` where upstream enables them (`EnableOldBiosFixes`): bootable
+    /// media on an MBR disk that a BIOS boots, never a disk image with its
+    /// own boot code. The only file-copy media Rufust makes so far is Windows
+    /// installer media.
+    pub fn bios_options_reason(&self) -> Option<&'static str> {
+        if self.boot_selection != BootSelection::DiskOrIso {
+            return Some("Needs bootable media made from an ISO image.");
+        }
+        let Some(report) = &self.image_report else {
+            return Some("Select a Windows installer ISO first.");
+        };
+        if self.write_mode() != WriteMode::IsoFileCopy || !report.windows_installer {
+            return Some("A disk image brings its own boot code and partitions.");
+        }
+        if self.windows_media_unavailable_reason().is_some() {
+            return Some("These choices cannot make Windows installer media.");
+        }
+        if !BiosBootOptions::applies_to(self.parse_scheme(), self.parse_boot_mode()) {
+            return Some("Needs the MBR partition scheme with a BIOS target system.");
+        }
+        None
+    }
+
+    pub fn bios_options_available(&self) -> bool {
+        self.bios_options_reason().is_none()
+    }
+
+    /// The BIOS options as the request carries them: what the user chose
+    /// where they apply, otherwise none.
+    pub fn bios_options(&self) -> BiosBootOptions {
+        if !self.bios_options_available() {
+            return BiosBootOptions::default();
+        }
+        BiosBootOptions {
+            old_bios_fixes: self.old_bios_fixes,
+            rufus_mbr: self.rufus_mbr.then(|| parse_bios_id(&self.bios_id_label)),
+        }
+    }
+
+    /// The line under the two BIOS options.
+    pub fn bios_options_note(&self) -> String {
+        if let Some(reason) = self.bios_options_reason() {
+            return reason.into();
+        }
+        let options = self.bios_options();
+        let mut note = String::from(
+            "Old-BIOS fixes add an extra hidden partition and align partitions to the disk's tracks, which can help older BIOSes detect the drive.",
+        );
+        if options
+            .rufus_mbr
+            .is_some_and(|id| id != BiosDriveId::DEFAULT)
+        {
+            note.push_str(
+                " Linux does not read a partition table with this BIOS ID, so it will not list this drive's partitions; the BIOS still boots it.",
+            );
+        }
+        note
+    }
+
     fn write_mode(&self) -> WriteMode {
         match self.boot_selection {
             BootSelection::NonBootable => WriteMode::FormatOnly,
@@ -864,6 +964,7 @@ impl AppState {
                 0
             },
             quick_format: self.quick_format,
+            bios: self.bios_options(),
         };
         let verification = if self.verify_write {
             VerificationLevel::FullReadback
@@ -929,6 +1030,7 @@ impl AppState {
             cluster_size: plan.partition.cluster_size,
             persistence_bytes: plan.partition.persistence_bytes,
             quick_format: plan.partition.quick_format,
+            bios: plan.partition.bios,
         };
         let operation = match plan.write_mode {
             WriteMode::FormatOnly => HelperOperation::FormatMedia {
@@ -1694,5 +1796,96 @@ mod tests {
             st.partition_scheme_label, "MBR",
             "a still-offered scheme is kept"
         );
+    }
+
+    #[test]
+    fn bios_options_apply_only_to_windows_media_on_an_mbr_bios_disk() {
+        let mut st = AppState::new();
+        st.backend = Ok(Backend::Udisks {
+            version: "2.11.2".into(),
+        });
+        st.devices = vec![sample_device()];
+        st.selected_device = Some(0);
+        st.old_bios_fixes = true;
+        st.rufus_mbr = true;
+        st.bios_id_label = bios_id_label(BiosDriveId::new(0x81).expect("ID"));
+
+        // Nothing selected yet, then a GPT target: upstream disables both.
+        assert!(!st.bios_options_available());
+        inspect(&mut st, windows_report());
+        st.filesystem_label = "NTFS".into();
+        st.recompute();
+        assert!(st.bios_options_reason().expect("GPT").contains("MBR"));
+        assert!(st.bios_options().is_default(), "disabled means default");
+        let options = |st: &AppState| match st.build_helper_request().expect("request").operation {
+            HelperOperation::WriteMedia { format, .. } => format.bios,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert!(options(&st).is_default());
+
+        // MBR with BIOS or UEFI: both options reach the request.
+        st.select_partition_scheme("MBR");
+        assert_eq!(st.bios_options_reason(), None);
+        assert_eq!(
+            options(&st),
+            BiosBootOptions {
+                old_bios_fixes: true,
+                rufus_mbr: BiosDriveId::new(0x81),
+            }
+        );
+        assert!(st.bios_options_note().contains("Linux does not read"));
+        let confirmation = st.build_confirm().expect("confirmation");
+        assert!(
+            confirmation.contains("Fixes for old BIOSes"),
+            "{confirmation}"
+        );
+        assert!(confirmation.contains("BIOS ID 0x81"), "{confirmation}");
+
+        // Each option alone, and the default ID.
+        st.rufus_mbr = false;
+        assert_eq!(options(&st).rufus_mbr, None);
+        assert!(!st.bios_options_note().contains("Linux does not read"));
+        st.old_bios_fixes = false;
+        st.rufus_mbr = true;
+        st.bios_id_label = bios_id_label(BiosDriveId::DEFAULT);
+        assert_eq!(
+            options(&st),
+            BiosBootOptions {
+                old_bios_fixes: false,
+                rufus_mbr: Some(BiosDriveId::DEFAULT),
+            }
+        );
+
+        // UEFI-only target systems, other file-copy media, and disk images
+        // have no BIOS boot code of ours to change.
+        st.old_bios_fixes = true;
+        st.target_system_label = "UEFI (non CSM)".into();
+        assert!(st.bios_options_reason().is_some());
+        assert!(options(&st).is_default());
+        st.target_system_label = "BIOS or UEFI".into();
+        assert_eq!(st.bios_options_reason(), None);
+        st.boot_selection = BootSelection::NonBootable;
+        assert!(st.bios_options_reason().is_some());
+        st.boot_selection = BootSelection::DiskOrIso;
+        let mut hybrid = windows_report();
+        hybrid.isohybrid = true;
+        inspect(&mut st, hybrid);
+        assert!(
+            st.bios_options_reason().is_some(),
+            "an ISOHybrid image is written as is"
+        );
+    }
+
+    #[test]
+    fn bios_id_choices_run_from_80_to_87() {
+        let choices = bios_id_choices();
+        assert_eq!(choices.len(), 8);
+        assert_eq!(choices[0], "0x80 (Default)");
+        assert_eq!(choices[7], "0x87");
+        for id in BiosDriveId::all() {
+            assert_eq!(parse_bios_id(&bios_id_label(id)), id);
+        }
+        assert_eq!(parse_bios_id("0x90"), BiosDriveId::DEFAULT);
+        assert_eq!(parse_bios_id(""), BiosDriveId::DEFAULT);
     }
 }

@@ -445,6 +445,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 st.verify_write = ui.get_verify_write();
                 st.list_usb_hdd = ui.get_list_usb_hdd();
                 st.list_fixed_disks = ui.get_list_fixed_disks();
+                sync_bios_options(&ui, &mut st);
                 st.volume_label = ui.get_volume_label().to_string();
                 st.recompute();
                 apply_state_to_ui(&ui, &st);
@@ -487,6 +488,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 st.quick_format = ui.get_quick_format();
                 st.check_bad_blocks = ui.get_check_bad_blocks();
                 st.verify_write = ui.get_verify_write();
+                sync_bios_options(&ui, &mut st);
                 st.windows_customization = None;
                 if st.build_confirm().is_ok() {
                     // Upstream asks before the destructive confirmation.
@@ -923,6 +925,17 @@ fn refresh_devices_ui(ui: &AppWindow, state: &mut AppState) {
     apply_state_to_ui(ui, state);
 }
 
+/// Take the BIOS options from the controls. While they are disabled the
+/// controls show unchecked and the user's earlier choice is kept, as
+/// upstream does, so only an enabled control is read.
+fn sync_bios_options(ui: &AppWindow, state: &mut AppState) {
+    if state.bios_options_available() {
+        state.old_bios_fixes = ui.get_old_bios_fixes();
+        state.rufus_mbr = ui.get_rufus_mbr();
+        state.bios_id_label = ui.get_bios_id().to_string();
+    }
+}
+
 fn apply_state_to_ui(ui: &AppWindow, state: &AppState) {
     refresh_filesystems(ui, state);
     ui.set_partition_choices(string_model(&state.partition_choices()));
@@ -972,4 +985,16 @@ fn apply_state_to_ui(ui: &AppWindow, state: &AppState) {
     ui.set_status_line(state.status_line.clone().into());
     ui.set_log_text(state.log.join("\n").into());
     ui.set_capability_hint(state.capability_hint.clone().into());
+    let bios = state.bios_options_available();
+    ui.set_bios_options_enabled(bios);
+    ui.set_old_bios_fixes(bios && state.old_bios_fixes);
+    ui.set_rufus_mbr(bios && state.rufus_mbr);
+    ui.set_bios_id_choices(ModelRc::new(VecModel::from(
+        state::bios_id_choices()
+            .into_iter()
+            .map(SharedString::from)
+            .collect::<Vec<_>>(),
+    )));
+    ui.set_bios_id(state.bios_id_label.clone().into());
+    ui.set_bios_options_note(state.bios_options_note().into());
 }

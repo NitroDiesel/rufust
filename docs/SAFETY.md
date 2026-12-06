@@ -99,6 +99,18 @@ The same revalidation, source-on-target, size, and identity checks as the
 helper run immediately before the first destructive call. Mounts made for
 file copies are always released through udisks2, including on failure.
 
+The old-BIOS fixes add no new privileged surface. Because udisks2 aligns the
+partitions it creates, the engine instead writes the MBR partition table (four
+typed entries computed in `rufust-boot`, never taken from the request) to
+sector 0 of the selected disk through the same `OpenDevice` descriptor that
+the BIOS boot code uses, after the same identity checks, and then requires the
+kernel to report every partition at exactly the planned offset and size before
+anything is formatted. The Rufus MBR's BIOS drive ID is a validated number
+from `0x80` to `0x87` (rejected at decode time otherwise); a non-default ID is
+written as the very last step, after the files are verified and unmounted,
+because Linux does not read a partition table whose boot flag is neither 0x00
+nor 0x80.
+
 ## Polkit policy
 
 The packaged policy in `packaging/polkit/` authorizes a single helper entry point. Authorization is expected for each destructive operation (`auth_admin`), is never granted to inactive sessions, and is not replaced by permissive udev rules such as `MODE="0666"`.

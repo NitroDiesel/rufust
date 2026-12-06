@@ -81,6 +81,15 @@ Hot-plug polls disk interfaces and volume names twice a second.
   volumes are found by their extent on the target disk, never by drive letter;
   their letters are removed while formatting (so Explorer does not offer to
   format them) and one is assigned when the job finishes.
+- **Old-BIOS fixes.** With "Add fixes for old BIOSes", the data partition
+  starts two tracks in and a one-track type 0xEA partition (or UEFI:NTFS)
+  ends the disk, both aligned to the track length that `DISK_GEOMETRY_EX`
+  reports (`rufust_boot::bios::old_bios_layout`, ported from upstream's
+  `CreatePartition`). `IOCTL_DISK_SET_DRIVE_LAYOUT_EX` takes those offsets as
+  they are and fills in the CHS values. With "Use Rufus MBR with BIOS ID", the
+  Rufus MBR replaces the Windows 7 MBR, and a BIOS ID other than 0x80 is
+  written to the first partition's boot flag after verification, with the
+  disk handle's flush (a flush on a dismounted volume handle fails).
 - **File systems.** FAT, FAT32, exFAT, NTFS, and UDF come from Windows' own
   provider (`fmifs.dll` `FormatEx`). FAT32 over 32 GB, which Windows refuses,
   uses a built-in formatter ported from upstream's `FormatLargeFAT32`

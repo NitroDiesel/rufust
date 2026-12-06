@@ -6,12 +6,18 @@
 use rufust_core::plan::{BootMode, FileSystem, ImageSourceKind, WriteMode};
 use thiserror::Error;
 
+pub mod bios;
+
 #[derive(Debug, Error)]
 pub enum BootError {
     #[error("boot configuration unavailable: {0}")]
     Unavailable(String),
     #[error("incompatible boot options: {0}")]
     Incompatible(String),
+    #[error("{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

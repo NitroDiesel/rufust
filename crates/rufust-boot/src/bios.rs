@@ -1,0 +1,646 @@
+//! BIOS boot support shared by every disk engine that partitions an MBR
+//! disk: upstream's Rufus MBR with a BIOS drive ID, and the partition layout
+//! of "Add fixes for old BIOSes (extra partition, align, etc.)".
+//!
+//! Upstream references: `CreatePartition` in `src/drive.c` (the offsets and
+//! the "BIOS Compatibility" partition), `WriteMBR` in `src/format.c` (the
+//! boot-flag byte and `write_rufus_mbr`), `write_rufus_mbr`/`write_bootmark`
+//! in `src/ms-sys/br.c`, and the MBR source in `res/mbr/mbr.S`.
+//!
+//! The engines own their disk access; this module only does the arithmetic
+//! and the byte patching, so Linux and Windows write the same bytes.
+//!
+//! # The Rufus MBR and its BIOS ID
+//!
+//! The 440 bytes of boot code in [`MBR_RUFUS`] never change. The BIOS drive
+//! ID is the *boot-flag byte of the first partition entry* (offset
+//! [`BIOS_ID_OFFSET`], `0x1be`): the code reads it at run time as
+//! `partition_table`, boots the partition's boot record with that drive number
+//! in `DL`, and installs an INT 13h override that swaps drive `0x80` with it.
+//! Upstream writes `0x80` normally and `0x81` for WinPE media that expects a
+//! second disk. Every BIOS accepts `0x80`; boot flags other than `0x00` and
+//! `0x80` are non-standard, so some partition-table parsers refuse to read a
+//! table that has one. Engines therefore write the ID last.
+
+use rufust_core::plan::BiosDriveId;
+
+use crate::BootError;
+
+/// Upstream's Rufus MBR: the first 440 bytes of `res/mbr/mbr.S` as built into
+/// `src/ms-sys/inc/mbr_rufus.h` (GPL-3.0-or-later, © Pete Batard).
+pub const MBR_RUFUS: &[u8] = include_bytes!("../assets/ms-sys/mbr_rufus_0x0.bin");
+
+/// Where the disk signature and partition table begin; boot code ends here.
+pub const BOOT_CODE_LEN: usize = 0x1b8;
+/// The first partition entry's boot-flag byte, which holds the BIOS ID.
+pub const BIOS_ID_OFFSET: usize = 0x1be;
+/// A table entry is 16 bytes; an MBR has four.
+pub const ENTRY_LEN: usize = 16;
+pub const ENTRIES: usize = 4;
+/// The first entry's partition type and LBA fields.
+const ENTRY_TYPE: usize = 4;
+const ENTRY_LENGTH: usize = 12;
+
+/// `RUFUS_EXTRA_PARTITION_TYPE` of upstream `src/drive.h`.
+pub const EXTRA_PARTITION_TYPE: u8 = 0xea;
+/// Name upstream gives the extra partition ("BIOS Compatibility").
+pub const COMPAT_PARTITION_NAME: &str = "BIOS Compatibility";
+/// Sectors per track when nothing better is known: what Windows reports for
+/// USB flash drives, and what BIOSes translate to.
+pub const DEFAULT_SECTORS_PER_TRACK: u32 = 63;
+/// The size of the embedded `uefi-ntfs.img` (`res/uefi/uefi-ntfs.img`).
+pub const UEFI_NTFS_IMAGE_BYTES: u64 = 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+
+fn check_sector(sector: &[u8]) -> Result<(), BootError> {
+    if sector.len() < 512 || sector.len() % 512 != 0 {
+        return Err(BootError::Invalid(
+            "the MBR buffer is not a whole number of 512-byte blocks".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Upstream `write_bootmark`: the `55 AA` signature at the end of every
+/// 512 bytes, which large-sector disks need at each logical block of 512.
+pub fn write_boot_marks(sector: &mut [u8]) {
+    for end in (0x200..=sector.len()).step_by(0x200) {
+        sector[end - 2] = 0x55;
+        sector[end - 1] = 0xaa;
+    }
+}
+
+/// Install upstream's Rufus MBR in sector 0 (`sector` holds the whole first
+/// sector as read from the disk), keeping the disk signature and partition
+/// table, and mark the first partition with BIOS drive `id`.
+///
+/// Upstream sets the byte in `WriteMBR` and then calls `write_rufus_mbr`; the
+/// result is the same bytes. The first partition must exist: the code boots
+/// it.
+pub fn install_rufus_mbr(sector: &mut [u8], id: BiosDriveId) -> Result<(), BootError> {
+    check_sector(sector)?;
+    let entry = &sector[BIOS_ID_OFFSET..BIOS_ID_OFFSET + ENTRY_LEN];
+    if entry[ENTRY_TYPE] == 0
+        || u32::from_le_bytes([
+            entry[ENTRY_LENGTH],
+            entry[ENTRY_LENGTH + 1],
+            entry[ENTRY_LENGTH + 2],
+            entry[ENTRY_LENGTH + 3],
+        ]) == 0
+    {
+        return Err(BootError::Invalid(
+            "the disk has no first MBR partition for the Rufus MBR to boot".into(),
+        ));
+    }
+    sector[..MBR_RUFUS.len()].copy_from_slice(MBR_RUFUS);
+    sector[BIOS_ID_OFFSET] = id.get();
+    write_boot_marks(sector);
+    Ok(())
+}
+
+/// Set only the BIOS ID of a sector that already carries the Rufus MBR, which
+/// is how the engines apply a non-default ID after everything else is done.
+pub fn set_bios_id(sector: &mut [u8], id: BiosDriveId) -> Result<(), BootError> {
+    check_sector(sector)?;
+    if sector[..MBR_RUFUS.len()] != *MBR_RUFUS {
+        return Err(BootError::Invalid(
+            "the Rufus MBR is not installed in this sector".into(),
+        ));
+    }
+    sector[BIOS_ID_OFFSET] = id.get();
+    Ok(())
+}
+
+/// Whether this sector 0 holds the Rufus MBR and which BIOS ID it carries
+/// (upstream `is_rufus_mbr`, plus the ID byte).
+pub fn rufus_mbr_id(sector: &[u8]) -> Option<u8> {
+    (sector.len() >= 512
+        && sector[..MBR_RUFUS.len()] == *MBR_RUFUS
+        && sector[0x1fe..0x200] == [0x55, 0xaa])
+    .then_some(sector[BIOS_ID_OFFSET])
+}
+
+/// The disk's translation geometry, which upstream aligns the old-BIOS layout
+/// to (`SelectedDrive.SectorsPerTrack` times its sector size).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Geometry {
+    pub sector_size: u32,
+    pub sectors_per_track: u32,
+}
+
+impl Geometry {
+    /// A geometry from what the platform reports; nothing reported (0) means
+    /// [`DEFAULT_SECTORS_PER_TRACK`].
+    pub fn new(sector_size: u32, sectors_per_track: u32) -> Self {
+        Self {
+            sector_size: sector_size.max(512),
+            sectors_per_track: if sectors_per_track == 0 {
+                DEFAULT_SECTORS_PER_TRACK
+            } else {
+                sectors_per_track
+            },
+        }
+    }
+
+    pub fn bytes_per_track(self) -> u64 {
+        u64::from(self.sectors_per_track) * u64::from(self.sector_size)
+    }
+}
+
+/// A byte range of the disk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Extent {
+    pub offset: u64,
+    pub size: u64,
+}
+
+impl Extent {
+    pub fn end(self) -> u64 {
+        self.offset + self.size
+    }
+}
+
+/// The partitions of an MBR disk made with the old-BIOS fixes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OldBiosLayout {
+    /// The main data partition, which starts after two tracks.
+    pub main: Extent,
+    /// The 1 MiB-rounded UEFI:NTFS partition, when the media needs one.
+    pub uefi_ntfs: Option<Extent>,
+    /// The one-track "BIOS Compatibility" partition (type 0xEA), added only
+    /// when there is no UEFI:NTFS partition: upstream's extra-partition
+    /// choice is `ESP`, else `UEFI:NTFS`, else `BIOS Compatibility`.
+    pub compat: Option<Extent>,
+}
+
+fn ceiling_align(value: u64, to: u64) -> u64 {
+    value.div_ceil(to) * to
+}
+
+fn floor_align(value: u64, to: u64) -> u64 {
+    value / to * to
+}
+
+/// Upstream's arithmetic for the MBR partitions when "Add fixes for old
+/// BIOSes" is checked (`CreatePartition`, `src/drive.c`):
+///
+/// * the main partition starts at `CEILING_ALIGN(bytes_per_track,
+///   ClusterSize) * 2`, where an unset cluster size counts as 512 bytes;
+/// * the extra partition is aligned to a track: one track for the
+///   compatibility partition, the UEFI:NTFS image rounded up to a whole
+///   number of tracks for UEFI:NTFS, placed with
+///   `FLOOR_ALIGN(end - size, bytes_per_track)` from the end of the disk;
+/// * the main partition then fills the space between, floored to a track and,
+///   when the cluster size is a multiple of the sector size, to a cluster.
+///
+/// Upstream's MBR layout never reserves space at the end of the disk.
+pub fn old_bios_layout(
+    disk_size: u64,
+    geometry: Geometry,
+    cluster_size: Option<u32>,
+    uefi_ntfs: bool,
+) -> Result<OldBiosLayout, BootError> {
+    let sector = u64::from(geometry.sector_size);
+    if disk_size / sector > u64::from(u32::MAX) {
+        return Err(BootError::Incompatible(
+            "MBR cannot address a disk this large; choose GPT".into(),
+        ));
+    }
+    let track = geometry.bytes_per_track();
+    let cluster = u64::from(cluster_size.unwrap_or(0x200).max(1));
+    let main_offset = ceiling_align(track, cluster) * 2;
+
+    let (extra_size, kind) = if uefi_ntfs {
+        (ceiling_align(UEFI_NTFS_IMAGE_BYTES, track), true)
+    } else {
+        (track, false)
+    };
+    let extra_offset = floor_align(disk_size.saturating_sub(extra_size), track);
+    let mut main_size = extra_offset.saturating_sub(main_offset);
+    main_size = floor_align(main_size, track);
+    if cluster % sector == 0 {
+        main_size = floor_align(main_size, cluster);
+    }
+    if main_size < 64 * MIB {
+        return Err(BootError::Incompatible(
+            "the device is too small for Windows installer media".into(),
+        ));
+    }
+    let extra = Extent {
+        offset: extra_offset,
+        size: extra_size,
+    };
+    Ok(OldBiosLayout {
+        main: Extent {
+            offset: main_offset,
+            size: main_size,
+        },
+        uefi_ntfs: kind.then_some(extra),
+        compat: (!kind).then_some(extra),
+    })
+}
+
+/// One MBR partition table entry, as `IOCTL_DISK_SET_DRIVE_LAYOUT_EX` and
+/// parted would record it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MbrPartition {
+    /// The boot flag: `0x80` for the active partition, `0` otherwise.
+    pub flag: u8,
+    pub kind: u8,
+    pub first_sector: u32,
+    pub sectors: u32,
+}
+
+impl MbrPartition {
+    /// An entry for `extent` on a disk with this sector size.
+    pub fn new(flag: u8, kind: u8, extent: Extent, sector_size: u32) -> Result<Self, BootError> {
+        let sector = u64::from(sector_size);
+        let too_far = || BootError::Incompatible("a partition is beyond MBR reach".into());
+        if extent.offset % sector != 0 || extent.size % sector != 0 || extent.size == 0 {
+            return Err(BootError::Invalid(
+                "partitions must be whole sectors".into(),
+            ));
+        }
+        Ok(Self {
+            flag,
+            kind,
+            first_sector: u32::try_from(extent.offset / sector).map_err(|_| too_far())?,
+            sectors: u32::try_from(extent.size / sector).map_err(|_| too_far())?,
+        })
+    }
+}
+
+/// The BIOS cylinder/head/sector bytes of an LBA, translated with 255 heads
+/// and 63 sectors per track like Windows and parted do, saturated at the
+/// largest address (cylinder 1023, head 254, sector 63).
+pub fn chs(lba: u64) -> [u8; 3] {
+    const HEADS: u64 = 255;
+    const SECTORS: u64 = 63;
+    let (cylinder, head, sector) = if lba >= 1024 * HEADS * SECTORS {
+        (1023, HEADS - 1, SECTORS)
+    } else {
+        (
+            lba / (HEADS * SECTORS),
+            lba / SECTORS % HEADS,
+            lba % SECTORS + 1,
+        )
+    };
+    [
+        head as u8,
+        (sector as u8 & 0x3f) | ((cylinder >> 2) as u8 & 0xc0),
+        cylinder as u8,
+    ]
+}
+
+/// Replace the four partition entries of an MBR sector (the disk signature
+/// at `0x1b8` and any boot code are kept), and the `55 AA` signature.
+pub fn write_partition_table(
+    sector: &mut [u8],
+    partitions: &[MbrPartition],
+) -> Result<(), BootError> {
+    check_sector(sector)?;
+    if partitions.is_empty() || partitions.len() > ENTRIES {
+        return Err(BootError::Invalid(
+            "an MBR holds one to four partitions".into(),
+        ));
+    }
+    sector[BIOS_ID_OFFSET..BIOS_ID_OFFSET + ENTRIES * ENTRY_LEN].fill(0);
+    for (index, partition) in partitions.iter().enumerate() {
+        let at = BIOS_ID_OFFSET + index * ENTRY_LEN;
+        let last =
+            u64::from(partition.first_sector) + u64::from(partition.sectors).saturating_sub(1);
+        sector[at] = partition.flag;
+        sector[at + 1..at + 4].copy_from_slice(&chs(u64::from(partition.first_sector)));
+        sector[at + 4] = partition.kind;
+        sector[at + 5..at + 8].copy_from_slice(&chs(last));
+        sector[at + 8..at + 12].copy_from_slice(&partition.first_sector.to_le_bytes());
+        sector[at + 12..at + 16].copy_from_slice(&partition.sectors.to_le_bytes());
+    }
+    write_boot_marks(sector);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TRACK: u64 = 63 * 512;
+
+    fn geometry() -> Geometry {
+        Geometry::new(512, 63)
+    }
+
+    /// A disk of exactly 100,000 tracks, so every number below is a short
+    /// multiple of the track size.
+    const DISK: u64 = 100_000 * TRACK;
+
+    /// Upstream's `CEILING_ALIGN`/`FLOOR_ALIGN` macros and the sequence of
+    /// `CreatePartition`, restated on signed 64-bit integers like the C.
+    fn upstream(
+        disk: i64,
+        sector: i64,
+        sectors_per_track: i64,
+        cluster: i64,
+        extra: Option<i64>,
+    ) -> (i64, i64, Option<(i64, i64)>) {
+        let ceiling = |x: i64, y: i64| (x + y - 1) / y * y;
+        let floor = |x: i64, y: i64| x / y * y;
+        let bytes_per_track = sectors_per_track * sector;
+        let cluster = if cluster == 0 { 0x200 } else { cluster };
+        let mut main_offset = ceiling(bytes_per_track, cluster);
+        main_offset *= 2;
+        let mut last = disk;
+        let mut extra_partition = None;
+        if let Some(size) = extra {
+            let size = ceiling(size, bytes_per_track);
+            let offset = floor(last - size, bytes_per_track);
+            last = offset;
+            extra_partition = Some((offset, size));
+        }
+        let mut main_size = floor(last - main_offset, bytes_per_track);
+        if cluster % sector == 0 {
+            main_size = floor(main_size, cluster);
+        }
+        (main_offset, main_size, extra_partition)
+    }
+
+    #[test]
+    fn the_rufus_mbr_is_upstreams_440_bytes() {
+        assert_eq!(MBR_RUFUS.len(), BOOT_CODE_LEN);
+        // "AKEO" is the first instructions of res/mbr/mbr.S.
+        assert_eq!(&MBR_RUFUS[..4], b"AKEO");
+        let prompt = b"Press any key to boot from USB.";
+        assert!(MBR_RUFUS
+            .windows(prompt.len())
+            .any(|window| window == prompt));
+        // The code reads the BIOS ID through 0x7c00 + 0x1be (`mov al, cs:[0x7dbe]`),
+        // which is the first partition entry's boot flag.
+        assert!(MBR_RUFUS
+            .windows(5)
+            .any(|window| window == [0x2e, 0xa0, 0xbe, 0x7d, 0x80]));
+    }
+
+    fn mbr_with_one_partition() -> [u8; 512] {
+        let mut sector = [0u8; 512];
+        sector[0x1b8..0x1bc].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        write_partition_table(
+            &mut sector,
+            &[MbrPartition::new(
+                0x80,
+                0x07,
+                Extent {
+                    offset: 64_512,
+                    size: 100 * MIB,
+                },
+                512,
+            )
+            .expect("entry")],
+        )
+        .expect("table");
+        sector
+    }
+
+    #[test]
+    fn rufus_mbr_carries_each_bios_id_and_keeps_the_table() {
+        for id in BiosDriveId::all() {
+            let mut sector = mbr_with_one_partition();
+            let table = sector[0x1b8..0x1fe].to_vec();
+            install_rufus_mbr(&mut sector, id).expect("install");
+            assert_eq!(&sector[..BOOT_CODE_LEN], MBR_RUFUS);
+            assert_eq!(sector[BIOS_ID_OFFSET], id.get(), "BIOS ID {id:?}");
+            // Only the boot-flag byte differs from the table that was there.
+            assert_eq!(&sector[0x1b8..0x1be], &table[..6]);
+            assert_eq!(&sector[0x1bf..0x1fe], &table[7..]);
+            assert_eq!(&sector[0x1fe..], &[0x55, 0xaa]);
+            assert_eq!(rufus_mbr_id(&sector), Some(id.get()));
+        }
+    }
+
+    #[test]
+    fn the_id_can_be_applied_last() {
+        let mut sector = mbr_with_one_partition();
+        install_rufus_mbr(&mut sector, BiosDriveId::DEFAULT).expect("install");
+        assert_eq!(sector[BIOS_ID_OFFSET], 0x80);
+        set_bios_id(&mut sector, BiosDriveId::new(0x82).expect("id")).expect("set");
+        assert_eq!(sector[BIOS_ID_OFFSET], 0x82);
+        assert_eq!(&sector[..BOOT_CODE_LEN], MBR_RUFUS);
+        // Not the Rufus MBR: refuse to patch somebody else's boot code.
+        let mut other = mbr_with_one_partition();
+        assert!(set_bios_id(&mut other, BiosDriveId::DEFAULT).is_err());
+    }
+
+    #[test]
+    fn rufus_mbr_needs_a_partition_to_boot_and_whole_sectors() {
+        let mut empty = [0u8; 512];
+        assert!(install_rufus_mbr(&mut empty, BiosDriveId::DEFAULT).is_err());
+        assert!(install_rufus_mbr(&mut [0u8; 100], BiosDriveId::DEFAULT).is_err());
+        assert_eq!(rufus_mbr_id(&empty), None);
+    }
+
+    #[test]
+    fn large_sectors_get_a_boot_mark_at_every_512_bytes() {
+        // Upstream `write_bootmark`: 0x1fe, 0x3fe, ... up to the sector size.
+        let mut sector = vec![0u8; 4096];
+        sector[BIOS_ID_OFFSET + 4] = 0x07;
+        sector[BIOS_ID_OFFSET + 12] = 1;
+        install_rufus_mbr(&mut sector, BiosDriveId::DEFAULT).expect("install");
+        for end in (0x200..=4096).step_by(0x200) {
+            assert_eq!(&sector[end - 2..end], &[0x55, 0xaa], "mark ending at {end}");
+        }
+    }
+
+    #[test]
+    fn without_the_fixes_nothing_changes_for_the_caller() {
+        // The caller keeps its MiB layout; the old-BIOS arithmetic is only
+        // for the checked option. Spot-check the geometry helper.
+        assert_eq!(geometry().bytes_per_track(), 32_256);
+        assert_eq!(Geometry::new(512, 0).sectors_per_track, 63);
+        assert_eq!(Geometry::new(4096, 63).bytes_per_track(), 258_048);
+        assert_eq!(Geometry::new(0, 32).sector_size, 512);
+    }
+
+    #[test]
+    fn the_old_bios_layout_has_upstreams_offsets_and_one_track_partition() {
+        let layout = old_bios_layout(DISK, geometry(), None, false).expect("layout");
+        // Two tracks (126 sectors) in, one track at the very end.
+        assert_eq!(layout.main.offset, 64_512);
+        assert_eq!(layout.main.offset / 512, 126);
+        let compat = layout.compat.expect("BIOS Compatibility partition");
+        assert_eq!(compat.size, TRACK);
+        assert_eq!(compat.offset, DISK - TRACK);
+        assert_eq!(compat.offset, 99_999 * TRACK);
+        assert_eq!(layout.main.size, 99_997 * TRACK);
+        assert_eq!(layout.main.size, 3_225_503_232);
+        assert_eq!(layout.main.end(), compat.offset);
+        assert_eq!(layout.uefi_ntfs, None);
+    }
+
+    #[test]
+    fn the_cluster_size_moves_the_start_and_trims_the_end() {
+        let layout = old_bios_layout(DISK, geometry(), Some(4096), false).expect("layout");
+        // CEILING_ALIGN(32256, 4096) = 32768, doubled.
+        assert_eq!(layout.main.offset, 65_536);
+        assert_eq!(layout.main.size, 3_225_468_928);
+        assert_eq!(layout.main.size % 4096, 0);
+        assert!(layout.main.end() <= layout.compat.expect("compat").offset);
+        // A cluster size of 512 is the unset default.
+        assert_eq!(
+            old_bios_layout(DISK, geometry(), Some(512), false).expect("layout"),
+            old_bios_layout(DISK, geometry(), None, false).expect("layout")
+        );
+    }
+
+    #[test]
+    fn uefi_ntfs_replaces_the_compatibility_partition_like_upstream() {
+        let layout = old_bios_layout(DISK, geometry(), None, true).expect("layout");
+        assert_eq!(layout.compat, None, "extra partitions are exclusive");
+        let uefi = layout.uefi_ntfs.expect("UEFI:NTFS");
+        // 1 MiB rounded up to whole tracks: 33 of them.
+        assert_eq!(uefi.size, 33 * TRACK);
+        assert!(uefi.size >= UEFI_NTFS_IMAGE_BYTES);
+        assert_eq!(uefi.offset, 99_967 * TRACK);
+        assert_eq!(uefi.end(), DISK);
+        assert_eq!(layout.main.size, 99_965 * TRACK);
+        assert_eq!(layout.main.end(), uefi.offset);
+    }
+
+    #[test]
+    fn layouts_agree_with_a_restatement_of_upstreams_c() {
+        let sizes = [
+            64 * MIB + 3 * TRACK,
+            1_000_000_007u64 / 512 * 512,
+            4_000_000_000u64 / 512 * 512,
+            DISK,
+            16 * 1024 * MIB + 12_345 * 512,
+            1999 * 1024 * MIB,
+        ];
+        for sector in [512u32, 4096] {
+            for spt in [32u32, 63] {
+                for cluster in [None, Some(512), Some(1024), Some(4096), Some(65_536)] {
+                    for uefi in [false, true] {
+                        for size in sizes {
+                            let geometry = Geometry::new(sector, spt);
+                            let expected = upstream(
+                                size as i64,
+                                i64::from(sector),
+                                i64::from(spt),
+                                cluster.map_or(0, i64::from),
+                                Some(if uefi {
+                                    UEFI_NTFS_IMAGE_BYTES as i64
+                                } else {
+                                    i64::from(sector) * i64::from(spt)
+                                }),
+                            );
+                            let actual = old_bios_layout(size, geometry, cluster, uefi);
+                            let Ok(actual) = actual else {
+                                // Only a disk too small for the media.
+                                assert!(expected.1 < 64 * MIB as i64, "{size} {sector} {spt}");
+                                continue;
+                            };
+                            assert_eq!(actual.main.offset as i64, expected.0);
+                            assert_eq!(actual.main.size as i64, expected.1);
+                            let extra = actual.uefi_ntfs.or(actual.compat).expect("extra");
+                            assert_eq!(
+                                (extra.offset as i64, extra.size as i64),
+                                expected.2.expect("extra")
+                            );
+                            // Every partition is whole sectors and they do not overlap.
+                            for part in [actual.main, extra] {
+                                assert_eq!(part.offset % u64::from(sector), 0);
+                                assert_eq!(part.size % u64::from(sector), 0);
+                            }
+                            assert!(actual.main.end() <= extra.offset);
+                            assert!(extra.end() <= size);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn four_k_sectors_align_to_four_k_tracks() {
+        let geometry = Geometry::new(4096, 63);
+        let disk = 1000 * geometry.bytes_per_track();
+        let layout = old_bios_layout(disk, geometry, None, false).expect("layout");
+        // 63 * 4096 = 258048 is already a multiple of the default 512
+        // cluster; doubled that is 126 sectors of 4096 bytes.
+        assert_eq!(layout.main.offset, 2 * 258_048);
+        assert_eq!(layout.main.offset / 4096, 126);
+        // 512 is not a multiple of 4096, so the size is only track-aligned.
+        assert_eq!(layout.main.size % geometry.bytes_per_track(), 0);
+    }
+
+    #[test]
+    fn disks_too_small_or_too_big_are_refused() {
+        assert!(old_bios_layout(32 * MIB, geometry(), None, false).is_err());
+        assert!(old_bios_layout(3 * 1024 * 1024 * MIB, geometry(), None, false).is_err());
+    }
+
+    #[test]
+    fn chs_follows_the_bios_translation() {
+        // LBA 0 is cylinder 0, head 0, sector 1.
+        assert_eq!(chs(0), [0, 1, 0]);
+        // Sector 63 of the first track; the next LBA is head 1, sector 1.
+        assert_eq!(chs(62), [0, 63, 0]);
+        assert_eq!(chs(63), [1, 1, 0]);
+        // 126 sectors is two tracks in: head 2, sector 1 (upstream's start).
+        assert_eq!(chs(126), [2, 1, 0]);
+        // The first LBA of cylinder 1.
+        assert_eq!(chs(255 * 63), [0, 1, 1]);
+        // Cylinder 300 = 0x12c: low byte 0x2c, bits 8-9 in the top of byte 1.
+        assert_eq!(chs(300 * 255 * 63), [0, 1 | 0x40, 0x2c]);
+        // Past 8 GiB the address saturates at 1023/254/63.
+        assert_eq!(chs(1024 * 255 * 63), [0xfe, 0xff, 0xff]);
+        assert_eq!(chs(u64::from(u32::MAX)), [0xfe, 0xff, 0xff]);
+    }
+
+    #[test]
+    fn partition_tables_record_lba_chs_and_flags() {
+        let layout = old_bios_layout(DISK, geometry(), None, false).expect("layout");
+        let mut sector = [0u8; 512];
+        sector[0x1b8..0x1bc].copy_from_slice(&[1, 2, 3, 4]);
+        write_partition_table(
+            &mut sector,
+            &[
+                MbrPartition::new(0x80, 0x07, layout.main, 512).expect("main"),
+                MbrPartition::new(0, EXTRA_PARTITION_TYPE, layout.compat.expect("compat"), 512)
+                    .expect("compat"),
+            ],
+        )
+        .expect("table");
+        assert_eq!(&sector[0x1b8..0x1bc], &[1, 2, 3, 4], "disk signature kept");
+        let main = &sector[0x1be..0x1ce];
+        assert_eq!(main[0], 0x80);
+        assert_eq!(&main[1..4], &[2, 1, 0], "first CHS is LBA 126");
+        assert_eq!(main[4], 0x07);
+        assert_eq!(&main[8..12], &126u32.to_le_bytes());
+        assert_eq!(&main[12..16], &6_299_811u32.to_le_bytes());
+        // Last sector 6,299,936: cylinder 392, head 38, sector 63.
+        assert_eq!(&main[5..8], &[38, 63 | 0x40, 0x88]);
+        let compat = &sector[0x1ce..0x1de];
+        assert_eq!(compat[0], 0);
+        assert_eq!(compat[4], 0xea);
+        assert_eq!(&compat[8..12], &(99_999u32 * 63).to_le_bytes());
+        assert_eq!(&compat[12..16], &63u32.to_le_bytes());
+        // LBA 6,299,937: cylinder 392, head 39, sector 1.
+        assert_eq!(&compat[1..4], &[39, 1 | 0x40, 0x88]);
+        assert_eq!(
+            &sector[0x1de..0x1fe],
+            &[0u8; 32],
+            "unused entries are empty"
+        );
+        assert_eq!(&sector[0x1fe..], &[0x55, 0xaa]);
+    }
+
+    #[test]
+    fn table_entries_reject_what_an_mbr_cannot_hold() {
+        let whole = |offset, size| Extent { offset, size };
+        assert!(MbrPartition::new(0, 7, whole(100, 512), 512).is_err());
+        assert!(MbrPartition::new(0, 7, whole(512, 0), 512).is_err());
+        assert!(MbrPartition::new(0, 7, whole(512 * (1 << 32), 512), 512).is_err());
+        assert!(write_partition_table(&mut [0u8; 512], &[]).is_err());
+        let entry = MbrPartition::new(0, 7, whole(512, 512), 512).expect("entry");
+        assert!(write_partition_table(&mut [0u8; 512], &[entry; 5]).is_err());
+    }
+}

@@ -73,6 +73,12 @@ Completed product work includes:
   `assets/icons/LICENSE.txt` and `THIRD_PARTY.md`;
 - standalone 512-byte-sector VHD/VHDX conversion through protected
   `qemu-nbd`/`nbdcopy` streaming when those tools are installed.
+- the Expert options "Add fixes for old BIOSes" and "Use Rufus MBR with BIOS
+  ID" for Windows installer media on MBR with a BIOS target (typed `bios`
+  field of the request's `FormatSpec`; udisks2 and Windows engines). Rufus 4.16
+  itself has no Rufus-MBR control, so the checkbox and the 0x80 to 0x87 choice
+  follow older upstream releases; the Windows 7 MBR stays the default.
+  FreeDOS and Linux file-copy media must carry the options when they land.
 
 The authoritative feature truth is
 [`CAPABILITIES.md`](CAPABILITIES.md). Recognized but blocked flows include
@@ -145,7 +151,11 @@ Repository ownership is divided as follows:
   engine (`udisks.rs`, `udisks_engine.rs`, `windows_media.rs` with the bundled
   UEFI:NTFS and ms-sys boot-record assets) and the narrow privileged
   executor.
-- `crates/rufust-boot/`, `rufust-downloads/`, and `rufust-i18n/` contain planned or
+- `crates/rufust-boot/` holds the BIOS code every engine shares: upstream's Rufus
+  MBR (`mbr_rufus_0x0.bin`, a bundled asset recorded in `THIRD_PARTY.md`), the
+  BIOS-drive-ID patching, the MBR table writer with its CHS values, and the
+  partition arithmetic of "Add fixes for old BIOSes" (`bios.rs`). The rest of
+  the crate, `rufust-downloads/`, and `rufust-i18n/` contain planned or
   partial supporting domains; their presence does not make a product flow
   available.
 - `packaging/` owns distro integration, AppImage staging/auditing, icons,

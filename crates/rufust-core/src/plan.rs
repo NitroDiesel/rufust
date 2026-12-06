@@ -143,6 +143,110 @@ pub struct ImageSource {
     pub sha256: Option<[u8; 32]>,
 }
 
+/// The BIOS drive number the Rufus MBR reports the USB drive as, stored in
+/// the first partition's boot-flag byte (offset 0x1be of the MBR, where the
+/// boot code reads it back as `partition_table`). `0x80` is the first fixed
+/// disk and the default; `0x81` is what upstream's WinPE masquerade uses.
+///
+/// Serialized as the plain number; anything outside `0x80..=0x87` is
+/// rejected when a request is decoded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(try_from = "u8", into = "u8")
+)]
+pub struct BiosDriveId(u8);
+
+impl BiosDriveId {
+    /// The first fixed disk, which every BIOS boots from.
+    pub const DEFAULT: Self = Self(0x80);
+    pub const FIRST: u8 = 0x80;
+    pub const LAST: u8 = 0x87;
+
+    pub const fn new(id: u8) -> Option<Self> {
+        if id >= Self::FIRST && id <= Self::LAST {
+            Some(Self(id))
+        } else {
+            None
+        }
+    }
+
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    /// Every drive number the choice offers, `0x80` first.
+    pub fn all() -> impl Iterator<Item = Self> {
+        (Self::FIRST..=Self::LAST).map(Self)
+    }
+}
+
+impl Default for BiosDriveId {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl TryFrom<u8> for BiosDriveId {
+    type Error = String;
+
+    fn try_from(id: u8) -> Result<Self, Self::Error> {
+        Self::new(id).ok_or_else(|| {
+            format!(
+                "BIOS drive ID {id:#04x} is outside {:#04x}..={:#04x}",
+                Self::FIRST,
+                Self::LAST
+            )
+        })
+    }
+}
+
+impl From<BiosDriveId> for u8 {
+    fn from(id: BiosDriveId) -> Self {
+        id.0
+    }
+}
+
+/// The advanced BIOS options of upstream's drive properties: "Add fixes for
+/// old BIOSes (extra partition, align, etc.)" and the Rufus MBR with a BIOS
+/// drive ID. Both apply to bootable media on an MBR disk that a BIOS boots.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct BiosBootOptions {
+    /// Start the first partition after two tracks and add a one-track
+    /// "BIOS Compatibility" partition (type 0xEA) at the end of the disk.
+    pub old_bios_fixes: bool,
+    /// Write upstream's Rufus MBR, presenting the drive under this BIOS
+    /// number, instead of the Windows 7 MBR.
+    pub rufus_mbr: Option<BiosDriveId>,
+}
+
+impl BiosBootOptions {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Where the options can take effect: bootable media that a BIOS boots
+    /// from an MBR disk (upstream `EnableOldBiosFixes`).
+    pub fn applies_to(scheme: PartitionScheme, boot_mode: BootMode) -> bool {
+        scheme == PartitionScheme::Mbr && matches!(boot_mode, BootMode::Bios | BootMode::Dual)
+    }
+
+    pub fn validate(&self, scheme: PartitionScheme, boot_mode: BootMode) -> Result<(), String> {
+        if !self.is_default() && !Self::applies_to(scheme, boot_mode) {
+            return Err(
+                "the old-BIOS fixes and the Rufus MBR need an MBR disk that a BIOS boots".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PartitionPlan {
@@ -154,6 +258,8 @@ pub struct PartitionPlan {
     /// Extra Linux persistence partition size in bytes (0 = none).
     pub persistence_bytes: u64,
     pub quick_format: bool,
+    /// Old-BIOS fixes and the Rufus MBR, off unless chosen.
+    pub bios: BiosBootOptions,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -286,6 +392,10 @@ impl OperationPlan {
                 return Err(PlanError::SourceTooLarge);
             }
         }
+        self.partition
+            .bios
+            .validate(self.partition.scheme, self.partition.boot_mode)
+            .map_err(PlanError::IncompatibleOptions)?;
         if self.partition.persistence_bytes > 0 {
             let remaining = self
                 .target_fingerprint
@@ -429,6 +539,7 @@ mod tests {
                 cluster_size: None,
                 persistence_bytes: 0,
                 quick_format: true,
+                bios: BiosBootOptions::default(),
             },
             write_mode: WriteMode::IsoFileCopy,
             verification: VerificationLevel::FullReadback,
@@ -442,6 +553,7 @@ mod tests {
                     cluster_size: None,
                     persistence_bytes: 0,
                     quick_format: true,
+                    bios: BiosBootOptions::default(),
                 },
                 VerificationLevel::FullReadback,
                 false,
@@ -463,6 +575,44 @@ mod tests {
             plan.validate(),
             Err(PlanError::UnavailableCapability(_))
         ));
+    }
+
+    #[test]
+    fn bios_options_need_an_mbr_disk_that_a_bios_boots() {
+        let mut plan = sample_plan();
+        plan.partition.bios = BiosBootOptions {
+            old_bios_fixes: true,
+            rufus_mbr: BiosDriveId::new(0x81),
+        };
+        // GPT with UEFI: nothing for the options to change.
+        assert!(matches!(
+            plan.validate(),
+            Err(PlanError::IncompatibleOptions(_))
+        ));
+        plan.partition.scheme = PartitionScheme::Mbr;
+        plan.partition.boot_mode = BootMode::NonBootable;
+        assert!(plan.validate().is_err());
+        plan.partition.boot_mode = BootMode::Uefi;
+        assert!(plan.validate().is_err());
+        for mode in [BootMode::Bios, BootMode::Dual] {
+            plan.partition.boot_mode = mode;
+            assert!(plan.validate().is_ok());
+        }
+        // Without the options nothing is checked.
+        plan.partition.scheme = PartitionScheme::Gpt;
+        plan.partition.bios = BiosBootOptions::default();
+        assert!(plan.validate().is_ok());
+    }
+
+    #[test]
+    fn bios_drive_ids_are_the_first_eight_fixed_disks() {
+        assert_eq!(BiosDriveId::default().get(), 0x80);
+        assert_eq!(BiosDriveId::new(0x7f), None);
+        assert_eq!(BiosDriveId::new(0x88), None);
+        let ids: Vec<u8> = BiosDriveId::all().map(BiosDriveId::get).collect();
+        assert_eq!(ids, (0x80..=0x87).collect::<Vec<u8>>());
+        assert_eq!(BiosDriveId::try_from(0x81).map(u8::from), Ok(0x81));
+        assert!(BiosDriveId::try_from(0x00).is_err());
     }
 
     #[test]

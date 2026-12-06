@@ -14,6 +14,15 @@ courtesy of PC Unleashed. See `assets/icons/LICENSE.txt`. This independent
 port's non-endorsement notice remains prominent in the README, AppStream
 description, and application About text.
 
+The Rufus MBR in `crates/rufust-boot/assets/ms-sys/mbr_rufus_0x0.bin` is the
+`mbr_rufus_0x0` byte array of upstream Rufus 4.16 `src/ms-sys/inc/mbr_rufus.h`
+(the first 440 bytes of the boot sector assembled from `res/mbr/mbr.S`),
+converted unchanged to binary. It is © 2012-2014 Pete Batard and licensed
+**GPL-3.0-or-later**; its SHA-256 is
+`4fca7dcfac9f90390d00ab42c2e814952fbce41c83aa87c5c696e663efd60259`, which a
+unit test pins. Rufust writes it where upstream's `write_rufus_mbr` does and
+sets the BIOS drive ID in the first partition's boot flag.
+
 ## Test fixtures
 
 The helper's test-only VHDX journal fixture comes from QEMU iotest 070,

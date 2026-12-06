@@ -22,8 +22,9 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::{Duration, Instant};
 
+use rufust_boot::bios::{Geometry, EXTRA_PARTITION_TYPE};
 use rufust_core::plan::{
-    FileSystem, ImageSourceKind, PartitionScheme, VerificationLevel, WriteMode,
+    BiosBootOptions, FileSystem, ImageSourceKind, PartitionScheme, VerificationLevel, WriteMode,
 };
 use rufust_core::progress::{CancellationToken, ProgressStage};
 use rufust_helper_protocol::{
@@ -399,6 +400,14 @@ struct Target<'a> {
 impl Target<'_> {
     fn sector(&self) -> u64 {
         u64::from(self.identity.logical_sector_size.max(512))
+    }
+
+    /// The driver's sector size and sectors per track, which the layout of
+    /// the old-BIOS fixes aligns to. A disk that reports no track length is
+    /// treated as 63 sectors per track, like a USB flash drive.
+    fn geometry(&self) -> Geometry {
+        let tracks = platform::sectors_per_track(&self.identity.sysfs_path).unwrap_or(0);
+        Geometry::new(self.identity.logical_sector_size, tracks)
     }
 
     /// Open the revalidated interface path, confirm the handle, then lock.
@@ -844,7 +853,7 @@ fn write_windows_media(
         format,
         customization,
         target.identity.size_bytes,
-        target.sector(),
+        target.geometry(),
         report,
     )?;
     let (needs, layout) = (plan.needs, plan.layout);
@@ -864,15 +873,26 @@ fn write_windows_media(
         0,
         needs.bios_boot,
     )];
-    if let Some(span) = layout.uefi_ntfs {
-        // MBR: FAT12 until the files are in, then 0xEF.
-        partitions.push(partition(
-            span,
-            0x01,
-            winmedia::UEFI_NTFS_NAME,
-            winmedia::GPT_NO_DRIVE_LETTER,
-            false,
-        ));
+    for (span, extra) in layout.extras() {
+        partitions.push(match extra {
+            // MBR: FAT12 until the files are in, then 0xEF.
+            winmedia::ExtraPartition::UefiNtfs => partition(
+                span,
+                0x01,
+                winmedia::UEFI_NTFS_NAME,
+                winmedia::GPT_NO_DRIVE_LETTER,
+                false,
+            ),
+            // Upstream's "BIOS Compatibility" partition, type 0xEA. Windows
+            // does not mount a partition of that type.
+            winmedia::ExtraPartition::Compat => partition(
+                span,
+                EXTRA_PARTITION_TYPE,
+                rufust_boot::bios::COMPAT_PARTITION_NAME,
+                0,
+                false,
+            ),
+        });
     }
     disk::create_layout(&disk, format.scheme, &partitions)?;
     drop(locks);
@@ -921,8 +941,16 @@ fn write_windows_media(
             ProgressStage::InstallingBootloader,
             "Writing BIOS boot code",
         );
-        install_bios_boot_code(&disk, &data, layout.data.offset, format.filesystem)?;
-        report.log("Installed the Windows 7 MBR and the partition boot record.");
+        let mbr = install_bios_boot_code(
+            &disk,
+            &data,
+            layout.data.offset,
+            format.filesystem,
+            &format.bios,
+        )?;
+        report.log(format!(
+            "Installed the {mbr} and the partition boot record."
+        ));
     }
     if uefi.is_some() && !gpt {
         disk::set_mbr_type(&disk, 1, 0xef)?;
@@ -936,19 +964,33 @@ fn write_windows_media(
         verify_windows_files(&copies, &root, &root, cancel, report)?;
     }
     disk::show_volume(&data, letter);
+    // The BIOS drive ID goes in last: upstream's `WriteMBR` sets the same byte,
+    // but a boot flag other than 0x00/0x80 is not a table every parser reads.
+    if let Some(id) = winmedia::final_bios_id(&format.bios) {
+        let mut first = AlignedBuffer::new(disk.sector as usize);
+        disk.read_at(0, first.as_mut_slice())?;
+        winmedia::apply_bios_id(&mut first.as_mut_slice()[..512], id)?;
+        disk.write_at(0, first.as_slice())?;
+        disk.flush()?;
+        disk.rescan();
+        report.log(format!("Set the BIOS drive ID to {:#04x}.", id.get()));
+    }
     Ok(())
 }
 
+/// Write the MBR (Windows 7 or Rufus) and the partition boot record, and
+/// return which MBR it was.
 fn install_bios_boot_code(
     disk: &Disk,
     data: &Volume,
     data_offset: u64,
     filesystem: FileSystem,
-) -> Result<(), HelperError> {
+    bios: &BiosBootOptions,
+) -> Result<&'static str, HelperError> {
     let sector = u64::from(disk.sector);
     let mut first = AlignedBuffer::new(sector as usize);
     disk.read_at(0, first.as_mut_slice())?;
-    winmedia::patch_mbr(&mut first.as_mut_slice()[..512])?;
+    let mbr = winmedia::install_mbr(first.as_mut_slice(), bios)?;
     disk.write_at(0, first.as_slice())?;
     disk.flush()?;
 
@@ -967,7 +1009,7 @@ fn install_bios_boot_code(
     lock.flush()?;
     drop(lock);
     disk.rescan();
-    Ok(())
+    Ok(mbr)
 }
 
 #[cfg(test)]

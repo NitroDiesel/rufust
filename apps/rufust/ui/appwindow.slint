@@ -60,6 +60,14 @@ export component AppWindow inherits Window {
     in-out property <bool> verify-write: true;
     in-out property <bool> list-usb-hdd: false;
     in-out property <bool> list-fixed-disks: false;
+    // Advanced drive properties: "Add fixes for old BIOSes" and "Use Rufus MBR
+    // with BIOS ID", enabled only where upstream enables them.
+    in property <bool> bios-options-enabled: false;
+    in property <string> bios-options-note: "";
+    in-out property <bool> old-bios-fixes: false;
+    in-out property <bool> rufus-mbr: false;
+    in property <[string]> bios-id-choices;
+    in-out property <string> bios-id: "0x80 (Default)";
 
     in-out property <float> persistence-gb: 0;
     in-out property <float> persistence-max-gb: 0;
@@ -345,6 +353,31 @@ export component AppWindow inherits Window {
                             enabled: root.can-configure;
                             toggled => { root.option-changed(); root.refresh-devices(); }
                         }
+                        CheckRow {
+                            text: "Add fixes for old BIOSes (extra partition, align, etc.)";
+                            checked <=> root.old-bios-fixes;
+                            enabled: root.can-configure && root.bios-options-enabled;
+                            toggled => { root.option-changed(); }
+                        }
+                        HorizontalLayout {
+                            spacing: Theme.space-3;
+                            CheckRow {
+                                horizontal-stretch: 1;
+                                text: "Use Rufus MBR with BIOS ID";
+                                checked <=> root.rufus-mbr;
+                                enabled: root.can-configure && root.bios-options-enabled;
+                                toggled => { root.option-changed(); }
+                            }
+                            SelectField {
+                                width: 128px;
+                                choices: root.bios-id-choices;
+                                value <=> root.bios-id;
+                                enabled: root.can-configure && root.bios-options-enabled && root.rufus-mbr;
+                                accessible-name: "BIOS drive ID";
+                                selected(v) => { root.option-changed(); }
+                            }
+                        }
+                        HelperLabel { message: root.bios-options-note; }
                     }
 
                     // Status / write track

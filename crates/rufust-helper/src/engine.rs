@@ -10,6 +10,7 @@ use std::fs::File;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use rufust_boot::bios::Geometry;
 use rufust_core::device::{BlockDevice, DeviceRisk};
 use rufust_core::plan::BootMode;
 use rufust_helper_protocol::{FormatSpec, HelperEvent, WindowsCustomization};
@@ -301,16 +302,22 @@ pub(crate) struct WindowsMediaPlan<'a> {
 /// Check the image and the target and plan the layout, before the first
 /// write: a Windows ISO with the boot files the target system needs, a
 /// layout and file system the files fit in, and customization the image can
-/// take. `sector` is the engine's logical sector size for the layout.
+/// take. `geometry` is the engine's logical sector size and sectors per track,
+/// which the layout of the old-BIOS fixes aligns to.
 pub(crate) fn plan_windows_media<'a>(
     source: &File,
     format: &FormatSpec,
     customization: Option<&'a WindowsCustomization>,
     disk_size: u64,
-    sector: u64,
+    geometry: Geometry,
     report: &mut Reporter<'_>,
 ) -> Result<WindowsMediaPlan<'a>, HelperError> {
     let needs = winmedia::requirements(format.filesystem, format.scheme, format.boot_mode)?;
+    if !format.bios.is_default() && !needs.bios_boot {
+        return Err(HelperError::Operation(
+            "the BIOS options need a target system that a BIOS boots".into(),
+        ));
+    }
     let mut iso = source.try_clone()?;
     let listing = isofs::list(&mut iso)?
         .ok_or_else(|| HelperError::Operation("the ISO file system could not be read".into()))?;
@@ -338,7 +345,16 @@ pub(crate) fn plan_windows_media<'a>(
             "this image has no UEFI boot loader; choose BIOS".into(),
         ));
     }
-    let layout = winmedia::plan_layout(disk_size, sector, format.scheme, needs.uefi_ntfs)?;
+    let layout = if format.bios.old_bios_fixes {
+        winmedia::plan_old_bios_layout(disk_size, geometry, format.cluster_size, needs.uefi_ntfs)?
+    } else {
+        winmedia::plan_layout(
+            disk_size,
+            u64::from(geometry.sector_size),
+            format.scheme,
+            needs.uefi_ntfs,
+        )?
+    };
     winmedia::check_fits(&listing, format.filesystem, layout.data.size)?;
     let customization = match customization {
         Some(options) => Some((customization_plan(&mut iso, &listing, options)?, options)),
@@ -351,6 +367,19 @@ pub(crate) fn plan_windows_media<'a>(
         format.filesystem.as_str(),
         if needs.uefi_ntfs { " + UEFI:NTFS" } else { "" }
     ));
+    if format.bios.old_bios_fixes {
+        report.log(format!(
+            "Old BIOS fixes: data partition at sector {}{}",
+            layout.data.offset / u64::from(geometry.sector_size),
+            match layout.compat {
+                Some(span) => format!(
+                    ", BIOS Compatibility partition at sector {}",
+                    span.offset / u64::from(geometry.sector_size)
+                ),
+                None => String::new(),
+            }
+        ));
+    }
     Ok(WindowsMediaPlan {
         needs,
         layout,
