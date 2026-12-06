@@ -190,7 +190,9 @@ pub(crate) fn answer_file(
         || options.local_account.is_some()
         || options.apply_skusipolicy
         || options.quality_of_life;
-    if shell_setup || options.disable_bitlocker {
+    // Upstream counts the CA 2023 option in its oobeSystem mask, so it
+    // alone opens an empty pass.
+    if shell_setup || options.disable_bitlocker || options.use_ca2023_bootloaders {
         out.push_str("  <settings pass=\"oobeSystem\">\n");
         if shell_setup {
             component(&mut out, "Microsoft-Windows-Shell-Setup", arch);
@@ -303,6 +305,10 @@ pub(crate) fn answer_file(
         out.push_str(
             "      <SkuPolicyRequired>1</SkuPolicyRequired>\n    </component>\n  </settings>\n",
         );
+    }
+
+    if options.use_ca2023_bootloaders {
+        log.push("• Use 'Windows CA 2023' signed bootloaders".into());
     }
 
     out.push_str("</unattend>\n");
@@ -528,12 +534,17 @@ mod tests {
             no_data_collection: true,
             disable_bitlocker: true,
             quality_of_life: true,
+            use_ca2023_bootloaders: true,
             apply_skusipolicy: true,
             silent_install_index: Some(6),
             force_s_mode: true,
         };
         let file = answer_file(&options, WindowsArch::Amd64, "de-DE");
         well_formed(&file.xml);
+        assert_eq!(
+            file.log.last().map(String::as_str),
+            Some("• Use 'Windows CA 2023' signed bootloaders")
+        );
         assert!(file.xml.contains("<Name>Ana _ _Bob_</Name>"));
         assert!(file
             .xml
@@ -558,6 +569,21 @@ mod tests {
         assert_eq!(file.xml.matches("<FirstLogonCommands>").count(), 1);
         let orders: Vec<_> = file.xml.matches("<Order>").collect();
         assert!(!orders.is_empty());
+    }
+
+    #[test]
+    fn the_ca2023_option_alone_opens_an_empty_oobe_pass_like_upstream() {
+        let options = WindowsCustomization {
+            use_ca2023_bootloaders: true,
+            ..WindowsCustomization::default()
+        };
+        let file = answer_file(&options, WindowsArch::Amd64, "en-US");
+        well_formed(&file.xml);
+        assert_eq!(file.path, PANTHER_ANSWER_FILE);
+        assert!(file
+            .xml
+            .contains("  <settings pass=\"oobeSystem\">\n  </settings>\n"));
+        assert!(!file.xml.contains("<component"));
     }
 
     #[test]

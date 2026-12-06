@@ -15,6 +15,7 @@ use std::path::{Component, Path, PathBuf};
 
 use rufust_core::plan::{BootMode, FileSystem, PartitionScheme};
 use rufust_core::progress::CancellationToken;
+use rufust_image::ca2023;
 use rufust_image::isofs::{self, IsoEntry, IsoListing};
 use sha2::{Digest, Sha256};
 
@@ -498,6 +499,92 @@ pub(crate) fn apply_customization(
     Ok(())
 }
 
+/// Upstream's 'Windows CA 2023' step of `ApplyWindowsCustomization`: write
+/// each 2023-signed file over its counterpart, or beside the existing
+/// fonts, keeping the verification records current. Like upstream, a file
+/// that cannot be written is a warning, and files that could not be
+/// extracted leave the media as copied.
+pub(crate) fn apply_ca2023_bootloaders(
+    root: &Path,
+    bootloaders: &ca2023::Bootloaders,
+    copies: &mut Vec<CopiedFile>,
+    log: &mut dyn FnMut(String),
+) -> Result<(), HelperError> {
+    for note in &bootloaders.notes {
+        log(note.clone());
+    }
+    let files = match &bootloaders.files {
+        Ok(files) => files,
+        Err(reason) => {
+            log(ca2023::IGNORED_LOG.into());
+            log(format!("  {reason}"));
+            return Ok(());
+        }
+    };
+    let mut replaced = 0;
+    for file in files {
+        let result = match &file.contents {
+            Ok(bytes) => replace_file(root, &file.destination, bytes, copies),
+            Err(reason) => Err(reason.clone()),
+        };
+        match result {
+            Ok(()) => replaced += 1,
+            Err(reason) => log(file.warning(&reason)),
+        }
+    }
+    if replaced != 0 {
+        for line in ca2023::replaced_log(replaced) {
+            log(line);
+        }
+    }
+    Ok(())
+}
+
+/// Put `bytes` at `relative`, as upstream's `CopyFile` does: over a copied
+/// file, or as a new file in a folder that exists. A replacement is written
+/// beside the original and renamed over it, so a failed write leaves the
+/// original intact.
+fn replace_file(
+    root: &Path,
+    relative: &str,
+    bytes: &[u8],
+    copies: &mut Vec<CopiedFile>,
+) -> Result<(), String> {
+    let write_new = |path: &Path| -> io::Result<()> {
+        let mut output = create_new(path)?;
+        output.write_all(bytes)?;
+        output.sync_all()
+    };
+    let sha256: [u8; 32] = Sha256::digest(bytes).into();
+    if let Some(copy) = find_copy(root, relative, copies) {
+        let mut name = copy
+            .path
+            .file_name()
+            .ok_or("the file has no name")?
+            .to_os_string();
+        name.push(".rufust-new");
+        let staged = copy.path.with_file_name(name);
+        if let Err(error) = write_new(&staged).and_then(|()| std::fs::rename(&staged, &copy.path)) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(error.to_string());
+        }
+        copy.size = bytes.len() as u64;
+        copy.sha256 = sha256;
+        return Ok(());
+    }
+    let path = destination(root, relative).map_err(|error| error.to_string())?;
+    if !path.parent().is_some_and(Path::is_dir) {
+        return Err("its folder does not exist on the media".into());
+    }
+    write_new(&path).map_err(|error| error.to_string())?;
+    copies.push(CopiedFile {
+        path,
+        size: bytes.len() as u64,
+        sha256,
+    });
+    Ok(())
+}
+
 fn install_setup_wrapper(
     root: &Path,
     copies: &mut Vec<CopiedFile>,
@@ -848,6 +935,150 @@ mod tests {
             copied_bytes(&copies),
             listing.total_file_bytes() + SETUP_WRAPPER_X64.len() as u64 + answer.xml.len() as u64
         );
+    }
+
+    /// Copy a Windows-like image whose `boot.wim` is a wimlib-built fixture.
+    fn ca2023_media(dir: &TempDir, fonts: bool) -> (PathBuf, File, IsoListing, Vec<CopiedFile>) {
+        use rufust_image::wim_read::fixture as wim;
+        let microsoft = if fonts {
+            vec![Node::Dir(
+                "boot",
+                vec![Node::Dir("fonts", vec![Node::File("wgl4_boot.ttf", 500)])],
+            )]
+        } else {
+            vec![Node::Dir("boot", vec![])]
+        };
+        let image_path = dir.0.join("windows.iso");
+        std::fs::write(
+            &image_path,
+            fixture::udf(vec![
+                Node::File("bootmgr.efi", 2000),
+                Node::Dir(
+                    "efi",
+                    vec![
+                        Node::Dir("boot", vec![Node::File("bootx64.efi", 3000)]),
+                        Node::Dir("microsoft", microsoft),
+                    ],
+                ),
+                Node::Dir(
+                    "sources",
+                    vec![Node::Bytes("boot.wim", wim::BOOT_LZX.to_vec())],
+                ),
+            ]),
+        )
+        .expect("write fixture");
+        let mut iso = File::open(&image_path).expect("open fixture");
+        let listing = isofs::list(&mut iso).expect("list").expect("UDF listing");
+        let root = dir.0.join("volume");
+        std::fs::create_dir(&root).expect("volume root");
+        let cancel = CancellationToken::new();
+        let copies =
+            copy_listing(&mut iso, &listing, &root, &cancel, &mut |_, _| {}).expect("copy");
+        (root, iso, listing, copies)
+    }
+
+    fn setup_file(path: &str) -> Vec<u8> {
+        rufust_image::wim_read::fixture::setup_files(true)
+            .into_iter()
+            .find(|(name, _)| *name == path)
+            .expect("fixture file")
+            .1
+    }
+
+    #[test]
+    fn ca2023_bootloaders_replace_the_boot_files_and_stay_verifiable() {
+        let dir = TempDir::new("ca2023");
+        let (root, mut iso, listing, mut copies) = ca2023_media(&dir, true);
+        let bootloaders = ca2023::extract(&mut iso, &listing).expect("boot.wim");
+        let mut log = Vec::new();
+        apply_ca2023_bootloaders(&root, &bootloaders, &mut copies, &mut |line| log.push(line))
+            .expect("apply");
+
+        let read = |path: &str| std::fs::read(root.join(path)).expect(path);
+        assert_eq!(
+            read("efi/boot/bootx64.efi"),
+            setup_file("Windows/Boot/EFI_EX/bootmgfw_EX.efi")
+        );
+        assert_eq!(
+            read("bootmgr.efi"),
+            setup_file("Windows/Boot/EFI_EX/bootmgr_EX.efi")
+        );
+        assert_eq!(
+            read("efi/microsoft/boot/fonts/wgl4_boot.ttf"),
+            setup_file("Windows/Boot/Fonts_EX/wgl4_boot_EX.ttf")
+        );
+        assert_eq!(
+            read("efi/microsoft/boot/fonts/segmono_boot.ttf"),
+            setup_file("Windows/Boot/Fonts_EX/segmono_boot_EX.ttf")
+        );
+        assert_eq!(
+            log[0],
+            "Replaced 4 EFI bootloader files with 'Windows UEFI CA 2023' compatible versions."
+        );
+        assert!(log[3].contains("Mosby"));
+
+        // The records follow the new contents, so read-back verification
+        // covers the replaced files, and no staging file is left behind.
+        let cancel = CancellationToken::new();
+        verify_copies(&copies, &root, &root, &cancel, &mut |_| {}).expect("verify");
+        let new_bytes: u64 = [
+            "Windows/Boot/EFI_EX/bootmgfw_EX.efi",
+            "Windows/Boot/EFI_EX/bootmgr_EX.efi",
+            "Windows/Boot/Fonts_EX/wgl4_boot_EX.ttf",
+            "Windows/Boot/Fonts_EX/segmono_boot_EX.ttf",
+        ]
+        .iter()
+        .map(|path| setup_file(path).len() as u64)
+        .sum();
+        assert_eq!(
+            copied_bytes(&copies),
+            listing.total_file_bytes() - 3000 - 2000 - 500 + new_bytes
+        );
+        let staged = std::fs::read_dir(root.join("efi/boot"))
+            .expect("efi/boot")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains("rufust"))
+            .count();
+        assert_eq!(staged, 0);
+    }
+
+    #[test]
+    fn ca2023_fonts_need_their_folder_and_failed_extraction_ignores_the_option() {
+        let dir = TempDir::new("ca2023-nofonts");
+        let (root, mut iso, listing, mut copies) = ca2023_media(&dir, false);
+        let bootloaders = ca2023::extract(&mut iso, &listing).expect("boot.wim");
+        let mut log = Vec::new();
+        apply_ca2023_bootloaders(&root, &bootloaders, &mut copies, &mut |line| log.push(line))
+            .expect("apply");
+        assert!(
+            log[0]
+                .starts_with("WARNING: Could not copy 'efi/microsoft/boot/fonts/segmono_boot.ttf'"),
+            "{log:?}"
+        );
+        assert!(log[1].starts_with("WARNING: Could not copy"), "{log:?}");
+        assert!(
+            log[2].starts_with("Replaced 2 EFI bootloader files"),
+            "{log:?}"
+        );
+        assert!(!root.join("efi/microsoft/boot/fonts").exists());
+
+        let original = std::fs::read(root.join("bootmgr.efi")).expect("bootmgr.efi");
+        let ignored = ca2023::Bootloaders {
+            image_index: 1,
+            notes: vec!["WARNING: This image appears to be an UNOFFICIAL Windows ISO!".into()],
+            files: Err("boot.wim image 1 has no Windows/Boot/EFI_EX".into()),
+        };
+        let mut log = Vec::new();
+        apply_ca2023_bootloaders(&root, &ignored, &mut copies, &mut |line| log.push(line))
+            .expect("apply");
+        assert_eq!(log[1], ca2023::IGNORED_LOG);
+        assert!(log[2].contains("EFI_EX"));
+        assert_eq!(
+            std::fs::read(root.join("bootmgr.efi")).expect("bootmgr.efi"),
+            original
+        );
+        let cancel = CancellationToken::new();
+        verify_copies(&copies, &root, &root, &cancel, &mut |_| {}).expect("verify");
     }
 
     #[test]

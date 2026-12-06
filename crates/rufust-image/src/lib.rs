@@ -10,9 +10,14 @@ use sha1::Sha1;
 use sha2::{Sha256, Sha512};
 use thiserror::Error;
 
+pub mod ca2023;
+mod decompress;
 pub mod isofs;
+mod lzx;
 pub mod wim;
+pub mod wim_read;
 pub mod windows;
+mod xpress;
 
 #[derive(Debug, Error)]
 pub enum ImageError {

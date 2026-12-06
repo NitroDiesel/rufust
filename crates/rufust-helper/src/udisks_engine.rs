@@ -882,12 +882,13 @@ mod tests {
         path
     }
 
-    /// A Windows 11 24H2 layout with a real WIM index, for customization.
+    /// A Windows 11 25H2 layout with a real WIM index, for customization,
+    /// and a wimlib-built `boot.wim` carrying the CA 2023 signed files.
     fn windows_11_fixture(dir: &Path) -> PathBuf {
         use rufust_image::isofs::fixture::{self, Node};
         let install = rufust_image::wim::fixture(
             r#"<WIM><IMAGE INDEX="1"><NAME>Windows 11 Pro</NAME><DISPLAYNAME>Windows 11 Pro</DISPLAYNAME>
-<WINDOWS><ARCH>9</ARCH><VERSION><MAJOR>10</MAJOR><MINOR>0</MINOR><BUILD>26100</BUILD></VERSION></WINDOWS></IMAGE></WIM>"#,
+<WINDOWS><ARCH>9</ARCH><VERSION><MAJOR>10</MAJOR><MINOR>0</MINOR><BUILD>26200</BUILD></VERSION></WINDOWS></IMAGE></WIM>"#,
         );
         let mut setup = vec![0u8; 0x200];
         setup[..2].copy_from_slice(b"MZ");
@@ -903,12 +904,25 @@ mod tests {
                 Node::Bytes("setup.exe", setup),
                 Node::Dir(
                     "efi",
-                    vec![Node::Dir("boot", vec![Node::File("bootx64.efi", 9000)])],
+                    vec![
+                        Node::Dir("boot", vec![Node::File("bootx64.efi", 9000)]),
+                        Node::Dir(
+                            "microsoft",
+                            vec![Node::Dir(
+                                "boot",
+                                vec![Node::Dir("fonts", vec![Node::File("wgl4_boot.ttf", 500)])],
+                            )],
+                        ),
+                    ],
                 ),
                 Node::Dir(
                     "sources",
                     vec![
                         Node::File("appraiserres.dll", 3000),
+                        Node::Bytes(
+                            "boot.wim",
+                            rufust_image::wim_read::fixture::BOOT_LZX.to_vec(),
+                        ),
                         Node::Bytes("install.wim", install),
                     ],
                 ),
@@ -919,7 +933,8 @@ mod tests {
     }
 
     /// The Windows User Experience options through the real daemon: the
-    /// answer file and bypass files land on the media and pass verification.
+    /// answer file, bypass files, and CA 2023 signed boot files land on the
+    /// media and pass verification.
     #[test]
     #[ignore = "needs udisks2 and an active desktop session; attaches loop devices"]
     fn loop_device_windows_media_carries_the_answer_file() {
@@ -977,6 +992,7 @@ mod tests {
             no_online_account: true,
             local_account: Some("rufust".into()),
             no_data_collection: true,
+            use_ca2023_bootloaders: true,
             ..WindowsCustomization::default()
         };
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1046,6 +1062,42 @@ mod tests {
                 .len(),
             include_bytes!("../assets/setup/setup_x64.exe").len()
         );
+        assert!(
+            logged
+                .iter()
+                .any(|line| line.starts_with("Replaced 4 EFI bootloader files")),
+            "{logged:?}"
+        );
+        let signed = rufust_image::wim_read::fixture::setup_files(true);
+        let signed = |path: &str| {
+            signed
+                .iter()
+                .find(|(name, _)| *name == path)
+                .expect("fixture file")
+                .1
+                .clone()
+        };
+        for (media, wim) in [
+            (
+                "efi/boot/bootx64.efi",
+                "Windows/Boot/EFI_EX/bootmgfw_EX.efi",
+            ),
+            ("bootmgr.efi", "Windows/Boot/EFI_EX/bootmgr_EX.efi"),
+            (
+                "efi/microsoft/boot/fonts/wgl4_boot.ttf",
+                "Windows/Boot/Fonts_EX/wgl4_boot_EX.ttf",
+            ),
+            (
+                "efi/microsoft/boot/fonts/segmono_boot.ttf",
+                "Windows/Boot/Fonts_EX/segmono_boot_EX.ttf",
+            ),
+        ] {
+            assert_eq!(
+                std::fs::read(mounted.path.join(media)).expect(media),
+                signed(wim),
+                "{media}"
+            );
+        }
         mounted.unmount().expect("unmount data");
         drop(disk);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1053,7 +1105,8 @@ mod tests {
 
     /// A real Windows ISO, customized, on a loop device whose backing file
     /// is kept for a firmware boot test:
-    /// `RUFUST_WINDOWS_ISO=… RUFUST_TEST_DISK=/path/disk.img [RUFUST_TEST_SILENT=1]`.
+    /// `RUFUST_WINDOWS_ISO=… RUFUST_TEST_DISK=/path/disk.img [RUFUST_TEST_SILENT=1]
+    /// [RUFUST_TEST_CA2023=1]`; the last needs 25H2 or later media.
     #[test]
     #[ignore = "needs udisks2, a Windows ISO, and about 9 GiB of disk space"]
     fn real_windows_iso_becomes_customized_media() {
@@ -1124,6 +1177,7 @@ mod tests {
                 time_zone: Some("UTC".into()),
             }),
             silent_install_index: silent.then(|| windows.editions[0].index),
+            use_ca2023_bootloaders: std::env::var_os("RUFUST_TEST_CA2023").is_some(),
             ..WindowsCustomization::default()
         };
         let mut sink: EventSink = Box::new(|event| {

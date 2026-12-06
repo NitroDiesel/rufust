@@ -15,6 +15,7 @@ pub enum WueOption {
     SilentInstall,
     DisableBitlocker,
     QualityOfLife,
+    Ca2023Bootloaders,
     ApplySkuSiPolicy,
     ForceSMode,
 }
@@ -55,6 +56,10 @@ impl WueOption {
                 "QoL improvements (Don't force Copilot, OneDrive, Outlook, Fast Startup, etc.)",
                 "\"Quality of Life\" enhancements: Disable most of the unwanted features Microsoft is trying to force onto end users.",
             ),
+            Self::Ca2023Bootloaders => (
+                "Use 'Windows CA 2023' signed bootloaders (Requires a compatible target PC)",
+                "Use this option if the system you plan to install Windows on is using fully up-to-date Secure Boot certificates. If needed, you can look into using 'Mosby' to update your system.",
+            ),
             Self::ApplySkuSiPolicy => (
                 "Apply SkuSiPolicy.p7b on installation (See KB5042562)",
                 "Use this option if you want to revoke additional potentially unsafe Windows bootloaders, but with the potential of also preventing standard Windows media from booting.",
@@ -77,12 +82,13 @@ impl WueOption {
             Self::SilentInstall => "silent",
             Self::DisableBitlocker => "no-bitlocker",
             Self::QualityOfLife => "qol",
+            Self::Ca2023Bootloaders => "ca2023",
             Self::ApplySkuSiPolicy => "skusipolicy",
             Self::ForceSMode => "s-mode",
         }
     }
 
-    const PERSISTED: [Self; 8] = [
+    const PERSISTED: [Self; 9] = [
         Self::BypassRequirements,
         Self::NoOnlineAccount,
         Self::LocalAccount,
@@ -90,6 +96,7 @@ impl WueOption {
         Self::NoDataCollection,
         Self::DisableBitlocker,
         Self::QualityOfLife,
+        Self::Ca2023Bootloaders,
         Self::ApplySkuSiPolicy,
     ];
 
@@ -140,8 +147,8 @@ pub fn offered(windows: &WindowsImage, expert: bool) -> Vec<WueOption> {
             options.push(WueOption::SilentInstall);
         }
         options.extend([WueOption::DisableBitlocker, WueOption::QualityOfLife]);
-        if windows.build >= 26200 {
-            options.push(WueOption::ApplySkuSiPolicy);
+        if windows.build >= rufust_image::ca2023::MIN_BUILD {
+            options.extend([WueOption::Ca2023Bootloaders, WueOption::ApplySkuSiPolicy]);
         }
     }
     if expert {
@@ -208,6 +215,7 @@ pub fn customization(choices: Choices<'_>) -> Option<WindowsCustomization> {
         no_data_collection: has(WueOption::NoDataCollection),
         disable_bitlocker: has(WueOption::DisableBitlocker),
         quality_of_life: has(WueOption::QualityOfLife),
+        use_ca2023_bootloaders: has(WueOption::Ca2023Bootloaders),
         apply_skusipolicy: has(WueOption::ApplySkuSiPolicy),
         silent_install_index: if has(WueOption::SilentInstall) && silent_allowed(choices.selection)
         {
@@ -254,6 +262,11 @@ pub fn summary(customization: &WindowsCustomization) -> String {
     add(
         customization.quality_of_life,
         "Quality of life improvements".into(),
+    );
+    add(
+        customization.use_ca2023_bootloaders,
+        "'Windows UEFI CA 2023' signed bootloaders (the target PC must trust that certificate)"
+            .into(),
     );
     add(
         customization.apply_skusipolicy,
@@ -317,6 +330,17 @@ mod tests {
         );
         let latest = offered(&windows(11, 26300), true);
         assert!(latest.contains(&ApplySkuSiPolicy));
+        // Upstream lists the CA 2023 option between QoL and SkuSiPolicy.
+        let at = latest
+            .iter()
+            .position(|option| *option == Ca2023Bootloaders)
+            .expect("CA 2023 option");
+        assert_eq!(
+            (&latest[at - 1], &latest[at + 1]),
+            (&QualityOfLife, &ApplySkuSiPolicy)
+        );
+        assert!(!offered(&windows(11, 26100), false).contains(&Ca2023Bootloaders));
+        assert!(!offered(&windows(10, 26200), false).contains(&Ca2023Bootloaders));
         assert_eq!(latest.last(), Some(&ForceSMode));
     }
 

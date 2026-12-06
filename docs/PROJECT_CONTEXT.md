@@ -78,7 +78,7 @@ The authoritative feature truth is
 [`CAPABILITIES.md`](CAPABILITIES.md). Recognized but blocked flows include
 non-hybrid Linux ISO file-copy media, FAT32 Windows media with a WIM over
 4 GB, Windows To Go, parent-dependent/4Kn/journal-replay VHD/VHDX, FreeDOS, persistence,
-bootloader installation, Windows CA 2023 bootloaders, Secure Boot revocation
+bootloader installation, Secure Boot revocation
 checks, and drive capture. Keep these disabled with a reason until an
 end-to-end implementation and its fixtures, integration tests, and boot tests
 exist. Supported standalone 512-byte-sector VHD/VHDX images convert when
@@ -333,11 +333,18 @@ These are known follow-ups, not claims that the current release is broken:
   formatting, raw writing, Windows media, verification, cancellation, and
   disconnect during write. Automated tests, loop-backed udisks2 tests, and
   QEMU boots do not replace this gate.
-- Windows media follow-ups, in `PARITY.md` order: the Windows CA 2023
-  bootloader option (needs a WIM/LZX extractor for `boot.wim`), split WIM for
-  FAT32, then non-hybrid Linux ISO file-copy with Syslinux/GRUB. Rufust
-  does not rewrite `boot.wim`, so the hardware bypass always uses upstream's
+- Windows media follow-ups, in `PARITY.md` order: split WIM for FAT32, then
+  non-hybrid Linux ISO file-copy with Syslinux/GRUB. Rufust does not rewrite
+  `boot.wim`, so the hardware bypass always uses upstream's
   `RunSynchronous` fallback from the root `autounattend.xml`.
+- The Windows CA 2023 bootloader option (unreleased) reads `boot.wim` with
+  the pure-Rust, read-only WIM reader in `rufust-image` (`wim_read.rs`,
+  `lzx.rs`, `xpress.rs`, `ca2023.rs`), ported from wimlib as bundled
+  upstream. It is tested against hand-built streams and wimlib-built WIMs
+  (`crates/rufust-image/testdata/wim/`), but media made with it have not
+  been boot-tested on a PC that trusts only the 2023 certificate. Runtime
+  UEFI media validation must take its replaced files into account (Rufus
+  4.16 fixed exactly that); `ca2023::Replacement` lists them.
 - Desktop theme startup currently uses `RUFUST_THEME` or `GTK_THEME`.
   On Windows it uses `RUFUST_THEME` or the app-mode setting.
   Portal-backed system theme detection and persistence of a manual
