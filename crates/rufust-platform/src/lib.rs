@@ -622,16 +622,9 @@ fn probe_linux_capabilities() -> CapabilityReport {
     report.set(Capability::WindowsIsoDownload, CapabilityState::Available);
     report.set(Capability::UefiShellDownload, CapabilityState::Available);
     report.set(Capability::ImageChecksums, CapabilityState::Available);
-    report.set(
-        Capability::UefiMediaValidation,
-        CapabilityState::Unavailable {
-            missing: vec![MissingRequirement {
-                id: "uefi-validation-payload".into(),
-                explanation: "verified UEFI validation payload is not packaged".into(),
-                remedy: None,
-            }],
-        },
-    );
+    // The uefi-md5sum loaders are bundled in the helper; the option applies to
+    // ISO file-copy media, which the desktop gates itself.
+    report.set(Capability::UefiMediaValidation, CapabilityState::Available);
     set_tool(
         &mut report,
         Capability::BadBlocksCheck,

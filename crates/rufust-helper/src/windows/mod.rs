@@ -349,6 +349,7 @@ pub fn execute(
             verification,
             bad_blocks,
             windows_customization,
+            uefi_media_validation,
             ..
         } => {
             let file = source_file
@@ -361,6 +362,7 @@ pub fn execute(
                     format,
                     verification: *verification,
                     bad_blocks: *bad_blocks,
+                    uefi_validation: *uefi_media_validation,
                     customization: windows_customization
                         .as_deref()
                         .filter(|options| !options.is_empty()),
@@ -822,6 +824,8 @@ struct MediaOptions<'a> {
     format: &'a FormatSpec,
     verification: VerificationLevel,
     bad_blocks: bool,
+    /// Runtime UEFI media validation.
+    uefi_validation: bool,
     customization: Option<&'a WindowsCustomization>,
 }
 
@@ -835,6 +839,7 @@ fn write_windows_media(
         format,
         verification,
         bad_blocks,
+        uefi_validation,
         customization,
     } = options;
     let cancel = target.cancel;
@@ -843,6 +848,7 @@ fn write_windows_media(
         source,
         format,
         customization,
+        uefi_validation,
         target.identity.size_bytes,
         target.sector(),
         report,

@@ -50,6 +50,8 @@ fn validate_with(request: &HelperRequest, udisks: &Udisks) -> Result<(), HelperE
             windows_customization,
             ..
         } => {
+            // (The protocol already refuses UEFI media validation for any
+            // other write mode.)
             if windows_customization.is_some() && *write_mode != WriteMode::IsoFileCopy {
                 return Err(HelperError::Operation(
                     "Windows customization needs Windows installer media".into(),
@@ -358,6 +360,7 @@ pub fn execute_with_udisks(
             verification,
             bad_blocks,
             windows_customization,
+            uefi_media_validation,
             ..
         } => {
             let file = source_file
@@ -370,6 +373,7 @@ pub fn execute_with_udisks(
                     format,
                     verification: *verification,
                     bad_blocks: *bad_blocks,
+                    uefi_validation: *uefi_media_validation,
                     customization: windows_customization
                         .as_deref()
                         .filter(|options| !options.is_empty()),
@@ -613,6 +617,8 @@ struct WindowsMediaOptions<'a> {
     format: &'a FormatSpec,
     verification: VerificationLevel,
     bad_blocks: bool,
+    /// Runtime UEFI media validation.
+    uefi_validation: bool,
     customization: Option<&'a WindowsCustomization>,
 }
 
@@ -626,6 +632,7 @@ fn write_windows_media(
         format,
         verification,
         bad_blocks,
+        uefi_validation,
         customization,
     } = options;
     let udisks = target.udisks;
@@ -635,6 +642,7 @@ fn write_windows_media(
         source,
         format,
         customization,
+        uefi_validation,
         target.identity.size_bytes,
         u64::from(target.identity.logical_sector_size),
         report,
@@ -998,6 +1006,7 @@ mod tests {
                 format: &format,
                 verification: VerificationLevel::FullReadback,
                 bad_blocks: false,
+                uefi_validation: true,
                 customization: Some(&customization),
             },
             &mut report,
@@ -1046,6 +1055,40 @@ mod tests {
                 .len(),
             include_bytes!("../assets/setup/setup_x64.exe").len()
         );
+        // Runtime UEFI media validation through the real daemon: every sum in
+        // md5sum.txt is of the file now on the volume, the answer file and
+        // the backups are not listed, and setup.dll closes the list.
+        {
+            use md5::Md5;
+            let list =
+                std::fs::read_to_string(mounted.path.join("md5sum.txt")).expect("md5sum.txt");
+            let mut lines = list.lines();
+            let header = lines.next().expect("header");
+            let (mut total, mut listed) = (0u64, Vec::new());
+            for line in lines {
+                let (sum, name) = line.split_once("  ./").expect("md5sum line");
+                let bytes = std::fs::read(mounted.path.join(name)).expect("listed file");
+                assert_eq!(sum, crate::hex_lower(&Md5::digest(&bytes)), "{name}");
+                total += bytes.len() as u64;
+                listed.push(name.to_owned());
+            }
+            assert_eq!(header, format!("# md5sum_totalbytes = 0x{total:x}"));
+            assert_eq!(listed.last().map(String::as_str), Some("setup.dll"));
+            for name in [
+                "bootmgr",
+                "efi/boot/bootx64_original.efi",
+                "sources/appraiserres.dll",
+                "setup.exe",
+            ] {
+                assert!(listed.iter().any(|listed| listed == name), "{name}");
+            }
+            assert!(!listed.iter().any(|name| name.ends_with(".bak")));
+            assert!(!listed.iter().any(|name| name == "autounattend.xml"));
+            assert_eq!(
+                std::fs::read(mounted.path.join("efi/boot/bootx64.efi")).expect("validator"),
+                crate::uefi_validation::LOADERS[1].1
+            );
+        }
         mounted.unmount().expect("unmount data");
         drop(disk);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1144,6 +1187,7 @@ mod tests {
                 format: &format,
                 verification: VerificationLevel::None,
                 bad_blocks: false,
+                uefi_validation: false,
                 customization: Some(&customization),
             },
             &mut report,
@@ -1258,6 +1302,7 @@ mod tests {
                     format: &format,
                     verification: VerificationLevel::FullReadback,
                     bad_blocks: false,
+                    uefi_validation: false,
                     customization: None,
                 },
                 &mut report,

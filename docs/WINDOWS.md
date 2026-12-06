@@ -93,6 +93,18 @@ Hot-plug polls disk interfaces and volume names twice a second.
 - **Windows installer media.** The shared `windows_media.rs` layout, copy,
   customization, and boot-record code. On MBR, the UEFI:NTFS partition is
   created as FAT12 for its files and switched to type 0xEF afterwards.
+- **Files on the media.** Every file is created and given its final length
+  (`File::set_len`, which is `SetEndOfFile`, upstream's
+  `CreatePreallocatedFile`) before its data is written, so NTFS stores it in
+  one run of clusters. The AMI UEFI NTFS driver returns wrong data for a file
+  with several runs when a read ends on a run boundary
+  (<https://github.com/pbatard/AmiNtfsBug>), which would make runtime UEFI
+  media validation report good files as corrupt.
+- **Runtime UEFI media validation.** The shared `uefi_validation.rs`, run
+  after the copy and the customization, on the mounted data volume: it moves `efi/boot/boot<arch>.efi` to `boot<arch>_original.efi`,
+  writes the bundled uefi-md5sum loader in its place, and writes
+  `md5sum.txt` from the MD5 sums taken while copying. The files go through
+  the same read-back verification as the rest.
 - **Verification.** Image writes are read back from the disk and hashed;
   copied files are read back after a dismount so the cache is not trusted.
 
@@ -138,9 +150,11 @@ powershell -ExecutionPolicy Bypass -File scripts\windows\vhd-tests.ps1
 
 They format with every provider and scheme, write raw, gzip, and VHDX images
 with read-back verification, build Windows installer media (MBR BIOS+UEFI with
-UEFI:NTFS, GPT UEFI, FAT32) from a synthetic ISO, run large FAT32 on a sparse
-40 GiB disk, and drive the window's pipe launcher through a format and a
-cancellation. CI runs them on every push.
+UEFI:NTFS, GPT UEFI, FAT32) from a synthetic ISO, build media with runtime
+UEFI media validation (checking `md5sum.txt` against every file on the
+volume, and on NTFS that each file is in at most one run of clusters), run
+large FAT32 on a sparse 40 GiB disk, and drive the window's pipe launcher
+through a format and a cancellation. CI runs them on every push.
 
 `scripts\windows\usb-tests.ps1 -DiskNumber N -Serial S` runs the same tests on
 one disposable USB flash drive and erases it. The script and the tests refuse

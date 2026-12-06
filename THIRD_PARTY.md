@@ -84,6 +84,12 @@ dialog, and UAC. The Windows zip ships `LICENSE.txt` and this file.
   Setup wrapper (`res/setup/setup_x64.exe`, `setup_arm64.exe`) and its source
   `setup.c` (GPL-3.0-or-later), unchanged. Digests are in `PROVENANCE.md`
   there; a unit test pins them.
+- `crates/rufust-helper/assets/uefi-md5sum/`: the unchanged contents of
+  upstream Rufus `res/md5/`: the uefi-md5sum 1.1 validation bootloaders
+  (GPL-2.0) for the optional runtime UEFI media validation. aa64, ia32, and
+  x64 are Secure Boot signed. Source: <https://github.com/pbatard/uefi-md5sum>.
+  Digests are in `PROVENANCE.md` there; a unit test pins them. They are copied
+  onto the media Rufust writes, never linked into Rufust.
 - `apps/rufust/assets/windows-zones.txt`: IANA to Windows time zone
   names from Unicode CLDR `windowsZones.xml` (Unicode License v3), with
   aliases from the IANA tz database's links (public domain).

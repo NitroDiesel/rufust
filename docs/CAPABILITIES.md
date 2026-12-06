@@ -12,6 +12,8 @@ Rufust preserves upstream concepts where each platform has a safe implementation
 | ISOHybrid disk-image write | Same raw writer | Hybrid ISO media is written byte-for-byte. |
 | Windows installer media | In-process UDF/ISO 9660 extraction onto udisks2-created partitions | Upstream layout: NTFS or exFAT plus a 1 MiB UEFI:NTFS partition (GPT basic data named `UEFI:NTFS` with the no-drive-letter attribute, or MBR type 0xEF), or a single FAT32 partition when every file fits. MBR "BIOS or UEFI" adds the Windows 7 MBR, an active partition, and the ms-sys NTFS/FAT32 boot record. Every copied file is hashed and read back. Needs udisks2. |
 | Windows User Experience options | Generated answer file written with the Windows media | Upstream's dialog on Start for Windows 10/11 ISOs: bypass TPM/Secure Boot/RAM, no online account, local account, this computer's regional options, no data collection, silent erase-and-install, no BitLocker, QoL improvements, SkuSiPolicy.p7b, and S-Mode (Advanced open). `autounattend.xml` goes to the media root, or `sources/$OEM$/$$/Panther/unattend.xml` without Setup-pass options. The bypass also empties `sources/appraiserres.dll` and, for build 26000+, adds upstream's signed Setup wrapper. Added files are read back like the rest. |
+| Runtime UEFI media validation | Expert option for ISO file-copy media; applied by the shared file-copy code | Off by default and remembered across sessions. While copying, every file is MD5-hashed from the bytes written; `md5sum.txt` (with upstream's `# md5sum_totalbytes` header and `<md5>  ./<path>` lines) goes to the media root, each `efi/boot/boot<arch>.efi` becomes `boot<arch>_original.efi`, and the bundled uefi-md5sum loader (ia32, x64, arm, aa64, riscv64, loongarch64) takes its place. At boot the loader checks the listed files and starts the original. An image's own root `md5sum.txt` is kept with its loader lines renamed and the sums of rewritten files refreshed. Files Rufust adds or replaces after the copy (the empty `appraiserres.dll`, the Setup wrapper) are listed with their final bytes. Offered only where the image has a UEFI loader and the target boots UEFI: not for BIOS-only Windows media, raw images, or format-only. Today that means Windows installer media; Linux ISO file-copy media is blocked below. |
+| Files created at their final length | `fallocate(2)` on the mounted volume | Every file copied or added is given its full size before its data is written, so NTFS stores it in one run: the AMI UEFI NTFS driver misreads fragmented files (<https://github.com/pbatard/AmiNtfsBug>), which made runtime validation report healthy files as corrupt. A file system without `fallocate` (the call fails) is copied as before and the log says how many files were skipped; `ftruncate` is not used because it can leave a sparse file. |
 | Compressed raw images | Fixed-path gzip, bzip2, xz/lzma, zstd and bsdtar providers | Decompressed output is capacity-bounded. Decoder failure or size mismatch is fatal. ZIP input should contain one disk image. |
 | VHD/VHDX conversion | Read-only `qemu-nbd` + `nbdcopy` stream of a protected source copy | Requires `qemu-nbd`, `nbdinfo`, and `nbdcopy`. Container bytes are never copied as a disk image. Parent-dependent, 4Kn, journal-replay, and ambiguous-CHS images stay rejected. |
 | Write verification | SHA-256 of the bytes streamed, followed by target readback | Success is reported only after hash match, `fsync`, and block cache flush. |
@@ -40,7 +42,8 @@ Rufust preserves upstream concepts where each platform has a safe implementation
 | Linux persistence | Partition layout and distro-specific `persistence.conf`/casper behavior need image fixtures and boot tests. |
 | Syslinux, GRUB2, GRUB4DOS and ReactOS installation | Planning types exist, but no incomplete bootloader path is exposed as success. |
 | Windows CA 2023 signed bootloaders | Needs `EFI_EX`/`Fonts_EX` extracted from the LZX-compressed `boot.wim`; the option is not shown yet. |
-| UEFI runtime validation and Secure Boot revocation checks | Verified payload, SBAT/SVN/DBX parsing and signed update data are not packaged. |
+| Secure Boot revocation checks | Verified payload, SBAT/SVN/DBX parsing and signed update data are not packaged. |
+| Runtime UEFI media validation for Linux ISO file-copy media | It follows that mode: the file-copy code only has to ask for MD5 sums and call `uefi_validation::finalize`. |
 | Drive capture | Root must write through a user-opened file descriptor; arbitrary root-owned output paths are intentionally rejected. |
 
 ## Windows
@@ -63,12 +66,24 @@ applies.
 | Windows installer media | Same layout and boot records | The MBR UEFI:NTFS partition becomes type 0xEF once its files are in. Copied files are read back after a dismount. |
 | Bad-block test, verification, cancellation | Built into the engine | Cancellation is a `cancel` line on the control pipe or the window closing it. |
 | Light and dark presentation | Same Slint workbench | Follows the Windows app mode; `%APPDATA%\Rufust\settings.conf`. |
+| Runtime UEFI media validation | Same files, written through the mounted volume | As above. Files are created at their final length with `SetEndOfFile` (Windows' own `File::set_len`), as upstream does. |
 | Installer | `rufust-<version>-windows-x86_64-setup.exe` (Inno Setup) | Per-machine install into Program Files with a Start menu entry and uninstaller; not code-signed yet. |
 | Portable desktop | `rufust-<version>-windows-x86_64.exe` | The executable itself, nothing to extract, with an `asInvoker` manifest; not code-signed yet. |
 
 Blocked only on Windows: ext2/3/4 creation (no Windows formatter) and ReFS
 creation (only Pro for Workstations, Enterprise, and Server editions allow it,
 through VDS).
+
+## Unreleased: runtime UEFI media validation
+
+Rufus 4.5's "Enable runtime UEFI media validation" is an Expert option for
+Windows installer media (Linux ISO file-copy media will get it with that
+mode). It writes `md5sum.txt` and the uefi-md5sum bootloaders so the media
+checks its own files at boot, then starts the original loader. Rufus 4.16's
+AMI NTFS workaround comes with it: every file is created at its final length
+so NTFS stores it in one run. The choice persists in `settings.conf` as
+`uefi_media_validation`, and an option that does not apply to the selected
+image keeps its stored value while showing unchecked.
 
 ## Changes in 1.2.2
 

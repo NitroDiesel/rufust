@@ -454,6 +454,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
+        ui.on_uefi_validation_changed(move |enabled| {
+            if let Some(ui) = ui_weak.upgrade() {
+                let mut st = state.borrow_mut();
+                st.set_uefi_validation(enabled);
+                apply_state_to_ui(&ui, &st);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
         // Sync every keystroke so later UI refreshes cannot restore an old label.
         // Only the note is refreshed here; resetting the text would move the caret.
         ui.on_volume_label_edited(move |text| {
@@ -955,6 +966,8 @@ fn apply_state_to_ui(ui: &AppWindow, state: &AppState) {
     ui.set_cluster_size(state.cluster_label.clone().into());
     ui.set_volume_label(state.volume_label.clone().into());
     ui.set_volume_label_note(state.volume_label_note().into());
+    ui.set_uefi_validation_available(state.uefi_validation_available());
+    ui.set_uefi_media_validation(state.uefi_validation_checked());
     ui.set_persistence_enabled(state.persistence_enabled);
     ui.set_persistence_max_gb(state.persistence_max_gb as f32);
     ui.set_persistence_gb(state.persistence_gb as f32);

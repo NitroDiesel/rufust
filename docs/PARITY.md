@@ -27,7 +27,7 @@ remains the authority on what a release enables.
 | Target system BIOS / UEFI / BIOS or UEFI | partial | Honored for Windows media (0.1.6): UEFI:NTFS for UEFI, Windows 7 MBR and boot record for BIOS. Follows the scheme like upstream. |
 | Add fixes for old BIOSes (extra partition, alignment) | planned | |
 | Use Rufus MBR with BIOS ID | planned | |
-| Runtime UEFI media validation (uefi-md5sum) | planned | |
+| Runtime UEFI media validation (uefi-md5sum) | partial | Windows installer media on both platforms: an Expert option (off by default, remembered across sessions) that writes `md5sum.txt` from the bytes copied and puts the bundled uefi-md5sum loaders in front of `efi/boot/boot<arch>.efi`, the originals kept as `boot<arch>_original.efi`. Linux and other ISOs in file-copy mode will use the same `uefi_validation` code when that mode lands. |
 | UEFI bootloader revocation / DBX checks | planned | Needs signed DBX data. |
 | Download ISO (Fido) | planned | Needs HTTPS + signature policy from SAFETY.md. |
 | ISO volume name proposed as label | done | 0.1.5. |
@@ -51,6 +51,7 @@ remains the authority on what a release enables.
 | Split install.wim > 4 GB on FAT32 | planned | |
 | Windows User Experience dialog: bypass TPM/Secure Boot/RAM, no online account, local account, regional options, no data collection, no BitLocker, QoL improvements, SkuSiPolicy.p7b, S-Mode | done | 1.0.0. Shown on Start for Windows 10/11 media with upstream's options per build; choices persist. The answer file is `autounattend.xml` at the media root with upstream's `RunSynchronous` bypass (upstream's own fallback), since Rufust does not rewrite `boot.wim`. Includes upstream's empty `appraiserres.dll` and signed Setup wrapper for in-place upgrades. S-Mode appears while Advanced is open, like upstream's expert mode. |
 | Silent erase-and-install option | done | 1.0.0, with the edition choice, the three acknowledgements, and the ` (SILENT)` label. |
+| Create copied files at their final length (AMI NTFS UEFI driver workaround, Rufus 4.16) | done | Every file copied or added to the media is created at its full size before its data is written, so NTFS stores it in one run, which the AMI UEFI NTFS driver needs to read it correctly. Windows sets the end of file; Linux uses `fallocate` and skips files on a file system without it. |
 | Windows CA 2023 signed bootloaders | planned | Next: needs extracting `EFI_EX`/`Fonts_EX` from the LZX-compressed `boot.wim`. |
 | Windows To Go | planned | |
 | VHD/VHDX/FFU write | partial | VHD/VHDX done; FFU blocked. |
@@ -66,7 +67,7 @@ remains the authority on what a release enables.
 | Drive capture to VHD/VHDX/ISO/FFU | planned | Needs a user-opened output descriptor. |
 | Language selection (i18n) | planned | `rufust-i18n` groundwork only. |
 | Update check | planned | Native packages update through the distribution. |
-| Settings persistence and expert/cheat-mode shortcuts | partial | Display units (0.1.8) and Windows User Experience choices (1.0.0) persist; other settings and shortcuts planned. |
+| Settings persistence and expert/cheat-mode shortcuts | partial | Display units (0.1.8), Windows User Experience choices (1.0.0), and the runtime UEFI media validation option persist; other settings and shortcuts planned. |
 | Drag-and-drop image selection | planned | |
 
 ## Linux additions

@@ -17,6 +17,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use md5::Md5;
 use rufust_core::plan::{
     BootMode, FileSystem, ImageSourceKind, PartitionScheme, VerificationLevel, WriteMode,
 };
@@ -28,8 +29,11 @@ use rufust_helper_protocol::{
 use rufust_image::isofs::fixture::{self, Node};
 use rufust_platform::windows::{self as platform, wide};
 use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+use windows_sys::Win32::System::Ioctl::{FSCTL_GET_RETRIEVAL_POINTERS, STARTING_VCN_INPUT_BUFFER};
+use windows_sys::Win32::System::IO::DeviceIoControl;
 
 use super::*;
+use crate::uefi_validation;
 
 fn target(variable: &str) -> Option<DeviceIdentity> {
     let number: u32 = std::env::var(variable).ok()?.parse().ok()?;
@@ -239,6 +243,7 @@ fn writes_and_verifies_raw_and_compressed_images() {
                 bad_blocks: false,
                 install_bootloader: None,
                 windows_customization: None,
+                uefi_media_validation: false,
             },
         );
         let written = read_disk(&identity, 0, (4 * MIB) as usize);
@@ -301,6 +306,7 @@ fn builds_windows_installer_media() {
                 bad_blocks: false,
                 install_bootloader: None,
                 windows_customization: None,
+                uefi_media_validation: false,
             },
         );
         assert!(events.iter().any(|event| matches!(
@@ -353,6 +359,213 @@ fn builds_windows_installer_media() {
             assert_eq!(name, "FAT");
             assert_eq!(label, winmedia::UEFI_NTFS_LABEL);
             assert!(root.join("EFI").join("Boot").join("bootx64.efi").is_file());
+        }
+    }
+}
+
+/// How many runs of clusters NTFS gave `path`: 0 for a file small enough to
+/// live in its MFT record, 1 for the contiguous layout the AMI NTFS driver
+/// needs (<https://github.com/pbatard/AmiNtfsBug>), more when fragmented.
+fn ntfs_runs(path: &std::path::Path) -> u32 {
+    use std::os::windows::io::AsRawHandle;
+    const ERROR_HANDLE_EOF: i32 = 38;
+    const ERROR_MORE_DATA: i32 = 234;
+
+    let file = File::open(path).expect("open file");
+    let input = STARTING_VCN_INPUT_BUFFER { StartingVcn: 0 };
+    // RETRIEVAL_POINTERS_BUFFER holds 8-byte fields; 8 KiB of u64s hold 500
+    // runs, far more than a healthy file needs.
+    let mut output = vec![0u64; 1024];
+    let mut returned = 0u32;
+    // SAFETY: the input and output buffers are valid for the lengths given,
+    // and the handle stays open for the call.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle().cast(),
+            FSCTL_GET_RETRIEVAL_POINTERS,
+            (&raw const input).cast(),
+            size_of::<STARTING_VCN_INPUT_BUFFER>() as u32,
+            output.as_mut_ptr().cast(),
+            (output.len() * 8) as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        match io::Error::last_os_error().raw_os_error() {
+            Some(ERROR_HANDLE_EOF) => return 0,
+            Some(ERROR_MORE_DATA) => return u32::MAX,
+            _ => panic!(
+                "retrieval pointers of {}: {}",
+                path.display(),
+                io::Error::last_os_error()
+            ),
+        }
+    }
+    // The first field is the 32-bit extent count.
+    (output[0] & 0xffff_ffff) as u32
+}
+
+/// Every file under `directory`, as `/`-separated paths from `root`.
+fn files_under(root: &std::path::Path, directory: &std::path::Path, found: &mut Vec<String>) {
+    for entry in std::fs::read_dir(directory).expect("list directory") {
+        let entry = entry.expect("entry");
+        let path = entry.path();
+        if entry.file_type().expect("type").is_dir() {
+            files_under(root, &path, found);
+        } else {
+            let relative = path.strip_prefix(root).expect("under root");
+            found.push(
+                relative
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs an elevated shell and an attached VHD in RUFUST_TEST_DISK"]
+fn builds_windows_media_with_runtime_uefi_validation() {
+    let Some(identity) = target("RUFUST_TEST_DISK") else {
+        return;
+    };
+    let iso = scratch("validated.iso");
+    std::fs::write(
+        &iso,
+        fixture::udf(vec![
+            Node::File("bootmgr", 50_000),
+            Node::Dir(
+                "sources",
+                vec![
+                    Node::File("boot.wim", 5_000_000),
+                    Node::File("install.wim", 20_000_000),
+                    Node::File("setup.exe", 40_000),
+                ],
+            ),
+            Node::Dir(
+                "efi",
+                vec![Node::Dir(
+                    "boot",
+                    vec![
+                        Node::File("bootx64.efi", 1_500_000),
+                        Node::File("bootia32.efi", 900_000),
+                    ],
+                )],
+            ),
+        ]),
+    )
+    .expect("ISO fixture");
+    let size = std::fs::metadata(&iso).expect("size").len();
+    for (scheme, boot_mode, filesystem) in [
+        (PartitionScheme::Gpt, BootMode::Uefi, FileSystem::Ntfs),
+        (PartitionScheme::Mbr, BootMode::Dual, FileSystem::Fat32),
+    ] {
+        let mut spec = format(scheme, filesystem, "CCCOMA_X64FRE");
+        spec.boot_mode = boot_mode;
+        let events = run(
+            &identity,
+            HelperOperation::WriteMedia {
+                write_mode: WriteMode::IsoFileCopy,
+                source: SourceSpec {
+                    path: iso.clone(),
+                    kind: ImageSourceKind::Iso,
+                    size_bytes: size,
+                    decompressed_size_bytes: None,
+                    expected_sha256: None,
+                },
+                format: spec,
+                verification: VerificationLevel::FullReadback,
+                bad_blocks: false,
+                install_bootloader: None,
+                windows_customization: None,
+                uefi_media_validation: true,
+            },
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            HelperEvent::Log { line, .. } if line.contains("Created md5sum.txt")
+        )));
+        let (name, _, root) = describe(&identity, MIB);
+        assert_eq!(name, filesystem.as_str());
+
+        // The validators stand where the loaders were, the loaders beside them.
+        for (arch, validator) in uefi_validation::LOADERS {
+            if *arch != "x64" && *arch != "ia32" {
+                continue;
+            }
+            let file = format!("boot{arch}.efi");
+            assert_eq!(
+                std::fs::read(root.join("efi").join("boot").join(&file)).expect("validator"),
+                *validator,
+                "{file}"
+            );
+            let moved = root
+                .join("efi")
+                .join("boot")
+                .join(format!("boot{arch}_original.efi"));
+            assert!(moved.is_file(), "{}", moved.display());
+        }
+        assert_eq!(
+            std::fs::metadata(root.join("efi").join("boot").join("bootx64_original.efi"))
+                .expect("original")
+                .len(),
+            1_500_000
+        );
+
+        // md5sum.txt lists every image file (the loaders under their new
+        // names) with the sum of the file now on the volume, and totals them.
+        let text = std::fs::read_to_string(root.join("md5sum.txt")).expect("md5sum.txt");
+        let mut lines = text.lines();
+        let header = lines.next().expect("header");
+        let mut listed = Vec::new();
+        let mut total = 0u64;
+        for line in lines {
+            let (sum, name) = line.split_once("  ./").expect("md5sum line");
+            let bytes = std::fs::read(root.join(name)).expect("listed file exists");
+            assert_eq!(
+                sum,
+                hex_lower(&Md5::digest(&bytes)),
+                "{name} differs from its sum"
+            );
+            total += bytes.len() as u64;
+            listed.push(name.to_owned());
+        }
+        assert_eq!(header, format!("# md5sum_totalbytes = 0x{total:x}"));
+        listed.sort();
+        assert_eq!(
+            listed,
+            [
+                "bootmgr",
+                "efi/boot/bootia32_original.efi",
+                "efi/boot/bootx64_original.efi",
+                "sources/boot.wim",
+                "sources/install.wim",
+                "sources/setup.exe",
+            ]
+        );
+        // What is on the volume is those files, the validators, and the list.
+        let mut on_volume = Vec::new();
+        files_under(&root, &root, &mut on_volume);
+        on_volume.sort();
+        let mut expected: Vec<String> = listed.clone();
+        expected.extend([
+            "efi/boot/bootia32.efi".into(),
+            "efi/boot/bootx64.efi".into(),
+            "md5sum.txt".into(),
+        ]);
+        expected.sort();
+        assert_eq!(on_volume, expected);
+
+        // The AMI NTFS workaround: each file got its final length first, so
+        // NTFS laid it out in one run of clusters.
+        if filesystem == FileSystem::Ntfs {
+            for name in &on_volume {
+                let runs = ntfs_runs(&root.join(name));
+                assert!(runs <= 1, "{name} is in {runs} runs");
+            }
         }
     }
 }
@@ -418,6 +631,7 @@ fn writes_a_virtual_disk_image() {
             bad_blocks: false,
             install_bootloader: None,
             windows_customization: None,
+            uefi_media_validation: false,
         },
     );
 }

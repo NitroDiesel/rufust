@@ -16,6 +16,11 @@ pub struct Settings {
     pub speed_unit: SpeedUnit,
     /// Windows User Experience choices, like upstream's `WUEOptions`.
     pub wue_options: Vec<WueOption>,
+    /// "Enable runtime UEFI media validation", upstream's
+    /// `EnableRuntimeValidation`. This is the user's choice; whether it
+    /// applies to the selected image is decided separately, and an option that
+    /// does not apply keeps its stored value.
+    pub uefi_media_validation: bool,
 }
 
 impl Default for Settings {
@@ -24,6 +29,7 @@ impl Default for Settings {
             size_unit: SizeUnit::Auto,
             speed_unit: SpeedUnit::MBps,
             wue_options: crate::wue::default_selection(),
+            uefi_media_validation: false,
         }
     }
 }
@@ -74,6 +80,9 @@ impl Settings {
                         .filter_map(|key| WueOption::from_key(key.trim()))
                         .collect();
                 }
+                "uefi_media_validation" => {
+                    settings.uefi_media_validation = matches!(value.trim(), "1" | "true");
+                }
                 _ => {}
             }
         }
@@ -86,10 +95,11 @@ impl Settings {
             .map(WueOption::key)
             .collect();
         format!(
-            "size_unit={}\nspeed_unit={}\nwue_options={}\n",
+            "size_unit={}\nspeed_unit={}\nwue_options={}\nuefi_media_validation={}\n",
             self.size_unit.label(),
             self.speed_unit.label(),
-            wue.join(",")
+            wue.join(","),
+            u8::from(self.uefi_media_validation)
         )
     }
 }
@@ -143,8 +153,14 @@ mod tests {
             size_unit: SizeUnit::Gb,
             speed_unit: SpeedUnit::Mbps,
             wue_options: vec![WueOption::LocalAccount, WueOption::QualityOfLife],
+            uefi_media_validation: true,
         };
         assert_eq!(Settings::parse(&settings.serialize()), settings);
+        // Off by default, and only an explicit 1 or true turns it on.
+        assert!(!Settings::default().uefi_media_validation);
+        assert!(!Settings::parse("uefi_media_validation=maybe\n").uefi_media_validation);
+        assert!(Settings::parse("uefi_media_validation=true\n").uefi_media_validation);
+        assert!(!Settings::parse("size_unit=GB\n").uefi_media_validation);
         assert_eq!(
             Settings::parse("speed_unit=furlongs\nfuture=1\nsize_unit = MB\n"),
             Settings {

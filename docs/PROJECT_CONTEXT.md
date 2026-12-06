@@ -333,6 +333,17 @@ These are known follow-ups, not claims that the current release is broken:
   formatting, raw writing, Windows media, verification, cancellation, and
   disconnect during write. Automated tests, loop-backed udisks2 tests, and
   QEMU boots do not replace this gate.
+- Runtime UEFI media validation (upstream's uefi-md5sum) exists for Windows
+  installer media on both platforms: `crates/rufust-helper/src/uefi_validation.rs`
+  with the loaders in `assets/uefi-md5sum/`, MD5 sums taken while copying
+  (`windows_media::CopyOptions`), and files created at their final length for
+  the AMI NTFS bug. The request carries `uefi_media_validation`; the option
+  persists as `uefi_media_validation` in `settings.conf`. Linux ISO file-copy
+  media is the next user: ask for MD5 in its copy, keep every record's `md5`
+  and `list_as` true to the final bytes (use `CopiedFile::rewrite`, not a new
+  record, for a file that is patched in place), and call `finalize` after the
+  last step that changes a file. A CA 2023 bootloader step must do the same
+  for the files it replaces, as Rufus 4.16 does.
 - Windows media follow-ups, in `PARITY.md` order: the Windows CA 2023
   bootloader option (needs a WIM/LZX extractor for `boot.wim`), split WIM for
   FAT32, then non-hybrid Linux ISO file-copy with Syslinux/GRUB. Rufust

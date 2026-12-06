@@ -66,6 +66,7 @@ mod source_snapshot;
 mod udisks;
 #[cfg(target_os = "linux")]
 mod udisks_engine;
+mod uefi_validation;
 mod unattend;
 #[cfg(target_os = "linux")]
 mod virtual_disk;
@@ -2365,6 +2366,7 @@ mod tests {
             bad_blocks: false,
             install_bootloader: None,
             windows_customization: None,
+            uefi_media_validation: false,
         };
         let error = validate_request(&request).expect_err("file-copy mode must be rejected");
         let _ = std::fs::remove_file(source_path);
@@ -2396,6 +2398,7 @@ mod tests {
             bad_blocks: false,
             install_bootloader: None,
             windows_customization: None,
+            uefi_media_validation: false,
         };
         validate_request(&request).expect("validation must not open the source path");
         let providers = virtual_disk::require_tools();
