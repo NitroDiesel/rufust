@@ -392,6 +392,55 @@ pub fn execute(
     Ok(result)
 }
 
+/// The new volumes whose drive letters were taken away while they were being
+/// formatted, so that Explorer does not offer to format them mid-operation.
+///
+/// A job that ends in an error must give them back, and must not leave a
+/// failed volume locked or dismounted for the next job.
+#[derive(Default)]
+struct HiddenVolumes {
+    entries: Vec<(Volume, Vec<PathBuf>)>,
+}
+
+impl HiddenVolumes {
+    /// Remove the volume's drive letters; returns the first one it had.
+    fn hide(&mut self, volume: &Volume) -> Option<PathBuf> {
+        let letter = disk::hide_volume(volume);
+        self.entries
+            .push((volume.clone(), volume.mount_points.clone()));
+        letter
+    }
+
+    /// End of the job. On success the volumes stay as the job left them; on
+    /// any error, cancellation included, each volume is released (its lock is
+    /// taken once, which also ends a half-finished format's claim on it), gets
+    /// the letter it had back, and the disk is asked to reread its layout.
+    fn finish(
+        &mut self,
+        disk: &Disk,
+        report: &mut Reporter<'_>,
+        outcome: Result<(), HelperError>,
+    ) -> Result<(), HelperError> {
+        let entries = std::mem::take(&mut self.entries);
+        if outcome.is_ok() {
+            return outcome;
+        }
+        for (volume, mounts) in entries {
+            if let Err(error) = disk::cycle_volume(&volume) {
+                report.log(format!(
+                    "The new volume {} is still in use after the failure: {error}",
+                    volume.name
+                ));
+            }
+            if let Some(first) = mounts.first() {
+                disk::show_volume(&volume, Some(first.clone()));
+            }
+        }
+        disk.rescan();
+        outcome
+    }
+}
+
 struct Target<'a> {
     identity: &'a DeviceIdentity,
     cancel: &'a CancellationToken,
@@ -803,20 +852,24 @@ fn format_media(
     };
     disk::create_layout(&disk, format.scheme, &partitions)?;
     drop(locks);
-    let volume = disk::wait_for_volume(&disk, span.offset, target.cancel).map_err(|error| {
-        if format.scheme == PartitionScheme::SuperFloppy {
-            HelperError::Operation(
-                "Windows mounts super-floppy volumes only on removable media; choose MBR or GPT"
-                    .into(),
-            )
-        } else {
-            error
-        }
-    })?;
-    let letter = disk::hide_volume(&volume);
-    format_filesystem(&disk, &volume, span, format, target, report)?;
-    disk::show_volume(&volume, letter);
-    Ok(())
+    let mut hidden = HiddenVolumes::default();
+    let outcome = (|| -> Result<(), HelperError> {
+        let volume = disk::wait_for_volume(&disk, span.offset, target.cancel).map_err(|error| {
+            if format.scheme == PartitionScheme::SuperFloppy {
+                HelperError::Operation(
+                    "Windows mounts super-floppy volumes only on removable media; choose MBR or GPT"
+                        .into(),
+                )
+            } else {
+                error
+            }
+        })?;
+        let letter = hidden.hide(&volume);
+        format_filesystem(&disk, &volume, span, format, target, report)?;
+        disk::show_volume(&volume, letter);
+        Ok(())
+    })();
+    hidden.finish(&disk, report, outcome)
 }
 
 fn partition_label(scheme: PartitionScheme) -> &'static str {
@@ -896,75 +949,79 @@ fn write_windows_media(
     }
     disk::create_layout(&disk, format.scheme, &partitions)?;
     drop(locks);
-    let data = disk::wait_for_volume(&disk, layout.data.offset, cancel)?;
-    let letter = disk::hide_volume(&data);
-    let uefi = match layout.uefi_ntfs {
-        Some(span) => {
-            let volume = disk::wait_for_volume(&disk, span.offset, cancel)?;
-            disk::hide_volume(&volume);
-            Some(volume)
+    let mut hidden = HiddenVolumes::default();
+    let outcome = (|| -> Result<(), HelperError> {
+        let data = disk::wait_for_volume(&disk, layout.data.offset, cancel)?;
+        let letter = hidden.hide(&data);
+        let uefi = match layout.uefi_ntfs {
+            Some(span) => {
+                let volume = disk::wait_for_volume(&disk, span.offset, cancel)?;
+                disk::hide_volume(&volume);
+                Some(volume)
+            }
+            None => None,
+        };
+        check_cancel(cancel)?;
+
+        format_filesystem(&disk, &data, layout.data, format, target, report)?;
+        if let Some(volume) = &uefi {
+            disk.confirm()?;
+            format::format_volume(
+                &volume.name,
+                FileSystem::Fat,
+                winmedia::UEFI_NTFS_LABEL,
+                None,
+                true,
+                target.identity.removable,
+                cancel,
+                &mut |_| {},
+            )?;
+            let root = volume_root(volume, cancel)?;
+            winmedia::write_uefi_ntfs_files(&root)?;
+            disk::flush_volume(volume)?;
+            report.log("Installed the UEFI:NTFS boot partition.");
         }
-        None => None,
-    };
-    check_cancel(cancel)?;
+        check_cancel(cancel)?;
 
-    format_filesystem(&disk, &data, layout.data, format, target, report)?;
-    if let Some(volume) = &uefi {
-        disk.confirm()?;
-        format::format_volume(
-            &volume.name,
-            FileSystem::Fat,
-            winmedia::UEFI_NTFS_LABEL,
-            None,
-            true,
-            target.identity.removable,
-            cancel,
-            &mut |_| {},
-        )?;
-        let root = volume_root(volume, cancel)?;
-        winmedia::write_uefi_ntfs_files(&root)?;
-        disk::flush_volume(volume)?;
-        report.log("Installed the UEFI:NTFS boot partition.");
-    }
-    check_cancel(cancel)?;
-
-    report.stage(ProgressStage::ExtractingFiles, "Copying Windows files");
-    let root = volume_root(&data, cancel)?;
-    disk.confirm()?;
-    let copies = copy_windows_files(&mut plan, &root, cancel, report)?;
-    report.stage(ProgressStage::Syncing, "Flushing the copied files");
-    disk::flush_volume(&data)?;
-    check_cancel(cancel)?;
-
-    if needs.bios_boot {
-        report.stage(
-            ProgressStage::InstallingBootloader,
-            "Writing BIOS boot code",
-        );
-        let mbr = install_bios_boot_code(
-            &disk,
-            &data,
-            layout.data.offset,
-            format.filesystem,
-            &format.bios,
-        )?;
-        report.log(format!(
-            "Installed the {mbr} and the partition boot record."
-        ));
-    }
-    if uefi.is_some() && !gpt {
-        disk::set_mbr_type(&disk, 1, 0xef)?;
-    }
-
-    if verification != VerificationLevel::None {
-        report.stage(ProgressStage::Verifying, "Reading the copied files back");
-        // A dismount drops the cache, so the files are read from the device.
-        disk::cycle_volume(&data)?;
+        report.stage(ProgressStage::ExtractingFiles, "Copying Windows files");
         let root = volume_root(&data, cancel)?;
-        verify_windows_files(&copies, &root, &root, cancel, report)?;
-    }
-    disk::show_volume(&data, letter);
-    Ok(())
+        disk.confirm()?;
+        let copies = copy_windows_files(&mut plan, &root, cancel, report)?;
+        report.stage(ProgressStage::Syncing, "Flushing the copied files");
+        disk::flush_volume(&data)?;
+        check_cancel(cancel)?;
+
+        if needs.bios_boot {
+            report.stage(
+                ProgressStage::InstallingBootloader,
+                "Writing BIOS boot code",
+            );
+            let mbr = install_bios_boot_code(
+                &disk,
+                &data,
+                layout.data.offset,
+                format.filesystem,
+                &format.bios,
+            )?;
+            report.log(format!(
+                "Installed the {mbr} and the partition boot record."
+            ));
+        }
+        if uefi.is_some() && !gpt {
+            disk::set_mbr_type(&disk, 1, 0xef)?;
+        }
+
+        if verification != VerificationLevel::None {
+            report.stage(ProgressStage::Verifying, "Reading the copied files back");
+            // A dismount drops the cache, so the files are read from the device.
+            disk::cycle_volume(&data)?;
+            let root = volume_root(&data, cancel)?;
+            verify_windows_files(&copies, &root, &root, cancel, report)?;
+        }
+        disk::show_volume(&data, letter);
+        Ok(())
+    })();
+    hidden.finish(&disk, report, outcome)
 }
 
 /// Write the MBR (Windows 7 or Rufus) and the partition boot record, and

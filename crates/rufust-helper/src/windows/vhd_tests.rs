@@ -551,8 +551,17 @@ fn builds_old_bios_and_rufus_mbr_media() {
         );
 
         // The data partition: one MiB in, or two tracks in with the fixes.
-        let expected = bios::old_bios_layout(identity.size_bytes, geometry, None, uefi_ntfs)
-            .expect("expected layout");
+        // upstream aligns to the cluster size the file system will have; NTFS
+        // refuses a partition that starts elsewhere (FCC_ALIGNMENT_VIOLATION).
+        let cluster = bios::effective_cluster_size(
+            filesystem,
+            None,
+            identity.size_bytes,
+            identity.logical_sector_size,
+        );
+        let expected =
+            bios::old_bios_layout(identity.size_bytes, geometry, Some(cluster), uefi_ntfs)
+                .expect("expected layout");
         let data_start = if old_bios_fixes {
             expected.main.offset
         } else {
@@ -560,7 +569,16 @@ fn builds_old_bios_and_rufus_mbr_media() {
         };
         assert_eq!(u64::from(found[0].first) * sector, data_start, "{what}");
         if old_bios_fixes {
-            assert_eq!(data_start, geometry.bytes_per_track() * 2, "{what}");
+            assert_eq!(
+                data_start,
+                geometry.bytes_per_track().div_ceil(u64::from(cluster)) * u64::from(cluster) * 2,
+                "{what}"
+            );
+            assert_eq!(
+                data_start % u64::from(cluster),
+                0,
+                "{what}: cluster-aligned"
+            );
             assert_eq!(
                 u64::from(found[0].sectors) * sector,
                 expected.main.size,

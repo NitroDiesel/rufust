@@ -27,6 +27,8 @@
 //! `false`. Linux does not read a partition table whose boot flag is neither
 //! `0x00` nor `0x80`, which is what the `0x81` costs there.
 
+use rufust_core::plan::FileSystem;
+
 use crate::BootError;
 
 /// The boot flag, and so BIOS drive, of an ordinary bootable drive.
@@ -181,11 +183,111 @@ fn floor_align(value: u64, to: u64) -> u64 {
     value / to * to
 }
 
+/// The cluster size Rufus's drive properties list as "(Default)" for a file
+/// system on a disk of this size: `SetClusterSizes` and the tables above it in
+/// `src/rufus.c`. The combo box carries that size as the entry's data, so it
+/// is the `ClusterSize` that `CreatePartition` aligns to when the user has not
+/// picked another one. `0` is upstream's "no default" (the file system is not
+/// offered); UDF and ext use `1`.
+pub fn default_cluster_size(filesystem: FileSystem, disk_size: u64, sector_size: u32) -> u32 {
+    const KB: u64 = 1024;
+    const GB: u64 = 1024 * MIB;
+    const TB: u64 = 1024 * GB;
+    // FAT32 steps up slightly above each power of two (`FAT32_CLUSTER_THRESHOLD`).
+    const FAT32_THRESHOLD: f32 = 1.011;
+    let below = |limit: u64| (disk_size as f32) < limit as f32 * FAT32_THRESHOLD;
+    let default = match filesystem {
+        FileSystem::Fat => {
+            // FAT16, below 4 GB: 16 bytes per MB of the next power of two.
+            (disk_size < 4 * GB)
+                .then(|| {
+                    (5..=12u32)
+                        .map(|shift| 1u64 << shift)
+                        .find(|megabytes| disk_size < megabytes * MIB)
+                })
+                .flatten()
+                .map_or(0, |megabytes| (16 * megabytes) as u32)
+        }
+        FileSystem::Fat32 => {
+            if (32 * MIB..2 * TB).contains(&disk_size) {
+                let mut default = 0;
+                if let Some(megabytes) = (5..=15u32)
+                    .map(|shift| 1u64 << shift)
+                    .find(|megabytes| below(megabytes * MIB))
+                {
+                    default = 8 * megabytes as u32;
+                }
+                // 256 MB to 32 GB do not follow that rule.
+                if (256 * MIB..32 * GB).contains(&disk_size) {
+                    if let Some(gigabytes) = [8u64, 16, 32].into_iter().find(|g| below(g * GB)) {
+                        default = (gigabytes / 2 * KB) as u32;
+                    }
+                }
+                if disk_size >= 32 * GB {
+                    default = 0x8000;
+                }
+                default
+            } else {
+                0
+            }
+        }
+        FileSystem::Ntfs => (4..=8u32)
+            .map(|shift| 1u64 << shift)
+            .find(|terabytes| disk_size < terabytes * TB)
+            .map_or(0, |terabytes| (terabytes / 4 * KB) as u32),
+        FileSystem::ExFat => {
+            if disk_size < 256 * MIB {
+                4096
+            } else if disk_size < 32 * GB {
+                32 * 1024
+            } else {
+                128 * 1024
+            }
+        }
+        FileSystem::Udf | FileSystem::Ext2 | FileSystem::Ext3 | FileSystem::Ext4 => 1,
+        FileSystem::Refs => {
+            if disk_size < 16 * TB {
+                4096
+            } else {
+                64 * 1024
+            }
+        }
+    };
+    // "Remove all cluster sizes that are below the sector size", and move a
+    // default that way to the smallest one left.
+    if default > 1 && default < sector_size {
+        sector_size
+    } else {
+        default
+    }
+}
+
+/// The cluster size `CreatePartition` aligns to: the one chosen, or else the
+/// default the drive properties show, or 512 when there is none
+/// (`if (ClusterSize == 0) ClusterSize = 0x200`).
+///
+/// Using 512 for a default of 4096 is what makes Windows' NTFS formatter
+/// refuse the partition: it reports `FCC_ALIGNMENT_VIOLATION`, "Partition
+/// start offset is not aligned to the cluster size".
+pub fn effective_cluster_size(
+    filesystem: FileSystem,
+    chosen: Option<u32>,
+    disk_size: u64,
+    sector_size: u32,
+) -> u32 {
+    match chosen.unwrap_or_else(|| default_cluster_size(filesystem, disk_size, sector_size)) {
+        0 => 0x200,
+        size => size,
+    }
+}
+
 /// Upstream's arithmetic for the MBR partitions when "Add fixes for old
 /// BIOSes" is checked (`CreatePartition`, `src/drive.c`):
 ///
 /// * the main partition starts at `CEILING_ALIGN(bytes_per_track,
-///   ClusterSize) * 2`, where an unset cluster size counts as 512 bytes;
+///   ClusterSize) * 2`, where `ClusterSize` is the cluster size of the file
+///   system in the drive properties, [`effective_cluster_size`] (`None` here
+///   counts as 512 bytes, upstream's fallback);
 /// * the extra partition is aligned to a track: one track for the
 ///   compatibility partition, the UEFI:NTFS image rounded up to a whole
 ///   number of tracks for UEFI:NTFS, placed with
@@ -576,6 +678,95 @@ mod tests {
     fn disks_too_small_or_too_big_are_refused() {
         assert!(old_bios_layout(32 * MIB, geometry(), None, false).is_err());
         assert!(old_bios_layout(3 * 1024 * 1024 * MIB, geometry(), None, false).is_err());
+    }
+
+    #[test]
+    fn default_cluster_sizes_follow_the_drive_properties_tables() {
+        const KB: u32 = 1024;
+        const GIB: u64 = 1024 * MIB;
+        const TIB: u64 = 1024 * GIB;
+        let default = |filesystem, size| default_cluster_size(filesystem, size, 512);
+        // NTFS: 4 KB up to 16 TB, then a doubling per doubling of the disk.
+        for size in [8 * MIB, 2 * GIB, 64 * GIB, 16 * TIB - 512] {
+            assert_eq!(default(FileSystem::Ntfs, size), 4 * KB, "{size}");
+        }
+        assert_eq!(default(FileSystem::Ntfs, 16 * TIB), 8 * KB);
+        assert_eq!(default(FileSystem::Ntfs, 200 * TIB), 64 * KB);
+        assert_eq!(default(FileSystem::Ntfs, 300 * TIB), 0);
+        // FAT32: the commented table in `rufus.c`, with its 1.1% threshold.
+        assert_eq!(default(FileSystem::Fat32, 16 * MIB), 0, "below 32 MB");
+        assert_eq!(default(FileSystem::Fat32, 64 * MIB), 512);
+        assert_eq!(default(FileSystem::Fat32, 127 * MIB), 1024);
+        assert_eq!(default(FileSystem::Fat32, 512 * MIB), 4 * KB);
+        assert_eq!(default(FileSystem::Fat32, 2 * GIB), 4 * KB);
+        assert_eq!(default(FileSystem::Fat32, 16 * GIB), 8 * KB);
+        assert_eq!(default(FileSystem::Fat32, 31 * GIB), 16 * KB);
+        assert_eq!(default(FileSystem::Fat32, 64 * GIB), 32 * KB);
+        assert_eq!(default(FileSystem::Fat32, 3 * TIB), 0, "above 2 TB");
+        // FAT16 is only offered below 4 GB.
+        assert_eq!(default(FileSystem::Fat, 16 * MIB), 512);
+        assert_eq!(default(FileSystem::Fat, 2 * GIB), 64 * KB);
+        assert_eq!(default(FileSystem::Fat, 8 * GIB), 0);
+        // exFAT, and the file systems with a single, unnamed size.
+        assert_eq!(default(FileSystem::ExFat, 128 * MIB), 4 * KB);
+        assert_eq!(default(FileSystem::ExFat, 2 * GIB), 32 * KB);
+        assert_eq!(default(FileSystem::ExFat, 64 * GIB), 128 * KB);
+        assert_eq!(default(FileSystem::Udf, 2 * GIB), 1);
+        // A default below the sector size becomes the sector size.
+        assert_eq!(
+            default_cluster_size(FileSystem::Fat32, 64 * MIB, 4096),
+            4096
+        );
+        assert_eq!(default_cluster_size(FileSystem::Ntfs, 2 * GIB, 4096), 4096);
+    }
+
+    #[test]
+    fn the_effective_cluster_size_is_the_chosen_one_else_the_default_else_512() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let effective =
+            |filesystem, chosen| effective_cluster_size(filesystem, chosen, 2 * GIB, 512);
+        assert_eq!(effective(FileSystem::Ntfs, None), 4096);
+        assert_eq!(effective(FileSystem::Ntfs, Some(65_536)), 65_536);
+        assert_eq!(effective(FileSystem::Fat32, None), 4096);
+        // No default (FAT16 above 4 GB) is `ClusterSize == 0`, which is 512.
+        assert_eq!(
+            effective_cluster_size(FileSystem::Fat, None, 8 * GIB, 512),
+            512
+        );
+    }
+
+    /// The layout that Windows' NTFS formatter refused on a 2 GiB VHDX:
+    /// with 512 for the unset NTFS cluster size the partition started at
+    /// 64,512 bytes, which is not a multiple of NTFS's 4,096-byte clusters
+    /// (`FCC_ALIGNMENT_VIOLATION`, "Partition start offset is not aligned to
+    /// the cluster size"). Upstream aligns to the default cluster size.
+    #[test]
+    fn the_data_partition_is_aligned_to_the_clusters_it_will_hold() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let disk = 2 * GIB;
+        for (filesystem, uefi_ntfs) in [
+            (FileSystem::Ntfs, true),
+            (FileSystem::Ntfs, false),
+            (FileSystem::Fat32, false),
+        ] {
+            let cluster = effective_cluster_size(filesystem, None, disk, 512);
+            assert_eq!(cluster, 4096);
+            let layout =
+                old_bios_layout(disk, geometry(), Some(cluster), uefi_ntfs).expect("layout");
+            // CEILING_ALIGN(32256, 4096) * 2.
+            assert_eq!(layout.main.offset, 65_536);
+            assert_eq!(layout.main.offset % u64::from(cluster), 0);
+            assert_eq!(layout.main.size % u64::from(cluster), 0);
+            assert_eq!(layout.main.end() % u64::from(cluster), 0);
+            // Still on the track grid at the far end, as upstream.
+            let extra = layout.uefi_ntfs.or(layout.compat).expect("extra partition");
+            assert_eq!(extra.offset % TRACK, 0);
+            assert!(layout.main.end() <= extra.offset);
+        }
+        // With 512 as the cluster size the start is the unaligned 126 sectors.
+        let old = old_bios_layout(disk, geometry(), None, true).expect("layout");
+        assert_eq!(old.main.offset, 64_512);
+        assert_ne!(old.main.offset % 4096, 0);
     }
 
     #[test]

@@ -1598,14 +1598,20 @@ mod tests {
                 .expect("backing file");
             let size = 320 * MIB / (63 * 512) * (63 * 512);
             disk_file.set_len(size).expect("size backing file");
+            let effective = bios::effective_cluster_size(filesystem, cluster_size, size, 512);
             let layout = winmedia::plan_old_bios_layout(
                 size,
                 Geometry::new(512, DEFAULT_SECTORS_PER_TRACK),
-                cluster_size,
+                Some(effective),
                 uefi_ntfs,
             )
             .unwrap_or_else(|error| panic!("{what}: {error}"));
-            assert_eq!(layout.data.offset % 512, 0);
+            assert_eq!(
+                layout.data.offset % u64::from(effective),
+                0,
+                "{what}: cluster-aligned"
+            );
+            assert_eq!(layout.data.size % u64::from(effective), 0, "{what}");
             assert_ne!(
                 layout.data.offset % MIB,
                 0,

@@ -10,7 +10,7 @@ use std::fs::File;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use rufust_boot::bios::Geometry;
+use rufust_boot::bios::{self, Geometry};
 use rufust_core::device::{BlockDevice, DeviceRisk};
 use rufust_core::plan::BootMode;
 use rufust_helper_protocol::{FormatSpec, HelperEvent, WindowsCustomization};
@@ -345,8 +345,17 @@ pub(crate) fn plan_windows_media<'a>(
             "this image has no UEFI boot loader; choose BIOS".into(),
         ));
     }
+    // `CreatePartition` aligns to the cluster size the drive properties show,
+    // which is the file system's default unless another one was chosen. NTFS
+    // refuses a partition that does not start on a multiple of its clusters.
+    let cluster = bios::effective_cluster_size(
+        format.filesystem,
+        format.cluster_size,
+        disk_size,
+        geometry.sector_size,
+    );
     let layout = if format.bios.old_bios_fixes {
-        winmedia::plan_old_bios_layout(disk_size, geometry, format.cluster_size, needs.uefi_ntfs)?
+        winmedia::plan_old_bios_layout(disk_size, geometry, Some(cluster), needs.uefi_ntfs)?
     } else {
         winmedia::plan_layout(
             disk_size,
@@ -369,7 +378,7 @@ pub(crate) fn plan_windows_media<'a>(
     ));
     if format.bios.old_bios_fixes {
         report.log(format!(
-            "Old BIOS fixes: data partition at sector {}{}",
+            "Old BIOS fixes: data partition at sector {} (aligned to {cluster}-byte clusters){}",
             layout.data.offset / u64::from(geometry.sector_size),
             match layout.compat {
                 Some(span) => format!(

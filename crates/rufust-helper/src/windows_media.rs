@@ -1259,9 +1259,19 @@ mod tests {
         format.bios.old_bios_fixes = true;
         let fixed = plan_windows_media(&source, &format, None, disk, geometry, &mut report)
             .expect("old-BIOS plan");
-        assert_eq!(fixed.layout.data.offset, 126 * 512);
+        // Upstream aligns to the cluster size the file system defaults to (4 KB
+        // for FAT32 here), not to 512: two 4096-aligned tracks, 128 sectors.
+        assert_eq!(fixed.layout.data.offset, 65_536);
+        assert_eq!(fixed.layout.data.size % 4096, 0);
         assert_eq!(fixed.layout.compat.expect("compat").offset, disk - 63 * 512);
         assert_eq!(fixed.layout.uefi_ntfs, None, "FAT32 needs no UEFI:NTFS");
+
+        // A chosen cluster size is what it aligns to: 512 gives 126 sectors.
+        format.cluster_size = Some(512);
+        let small = plan_windows_media(&source, &format, None, disk, geometry, &mut report)
+            .expect("512-byte cluster plan");
+        assert_eq!(small.layout.data.offset, 126 * 512);
+        format.cluster_size = None;
 
         // NTFS for BIOS or UEFI keeps UEFI:NTFS, and so drops the extra partition.
         format.filesystem = FileSystem::Ntfs;
@@ -1269,7 +1279,11 @@ mod tests {
             .expect("NTFS plan");
         assert!(ntfs.layout.uefi_ntfs.is_some());
         assert_eq!(ntfs.layout.compat, None);
-        assert_eq!(ntfs.layout.data.offset, 126 * 512);
+        // NTFS needs the partition to start on a multiple of its 4096-byte
+        // clusters or Windows refuses to format it.
+        assert_eq!(ntfs.layout.data.offset, 65_536);
+        assert_eq!(ntfs.layout.data.offset % 4096, 0);
+        assert_eq!(ntfs.layout.data.size % 4096, 0);
 
         // The options only make sense where a BIOS boots the disk.
         format.boot_mode = BootMode::Uefi;
