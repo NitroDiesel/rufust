@@ -120,6 +120,9 @@ The udisks2 integration test drives the real daemon on loop devices it creates
 cargo test -p rufust-helper loop_devices -- --ignored
 ```
 
+This includes FAT32 Windows media whose synthetic `install.wim` is split into
+`.swm` parts under a lowered size limit, so no 4 GiB fixture is needed.
+
 Set `RUFUST_TEST_KEEP_DIR` (and optionally `RUFUST_TEST_EFI_APP`) to keep the
 resulting Windows-layout disk images for OVMF/SeaBIOS boot checks.
 

@@ -295,6 +295,7 @@ pub(crate) struct WindowsMediaPlan<'a> {
     pub(crate) layout: winmedia::Layout,
     iso: File,
     listing: isofs::IsoListing,
+    copy: winmedia::CopyPlan,
     customization: Option<((unattend::AnswerFile, u32), &'a WindowsCustomization)>,
 }
 
@@ -339,7 +340,7 @@ pub(crate) fn plan_windows_media<'a>(
         ));
     }
     let layout = winmedia::plan_layout(disk_size, sector, format.scheme, needs.uefi_ntfs)?;
-    winmedia::check_fits(&listing, format.filesystem, layout.data.size)?;
+    let copy = winmedia::plan_copy(&mut iso, &listing, format.filesystem, layout.data.size)?;
     let customization = match customization {
         Some(options) => Some((customization_plan(&mut iso, &listing, options)?, options)),
         None => None,
@@ -351,11 +352,23 @@ pub(crate) fn plan_windows_media<'a>(
         format.filesystem.as_str(),
         if needs.uefi_ntfs { " + UEFI:NTFS" } else { "" }
     ));
+    if let Some(split) = &copy.split {
+        report.log(format!(
+            "{} is too large for {}; it will be split into {}",
+            split.entry.path,
+            format.filesystem.as_str(),
+            (0..split.plan.part_count())
+                .map(|index| split.part_path(index))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     Ok(WindowsMediaPlan {
         needs,
         layout,
         iso,
         listing,
+        copy,
         customization,
     })
 }
@@ -369,18 +382,19 @@ pub(crate) fn copy_windows_files(
     cancel: &CancellationToken,
     report: &mut Reporter<'_>,
 ) -> Result<Vec<CopiedFile>, HelperError> {
-    let total = plan.listing.total_file_bytes();
-    let mut meter = Meter::new(total);
+    let mut meter = Meter::new(plan.copy.total_bytes);
     let mut copies = {
-        let mut on_progress = |done: u64, path: &str| {
-            report.bytes(
-                ProgressStage::ExtractingFiles,
-                &mut meter,
-                done,
-                &format!("Copying {path}"),
-            )
+        let mut on_progress = |done: u64, detail: &str| {
+            report.bytes(ProgressStage::ExtractingFiles, &mut meter, done, detail)
         };
-        winmedia::copy_listing(&mut plan.iso, &plan.listing, root, cancel, &mut on_progress)?
+        winmedia::copy_listing(
+            &mut plan.iso,
+            &plan.listing,
+            &plan.copy,
+            root,
+            cancel,
+            &mut on_progress,
+        )?
     };
     if let Some(((answer, build), options)) = &plan.customization {
         report.stage(
