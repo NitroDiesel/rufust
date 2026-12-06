@@ -91,8 +91,9 @@ Hot-plug polls disk interfaces and volume names twice a second.
   512-byte-sector VHD/VHDX images are attached read-only through
   `virtdisk.dll` and copied from their disk; differencing disks are refused.
 - **Windows installer media.** The shared `windows_media.rs` layout, copy,
-  customization, and boot-record code. On MBR, the UEFI:NTFS partition is
-  created as FAT12 for its files and switched to type 0xEF afterwards.
+  customization, boot-record, and FAT32 `install.wim` split code. On MBR,
+  the UEFI:NTFS partition is created as FAT12 for its files and switched to
+  type 0xEF afterwards.
 - **FreeDOS media.** One active FAT16/FAT32 partition on MBR, formatted by
   Windows; the shared `rufust-boot` code writes the FreeDOS boot record and
   files through the locked, dismounted volume (so Windows rereads the file
@@ -101,16 +102,34 @@ Hot-plug polls disk interfaces and volume names twice a second.
   `GetSystemDefaultLangID`, and `GetOEMCP`, as upstream reads them.
 - **Verification.** Image writes are read back from the disk and hashed;
   copied files are read back after a dismount so the cache is not trusted.
+- **Bad-block test.** The shared test of `engine.rs` over the locked disk's
+  handle: one, two, or four passes with upstream's patterns, each written over
+  the whole disk and read back, block numbers stamped in the first pass, and
+  a stop at 256 bad blocks. A disk that passes has its first and last MiB
+  zeroed before it is partitioned.
+- **Extended label files.** When the request carries a label, `autorun.inf`
+  (UTF-16LE) and `autorun.ico` are written through the new volume's path after
+  the disk is rechecked, before its drive letter returns; Windows media adds
+  them before the copied files are read back. An image's own `autorun.inf`
+  stays.
 
 The desktop's VHD/VHDX capacity preview uses `OpenVirtualDisk` with
 get-info access, which needs no elevation.
 
 ## Desktop integration
 
-- File chooser: the common Open dialog, owned by the workbench window.
-- Theme: `RUFUST_THEME`, else the "app mode" (`AppsUseLightTheme`) setting.
+- File chooser: the common Open dialog, owned by the workbench window. The
+  Log window's Save uses the common Save dialog (it asks before replacing a
+  file) and writes Windows line endings.
+- Drag-and-drop: winit registers the window as an OLE drop target and reports
+  `DroppedFile`. The window never runs elevated, so Explorer can drop onto it
+  (UIPI would block a drop onto an elevated window).
+- Theme: `RUFUST_THEME`, else a theme chosen by hand and saved (Ctrl+Alt+D or
+  Switch theme), else the "app mode" (`AppsUseLightTheme`) setting.
 - Settings: `%APPDATA%\Rufust\settings.conf`, or a `settings.conf` that
   already sits beside `rufust.exe`, which makes that copy portable.
+- Persistent log (Ctrl+P): `rufust.log` in the same folder as `settings.conf`,
+  so a portable copy keeps its log beside its settings.
 - Regional options for the Windows User Experience dialog: the system and user
   locales, display language, keyboard layout, and time zone key name, read
   from Windows as upstream does.
@@ -144,9 +163,10 @@ powershell -ExecutionPolicy Bypass -File scripts\windows\vhd-tests.ps1
 
 They format with every provider and scheme, write raw, gzip, and VHDX images
 with read-back verification, build Windows installer media (MBR BIOS+UEFI with
-UEFI:NTFS, GPT UEFI, FAT32) from a synthetic ISO, build FreeDOS media on FAT16
-and FAT32 and read it back through Windows' FAT driver, run large FAT32 on a sparse
-40 GiB disk, and drive the window's pipe launcher through a format and a
+UEFI:NTFS, GPT UEFI, FAT32, and FAT32 with a synthetic `install.wim` split
+into `.swm` parts under a lowered size limit) from a synthetic ISO, build FreeDOS
+media on FAT16 and FAT32 and read it back through Windows' FAT driver, run large
+FAT32 on a sparse 40 GiB disk, and drive the window's pipe launcher through a format and a
 cancellation. CI runs them on every push.
 
 `scripts\windows\usb-tests.ps1 -DiskNumber N -Serial S` runs the same tests on
@@ -183,9 +203,11 @@ Authenticode-signed yet, so SmartScreen may warn on first launch.
 ## Open gates
 
 - The rest of the physical-media smoke test: a USB SSD or hard disk, a drive
-  over 32 GB (large FAT32), a full bad-block pass, and unplugging during a
-  write. The flash-drive run above covers format, image write, Windows media,
-  verification, and cancellation.
+  over 32 GB (large FAT32), a full multi-pass bad-block run on a physical
+  drive, and unplugging during a write. The flash-drive run above covers
+  format, image write, Windows media, verification, and cancellation.
+- Explorer showing the extended label and icon from `autorun.inf` on a
+  physical USB drive (the VHD tests check the files, not the shell).
 - Boot tests of Windows-built media in QEMU/OVMF and on hardware.
 - Authenticode signing of release executables and the installer.
 - ext2/3/4 and ReFS creation, drive capture, and the other features blocked

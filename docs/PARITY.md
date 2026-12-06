@@ -40,15 +40,15 @@ remains the authority on what a release enables.
 | File system FAT, FAT32, exFAT, NTFS, UDF, ext2/3/4 | done | ReFS has no Linux formatter. |
 | Cluster size | done | |
 | Quick format / slow format | done | |
-| Check device for bad blocks | partial | Four-pattern write/read test; upstream pass-count choice planned. |
-| Create extended label and icon files (autorun.inf) | planned | |
+| Check device for bad blocks | done | Upstream's list of passes beside the box (enabled with it): 1 pass (0x55, the default), 2 passes (0x55, 0xAA), and 4 passes for SLC, MLC, or TLC NAND with upstream's patterns. Each pass writes a pattern over the whole device and reads it back; progress and the log name the pass. The first pass stamps every 512 KiB block with its number to catch fake capacity, and the test stops at 256 bad blocks, as upstream. The pass choice is not remembered, as upstream. The pkexec fallback runs `badblocks` once per pattern, without the stamps. |
+| Create extended label and icon files (autorun.inf) | done | On by default, as upstream, and off for ext2/3/4 and disk-image writes. Writes `autorun.inf` (UTF-16LE, with the label as typed instead of the file system's shortened one) and `autorun.ico` (the Rufus icon set) after a plain format or Windows media, and keeps an `autorun.inf` the image already has. A volume that cannot take the files only logs, as upstream. |
 
 ## Windows media
 
 | Upstream feature | Status | Notes |
 |---|---|---|
 | Windows installer from ISO (NTFS/exFAT + UEFI:NTFS, or FAT32) | done | 0.1.6, with BIOS boot records on MBR. |
-| Split install.wim > 4 GB on FAT32 | planned | |
+| Split install.wim > 4 GB on FAT32 | done | Pure-Rust port of upstream's `WimSplitFile` (wimlib `wimlib_split`, 4094 MiB parts) into `install.swm`, `install2.swm`, ...; resources are copied as stored. Each part counts its whole file, blob table included, against the part size, so no part exceeds 4 GiB. Solid (ESD/LZMS), pipable, and already-split WIMs stay blocked, as in wimlib. Parts are read back like every copied file. |
 | Windows User Experience dialog: bypass TPM/Secure Boot/RAM, no online account, local account, regional options, no data collection, no BitLocker, QoL improvements, SkuSiPolicy.p7b, S-Mode | done | 1.0.0. Shown on Start for Windows 10/11 media with upstream's options per build; choices persist. The answer file is `autounattend.xml` at the media root with upstream's `RunSynchronous` bypass (upstream's own fallback), since Rufust does not rewrite `boot.wim`. Includes upstream's empty `appraiserres.dll` and signed Setup wrapper for in-place upgrades. S-Mode appears while Advanced is open, like upstream's expert mode. |
 | Silent erase-and-install option | done | 1.0.0, with the edition choice, the three acknowledgements, and the ` (SILENT)` label. |
 | Windows CA 2023 signed bootloaders | planned | Next: needs extracting `EFI_EX`/`Fonts_EX` from the LZX-compressed `boot.wim`. |
@@ -60,14 +60,14 @@ remains the authority on what a release enables.
 | Upstream feature | Status | Notes |
 |---|---|---|
 | MD5/SHA-1/SHA-256/SHA-512 checksums | done | |
-| Log window | done | Persistent log planned. |
+| Log window | done | Save button (native save dialog) and the opt-in persistent log (Ctrl+P, appended to `rufust.log` beside the settings). Upstream rewrites `rufus.log` on every exit; Rufust writes nothing unless asked, per SAFETY.md. Upstream's Clear button is not ported. |
 | About dialog | done | |
-| Light/dark theme | done | Linux addition. |
+| Light/dark theme | done | Linux addition. A manual choice is remembered (system, light, or dark; upstream's `DarkMode`, which only Ctrl+Alt+D sets). |
 | Drive capture to VHD/VHDX/ISO/FFU | planned | Needs a user-opened output descriptor. |
 | Language selection (i18n) | planned | `rufust-i18n` groundwork only. |
 | Update check | planned | Native packages update through the distribution. |
-| Settings persistence and expert/cheat-mode shortcuts | partial | Display units (0.1.8) and Windows User Experience choices (1.0.0) persist; other settings and shortcuts planned. |
-| Drag-and-drop image selection | planned | |
+| Settings persistence and expert/cheat-mode shortcuts | partial | Remembered: display units, Windows User Experience choices (never the silent install), the open Advanced section, expert mode, the persistent log, and a manual theme. Upstream does not remember quick format, the label, the cluster size, the file system, USB-hard-disk listing, or the last image folder (Windows and the portal remember the folder), so Rufust does not either. Bound chords: Ctrl+L, Ctrl+P, Alt+F, Ctrl+Alt+E, Ctrl+Alt+D, each logging "<feature> enabled/disabled". The other Alt/Ctrl chords stay unbound until their feature exists: Rufus MBR (Alt+A), fake-drive detection (Alt+B), dual UEFI/BIOS mode (Alt+E), extra hashes (Alt+H), ISO/DD mode (Alt+I), Joliet and Rock Ridge (Alt+J/K), large FAT32 (Alt+L), boot marker (Alt+M), file indexing (Alt+Q), timestamps (Alt+T), VDS (Alt+V), zeroing (Alt+Z), non-USB removable drives (Ctrl+Alt+F), and the rest. |
+| Drag-and-drop image selection | done | The first dropped file is selected like Select. Works on Windows and X11; winit has no Wayland drag-and-drop, so a native Wayland window needs Select. |
 
 ## Linux additions
 
@@ -77,14 +77,14 @@ remains the authority on what a release enables.
 
 ## Order
 
-1. ~~Windows installer media with UEFI:NTFS and BIOS boot records~~ (0.1.6);
-   FAT32 with split WIM remains.
+1. ~~Windows installer media with UEFI:NTFS and BIOS boot records~~ (0.1.6)
+   and ~~FAT32 with split WIM~~.
 2. ~~Windows User Experience options through `autounattend.xml`~~ (1.0.0);
    the Windows CA 2023 bootloader option remains.
 3. ~~Plug-and-play AppImage through udisks2~~ (0.1.6).
 4. Non-hybrid Linux ISO file-copy with Syslinux/GRUB, then persistence.
-5. ~~FreeDOS~~; bad-block passes, extended label/icon, old-BIOS fixes, Rufus
-   MBR with a BIOS ID choice (FreeDOS already writes the Rufus MBR with 0x80).
+5. ~~FreeDOS, bad-block passes, extended label/icon~~, old-BIOS fixes, Rufus
+   MBR (FreeDOS already writes the Rufus MBR with 0x80).
 6. Drive capture, Windows To Go, ISO download, revocation checks, i18n.
 
 Each step ships as its own reviewed PR and release with tests, and updates

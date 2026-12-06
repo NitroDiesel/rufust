@@ -16,13 +16,13 @@ use std::path::{Component, Path, PathBuf};
 use rufust_core::plan::{BootMode, FileSystem, PartitionScheme};
 use rufust_core::progress::CancellationToken;
 use rufust_image::isofs::{self, IsoEntry, IsoListing};
+use rufust_image::wim_split::{IsoFileReader, SplitLimits};
+use rufust_image::windows::{self, InstallSplit};
 use sha2::{Digest, Sha256};
 
-use crate::{check_cancel, HelperError};
+use crate::{autorun, check_cancel, HelperError};
 
 const MIB: u64 = 1024 * 1024;
-/// Largest file FAT32 can hold.
-pub(crate) const FAT32_MAX_FILE: u64 = 4 * 1024 * 1024 * 1024 - 1;
 pub(crate) const UEFI_NTFS_SIZE: u64 = MIB;
 pub(crate) const UEFI_NTFS_NAME: &str = "UEFI:NTFS";
 pub(crate) const UEFI_NTFS_LABEL: &str = "UEFI_NTFS";
@@ -183,35 +183,61 @@ pub(crate) fn plan_layout(
     })
 }
 
-/// Reject what would fail half way: oversize files for FAT32 and media that
-/// cannot hold the files. Runs before the first destructive step.
-pub(crate) fn check_fits(
+#[cfg(test)]
+thread_local! {
+    /// Smaller FAT32 limits so tests can split a WIM of a few megabytes.
+    /// The engines run each job on the calling thread.
+    pub(crate) static TEST_SPLIT_LIMITS: std::cell::Cell<Option<SplitLimits>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The largest FAT32 file and upstream's 4094 MiB split part size.
+pub(crate) fn split_limits() -> SplitLimits {
+    #[cfg(test)]
+    if let Some(limits) = TEST_SPLIT_LIMITS.with(std::cell::Cell::get) {
+        return limits;
+    }
+    SplitLimits::FAT32
+}
+
+/// How the image's files go onto the media, decided before writing.
+pub(crate) struct CopyPlan {
+    /// `sources/install.wim`, split into `.swm` parts for FAT32.
+    pub split: Option<InstallSplit>,
+    /// Bytes written to the media by [`copy_listing`].
+    pub total_bytes: u64,
+}
+
+/// Reject what would fail half way: files FAT32 cannot hold (except an
+/// `install.wim` that is split, as upstream does) and media that cannot hold
+/// the files. Runs before the first destructive step.
+pub(crate) fn plan_copy(
+    iso: &mut File,
     listing: &IsoListing,
     filesystem: FileSystem,
     data_bytes: u64,
-) -> Result<(), HelperError> {
-    if matches!(filesystem, FileSystem::Fat32 | FileSystem::Fat) {
-        if let Some(largest) = listing.largest_file() {
-            if largest.size > FAT32_MAX_FILE {
-                return Err(HelperError::Operation(format!(
-                    "{} is {} bytes, larger than FAT32 allows; choose NTFS",
-                    largest.path, largest.size
-                )));
-            }
-        }
-    }
+) -> Result<CopyPlan, HelperError> {
+    let split = if matches!(filesystem, FileSystem::Fat32 | FileSystem::Fat) {
+        windows::fat32_split(iso, listing, split_limits()).map_err(HelperError::Operation)?
+    } else {
+        None
+    };
+    let (total_bytes, files) = match &split {
+        Some(split) => (
+            listing.total_file_bytes() - split.entry.size + split.plan.total_bytes(),
+            listing.entries.len() + split.plan.part_count(),
+        ),
+        None => (listing.total_file_bytes(), listing.entries.len()),
+    };
     // File system metadata, cluster slack, and the MFT.
-    let needed = listing.total_file_bytes()
-        + listing.total_file_bytes() / 50
-        + 64 * MIB
-        + listing.entries.len() as u64 * 8192;
+    let needed = total_bytes + total_bytes / 50 + 64 * MIB + files as u64 * 8192;
     if needed > data_bytes {
         return Err(HelperError::Operation(format!(
             "the device is too small: the image needs about {} MiB",
             needed / MIB
         )));
     }
-    Ok(())
+    Ok(CopyPlan { split, total_bytes })
 }
 
 pub(crate) struct CopiedFile {
@@ -262,10 +288,13 @@ fn ensure_parent(path: &Path, root: &Path) -> Result<(), HelperError> {
     Ok(())
 }
 
-/// Copy every file of the image into `root`, hashing as it goes.
+/// Copy every file of the image into `root`, hashing as it goes, and split
+/// the planned `install.wim` into its parts instead of copying it.
+/// `progress` gets the bytes written so far and what is being written.
 pub(crate) fn copy_listing(
     iso: &mut File,
     listing: &IsoListing,
+    plan: &CopyPlan,
     root: &Path,
     cancel: &CancellationToken,
     progress: &mut dyn FnMut(u64, &str),
@@ -280,7 +309,27 @@ pub(crate) fn copy_listing(
             std::fs::create_dir_all(&path)?;
             continue;
         }
+        if let Some(split) = plan
+            .split
+            .as_ref()
+            .filter(|split| split.entry.path == entry.path)
+        {
+            let detail = format!("Splitting {}", entry.path);
+            copied.extend(split_entry(
+                iso,
+                split,
+                root,
+                &mut buffer,
+                cancel,
+                &mut |written| {
+                    done += written;
+                    progress(done, &detail);
+                },
+            )?);
+            continue;
+        }
         ensure_parent(&path, root)?;
+        let detail = format!("Copying {}", entry.path);
         copied.push(copy_entry(
             iso,
             entry,
@@ -289,11 +338,65 @@ pub(crate) fn copy_listing(
             cancel,
             &mut |written| {
                 done += written;
-                progress(done, &entry.path);
+                progress(done, &detail);
             },
         )?);
     }
     Ok(copied)
+}
+
+/// Write `install.swm`, `install2.swm`, ... from the image's `install.wim`,
+/// streaming its resources without decompressing them, as upstream's
+/// `WimSplitFile` does through wimlib. Each part is recorded for read-back
+/// verification like a copied file.
+fn split_entry(
+    iso: &mut File,
+    split: &InstallSplit,
+    root: &Path,
+    buffer: &mut [u8],
+    cancel: &CancellationToken,
+    progress: &mut dyn FnMut(u64),
+) -> Result<Vec<CopiedFile>, HelperError> {
+    let mut parts = Vec::with_capacity(split.plan.part_count());
+    for index in 0..split.plan.part_count() {
+        check_cancel(cancel)?;
+        let relative = split.part_path(index);
+        let path = destination(root, &relative)?;
+        ensure_parent(&path, root)?;
+        let mut output = create_new(&path).map_err(|error| {
+            HelperError::Operation(format!("could not create {relative}: {error}"))
+        })?;
+        let mut hasher = Sha256::new();
+        let mut source = IsoFileReader {
+            file: iso,
+            entry: &split.entry,
+        };
+        split
+            .plan
+            .write_part(index, &mut source, buffer, &mut |chunk| {
+                if cancel.is_requested() {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                }
+                output.write_all(chunk)?;
+                hasher.update(chunk);
+                progress(chunk.len() as u64);
+                Ok(())
+            })
+            .map_err(|error| {
+                if cancel.is_requested() {
+                    HelperError::Cancelled
+                } else {
+                    HelperError::Operation(format!("could not write {relative}: {error}"))
+                }
+            })?;
+        output.sync_all()?;
+        parts.push(CopiedFile {
+            path,
+            size: split.plan.part_size(index),
+            sha256: hasher.finalize().into(),
+        });
+    }
+    Ok(parts)
 }
 
 fn copy_entry(
@@ -412,6 +515,42 @@ fn add_file(
         sha256: Sha256::digest(bytes).into(),
     });
     Ok(())
+}
+
+/// Upstream's `SetAutorun`: add `autorun.inf` with the full `label` and the
+/// icon it names to the root of the mounted volume, unless the volume already
+/// has an `autorun.inf` (an image's own stays, in any case of letters). The
+/// files are verified with the others. Returns whether anything was added.
+pub(crate) fn add_autorun_files(
+    root: &Path,
+    label: &str,
+    copies: &mut Vec<CopiedFile>,
+    log: &mut dyn FnMut(String),
+) -> Result<bool, HelperError> {
+    let exists = |name: &str| -> io::Result<bool> {
+        for entry in std::fs::read_dir(root)? {
+            if entry?
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(name)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    if exists(autorun::INF)? {
+        log(format!("{} already exists - keeping it", autorun::INF));
+        return Ok(false);
+    }
+    add_file(root, autorun::INF, &autorun::inf(label), copies)?;
+    if exists(autorun::ICON)? {
+        log(format!("{} already exists - keeping it", autorun::ICON));
+    } else {
+        add_file(root, autorun::ICON, &autorun::icon(), copies)?;
+    }
+    log(format!("Created {} and {}", autorun::INF, autorun::ICON));
+    Ok(true)
 }
 
 /// The copied file at `relative`, matched without regard to case as the
@@ -614,7 +753,7 @@ pub(crate) fn patch_boot_record(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rufust_image::isofs::fixture::{self, Node};
 
@@ -688,23 +827,204 @@ mod tests {
         assert!(requirements(FileSystem::Ext4, PartitionScheme::Gpt, BootMode::Uefi).is_err());
     }
 
+    fn listed(dir: &TempDir, root: Vec<Node>) -> (File, IsoListing) {
+        let image_path = dir.0.join("windows.iso");
+        std::fs::write(&image_path, fixture::udf(root)).expect("write fixture");
+        let mut iso = File::open(&image_path).expect("open fixture");
+        let listing = isofs::list(&mut iso).expect("list").expect("UDF listing");
+        (iso, listing)
+    }
+
     #[test]
-    fn fat32_rejects_files_over_four_gib_before_writing() {
-        let listing = IsoListing {
-            entries: vec![IsoEntry {
-                path: "sources/install.wim".into(),
-                size: FAT32_MAX_FILE + 1,
-                is_dir: false,
-                extents: Vec::new(),
-            }],
-            udf: true,
-        };
-        let error = check_fits(&listing, FileSystem::Fat32, 64 * GIB)
-            .expect_err("FAT32 cannot hold the file")
+    fn fat32_rejects_files_over_four_gib_it_cannot_split_before_writing() {
+        let dir = TempDir::new("oversize");
+        let too_big = SplitLimits::FAT32.max_file + 1;
+        // Large fixture files are zeros, which is not a WIM.
+        let (mut iso, listing) = listed(
+            &dir,
+            vec![Node::Dir(
+                "sources",
+                vec![Node::File("install.wim", too_big)],
+            )],
+        );
+        let error = plan_copy(&mut iso, &listing, FileSystem::Fat32, 64 * GIB)
+            .err()
+            .expect("FAT32 cannot hold the file")
             .to_string();
-        assert!(error.contains("choose NTFS"), "{error}");
-        check_fits(&listing, FileSystem::Ntfs, 64 * GIB).expect("NTFS holds it");
-        assert!(check_fits(&listing, FileSystem::Ntfs, 4 * GIB).is_err());
+        assert!(
+            error.contains("cannot be split") && error.contains("Choose NTFS"),
+            "{error}"
+        );
+        let plan = plan_copy(&mut iso, &listing, FileSystem::Ntfs, 64 * GIB).expect("NTFS");
+        assert!(plan.split.is_none());
+        assert_eq!(plan.total_bytes, too_big);
+        assert!(plan_copy(&mut iso, &listing, FileSystem::Ntfs, 4 * GIB).is_err());
+
+        let (mut iso, listing) = listed(&dir, vec![Node::File("data.bin", too_big)]);
+        let error = plan_copy(&mut iso, &listing, FileSystem::Fat32, 64 * GIB)
+            .err()
+            .expect("only install.wim is split")
+            .to_string();
+        assert!(error.contains("data.bin"), "{error}");
+    }
+
+    /// A synthetic `install.wim` of about 60 KB with two images.
+    pub(crate) fn split_fixture_wim() -> rufust_image::wim_split::fixture::Wim {
+        use rufust_image::wim_split::fixture::{resource_bytes, wim, Resource};
+        wim(
+            vec![resource_bytes(90, 4000), resource_bytes(91, 3000)],
+            (0..20)
+                .map(|n| Resource {
+                    bytes: resource_bytes(n, 1500 + n * 200),
+                    compressed: n % 2 == 0,
+                })
+                .collect(),
+            r#"<WIM><IMAGE INDEX="1"><NAME>Windows 11 Pro</NAME></IMAGE><IMAGE INDEX="2"><NAME>Windows 11 Home</NAME></IMAGE></WIM>"#,
+            true,
+            2,
+        )
+    }
+
+    pub(crate) const SMALL_SPLIT: SplitLimits = SplitLimits {
+        part_size: 16 * 1024,
+        max_file: 16 * 1024,
+    };
+
+    /// Every part parses as a WIM of the same set, and their resources are
+    /// the original's, byte for byte.
+    pub(crate) fn assert_parts_rebuild(
+        parts: &[Vec<u8>],
+        original: &rufust_image::wim_split::fixture::Wim,
+    ) {
+        use rufust_image::wim_split::{read_blob_table, read_header, HDR_FLAG_SPANNED};
+        let mut guid = None;
+        let mut resources = Vec::new();
+        let mut metadata = Vec::new();
+        for (index, part) in parts.iter().enumerate() {
+            let mut reader = part.clone();
+            let header = read_header(&mut reader).expect("part header");
+            assert_eq!(header.part_number as usize, index + 1);
+            assert_eq!(header.total_parts as usize, parts.len());
+            assert_ne!(header.flags & HDR_FLAG_SPANNED, 0);
+            assert_eq!(*guid.get_or_insert(header.guid), header.guid);
+            assert!(rufust_image::wim_split::fixture::integrity_matches(part));
+            for blob in read_blob_table(&mut reader, &header, part.len() as u64).expect("table") {
+                let at = blob.res.offset as usize;
+                let stored = part[at..at + blob.res.size_in_wim as usize].to_vec();
+                if blob.is_metadata() {
+                    metadata.push(stored);
+                } else {
+                    resources.push((blob.hash, stored));
+                }
+            }
+        }
+        assert_eq!(metadata, original.metadata);
+        assert_eq!(resources, original.resources);
+    }
+
+    #[test]
+    fn fat32_media_gets_install_wim_as_verified_parts() {
+        let dir = TempDir::new("split");
+        let wim = split_fixture_wim();
+        let (mut iso, listing) = listed(
+            &dir,
+            vec![
+                Node::File("bootmgr", 1000),
+                Node::Dir(
+                    "sources",
+                    vec![
+                        Node::File("boot.wim", 5000),
+                        Node::Bytes("install.wim", wim.bytes.clone()),
+                    ],
+                ),
+            ],
+        );
+        TEST_SPLIT_LIMITS.with(|limits| limits.set(Some(SMALL_SPLIT)));
+        let plan = plan_copy(&mut iso, &listing, FileSystem::Fat32, 64 * GIB).expect("plan");
+        TEST_SPLIT_LIMITS.with(|limits| limits.set(None));
+        let split = plan.split.as_ref().expect("install.wim is split");
+        let parts = split.plan.part_count();
+        assert!(parts >= 4, "{parts} parts");
+        assert_eq!(
+            plan.total_bytes,
+            listing.total_file_bytes() - wim.bytes.len() as u64 + split.plan.total_bytes()
+        );
+        // NTFS and exFAT take install.wim whole.
+        TEST_SPLIT_LIMITS.with(|limits| limits.set(Some(SMALL_SPLIT)));
+        assert!(plan_copy(&mut iso, &listing, FileSystem::Ntfs, 64 * GIB)
+            .expect("NTFS")
+            .split
+            .is_none());
+        TEST_SPLIT_LIMITS.with(|limits| limits.set(None));
+
+        let root = dir.0.join("volume");
+        std::fs::create_dir(&root).expect("volume root");
+        let cancel = CancellationToken::new();
+        let mut last = 0;
+        let mut details = Vec::new();
+        let copies = copy_listing(
+            &mut iso,
+            &listing,
+            &plan,
+            &root,
+            &cancel,
+            &mut |done, detail| {
+                last = done;
+                if details.last().map(String::as_str) != Some(detail) {
+                    details.push(detail.to_owned());
+                }
+            },
+        )
+        .expect("copy");
+        assert_eq!(last, plan.total_bytes);
+        assert!(
+            details.contains(&"Splitting sources/install.wim".to_owned()),
+            "{details:?}"
+        );
+        assert_eq!(copies.len(), 2 + parts);
+        assert!(!root.join("sources/install.wim").exists());
+        let written: Vec<Vec<u8>> = (0..parts)
+            .map(|index| {
+                let name = if index == 0 {
+                    "install.swm".to_owned()
+                } else {
+                    format!("install{}.swm", index + 1)
+                };
+                let bytes = std::fs::read(root.join("sources").join(name)).expect("part");
+                assert!(bytes.len() as u64 <= SMALL_SPLIT.max_file);
+                bytes
+            })
+            .collect();
+        assert_parts_rebuild(&written, &wim);
+        verify_copies(&copies, &root, &root, &cancel, &mut |_| {}).expect("verify");
+
+        let mut corrupt = std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.join("sources/install2.swm"))
+            .expect("open part");
+        corrupt.write_all(b"MSWIX").expect("corrupt part");
+        let error = verify_copies(&copies, &root, &root, &cancel, &mut |_| {})
+            .expect_err("a corrupt part must be detected")
+            .to_string();
+        assert!(error.contains("install2.swm"), "{error}");
+
+        // Cancelling while a part is written stops the split.
+        let cancelled_root = dir.0.join("cancelled");
+        std::fs::create_dir(&cancelled_root).expect("second root");
+        let result = copy_listing(
+            &mut iso,
+            &listing,
+            &plan,
+            &cancelled_root,
+            &cancel,
+            &mut |_, detail| {
+                if detail.starts_with("Splitting") {
+                    cancel.request();
+                }
+            },
+        );
+        assert!(matches!(result, Err(HelperError::Cancelled)));
+        assert!(!cancelled_root.join("sources/install2.swm").exists());
     }
 
     #[test]
@@ -728,14 +1048,23 @@ mod tests {
         .expect("write fixture");
         let mut iso = File::open(&image_path).expect("open fixture");
         let listing = isofs::list(&mut iso).expect("list").expect("UDF listing");
+        let whole = CopyPlan {
+            split: None,
+            total_bytes: listing.total_file_bytes(),
+        };
         let root = dir.0.join("volume");
         std::fs::create_dir(&root).expect("volume root");
 
         let cancel = CancellationToken::new();
         let mut last = 0;
-        let copies = copy_listing(&mut iso, &listing, &root, &cancel, &mut |done, _| {
-            last = done
-        })
+        let copies = copy_listing(
+            &mut iso,
+            &listing,
+            &whole,
+            &root,
+            &cancel,
+            &mut |done, _| last = done,
+        )
         .expect("copy");
         assert_eq!(last, listing.total_file_bytes());
         assert_eq!(copies.len(), 3);
@@ -764,7 +1093,7 @@ mod tests {
         assert!(error.contains("boot.wim"), "{error}");
 
         // A second copy never overwrites existing files.
-        assert!(copy_listing(&mut iso, &listing, &root, &cancel, &mut |_, _| {}).is_err());
+        assert!(copy_listing(&mut iso, &listing, &whole, &root, &cancel, &mut |_, _| {}).is_err());
     }
 
     fn pe_stub(machine: u16) -> Vec<u8> {
@@ -796,11 +1125,15 @@ mod tests {
         .expect("write fixture");
         let mut iso = File::open(&image_path).expect("open fixture");
         let listing = isofs::list(&mut iso).expect("list").expect("UDF listing");
+        let whole = CopyPlan {
+            split: None,
+            total_bytes: listing.total_file_bytes(),
+        };
         let root = dir.0.join("volume");
         std::fs::create_dir(&root).expect("volume root");
         let cancel = CancellationToken::new();
         let mut copies =
-            copy_listing(&mut iso, &listing, &root, &cancel, &mut |_, _| {}).expect("copy");
+            copy_listing(&mut iso, &listing, &whole, &root, &cancel, &mut |_, _| {}).expect("copy");
 
         let options = rufust_helper_protocol::WindowsCustomization {
             bypass_requirements: true,

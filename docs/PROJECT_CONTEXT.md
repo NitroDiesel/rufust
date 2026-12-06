@@ -39,7 +39,8 @@ Completed product work includes:
   daemon as the desktop user, so the AppImage needs nothing installed; the
   native helper remains the fallback where udisks2 is not running;
 - Windows installer media from Windows ISOs (detected by contents) in the
-  upstream layout: NTFS/exFAT plus the signed UEFI:NTFS partition, or FAT32,
+  upstream layout: NTFS/exFAT plus the signed UEFI:NTFS partition, or FAT32
+  (splitting an `install.wim` over 4 GB into `.swm` parts, as upstream does),
   with optional Windows 7 MBR and NTFS/FAT32 boot records for BIOS, file-level
   read-back verification, and an in-process UDF/ISO 9660 reader;
 - upstream's Windows User Experience dialog on Start for Windows 10/11 ISOs
@@ -61,8 +62,12 @@ Completed product work includes:
 - safe formatting for MBR, GPT, and super-floppy layouts using installed FAT,
   FAT32, exFAT, NTFS, UDF, and ext2/3/4 providers;
 - bounded raw, compressed-raw, and ISOHybrid writing, optional readback
-  verification, checksums, bad-block testing, cancellation, flush, and clear
-  terminal status reporting;
+  verification, checksums, bad-block testing with upstream's one, two, and
+  four-pass (SLC, MLC, TLC) choices, cancellation, flush, and clear terminal
+  status reporting;
+- upstream's "Create extended label and icon files": an `autorun.inf` with the
+  label as typed and an `autorun.ico` from the Rufus icon set, written after
+  plain formats and Windows media by every engine (`autorun.rs`);
 - a short-lived polkit-authorized helper with target revalidation, source file
   descriptor binding, symlink rejection, fixed-path tool allowlists, privilege
   dropping for decoders, managed child process groups, cooperative
@@ -80,8 +85,8 @@ Completed product work includes:
 
 The authoritative feature truth is
 [`CAPABILITIES.md`](CAPABILITIES.md). Recognized but blocked flows include
-non-hybrid Linux ISO file-copy media, FAT32 Windows media with a WIM over
-4 GB, Windows To Go, parent-dependent/4Kn/journal-replay VHD/VHDX, persistence,
+non-hybrid Linux ISO file-copy media, FAT32 Windows media with a file over
+4 GB other than a splittable `install.wim`, Windows To Go, parent-dependent/4Kn/journal-replay VHD/VHDX, persistence,
 bootloader installation, Windows CA 2023 bootloaders, Secure Boot revocation
 checks, and drive capture. Keep these disabled with a reason until an
 end-to-end implementation and its fixtures, integration tests, and boot tests
@@ -144,7 +149,8 @@ Repository ownership is divided as follows:
   external-provider discovery.
 - `crates/rufust-image/` owns bounded image recognition and analysis.
 - `crates/rufust-helper-protocol/` owns the versioned and size-bounded NDJSON
-  request/event contract.
+  request/event contract (version 2: the bad-block choice is a typed pass
+  list and `FormatSpec` carries the extended label).
 - `crates/rufust-helper/` owns all destructive disk operations: the udisks2
   engine (`udisks.rs`, `udisks_engine.rs`, `windows_media.rs` with the bundled
   UEFI:NTFS and ms-sys boot-record assets) and the narrow privileged
@@ -338,14 +344,25 @@ These are known follow-ups, not claims that the current release is broken:
   disconnect during write. Automated tests, loop-backed udisks2 tests, and
   QEMU boots do not replace this gate.
 - Windows media follow-ups, in `PARITY.md` order: the Windows CA 2023
-  bootloader option (needs a WIM/LZX extractor for `boot.wim`), split WIM for
-  FAT32, then non-hybrid Linux ISO file-copy with Syslinux/GRUB. Rufust
-  does not rewrite `boot.wim`, so the hardware bypass always uses upstream's
-  `RunSynchronous` fallback from the root `autounattend.xml`.
-- Desktop theme startup currently uses `RUFUST_THEME` or `GTK_THEME`.
-  On Windows it uses `RUFUST_THEME` or the app-mode setting.
-  Portal-backed system theme detection and persistence of a manual
-  system/light/dark preference remain unimplemented.
+  bootloader option (needs a WIM/LZX extractor for `boot.wim`), then
+  non-hybrid Linux ISO file-copy with Syslinux/GRUB. FAT32 media splits a
+  `sources/install.wim` over 4 GB into `.swm` parts
+  (`rufust-image/src/wim_split.rs`); boot-testing Setup from split media is
+  still open. Rufust does not rewrite `boot.wim`, so the hardware bypass
+  always uses upstream's `RunSynchronous` fallback from the root
+  `autounattend.xml`.
+- Desktop theme startup uses `RUFUST_THEME`, else the saved manual choice
+  (`theme=` in `settings.conf`: system, light, or dark), else `GTK_THEME` on
+  Linux or the app-mode setting on Windows. Portal-backed system theme
+  detection remains unimplemented.
+- Desktop conveniences (unreleased): winit window events (`window_events.rs`)
+  feed dropped files and the Rufus key chords (`shortcuts.rs`) to the main
+  loop; the Log window can save its text and, opt-in, append sessions to
+  `rufust.log` (`session_log.rs`). Winit has no Wayland drag-and-drop, so a
+  native Wayland window takes images through Select only. Settings keep only
+  what upstream remembers plus units and theme; nothing that gates a safety
+  confirmation is saved. Unbound chords and unported settings wait for their
+  feature; the list is in `PARITY.md`.
 - `rufust-i18n` contains catalog groundwork but the Slint application still has
   hard-coded English strings. Wire one catalog source before claiming
   localization.

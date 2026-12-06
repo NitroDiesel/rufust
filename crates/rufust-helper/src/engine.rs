@@ -14,7 +14,7 @@ use rufust_boot::dos_locale::DosLocale;
 use rufust_boot::fat::{DosTimestamp, FatKind, VolumeIo};
 use rufust_boot::freedos;
 use rufust_core::device::{BlockDevice, DeviceRisk};
-use rufust_core::plan::BootMode;
+use rufust_core::plan::{BadBlockPasses, BootMode};
 use rufust_helper_protocol::{FormatSpec, HelperEvent, WindowsCustomization};
 use rufust_image::isofs;
 use sha2::{Digest, Sha256};
@@ -176,10 +176,15 @@ pub(crate) fn customization_plan(
     ))
 }
 
-/// Patterns of `badblocks -w`, each written over the whole device in turn.
-const BAD_BLOCK_PATTERNS: [u8; 4] = [0xaa, 0x55, 0xff, 0x00];
 /// Bytes per bad-block write and read; both buffers must be this long.
 pub(crate) const BAD_BLOCK_CHUNK: usize = 4 * MIB as usize;
+/// Upstream's `BADBLOCK_BLOCK_SIZE`: the unit its test counts failures in and
+/// stamps with a block number.
+const BAD_BLOCK_BLOCK: usize = 512 * 1024;
+/// Upstream's `BB_BAD_BLOCKS_THRESHOLD`: the test stops at this many bad blocks.
+const BAD_BLOCK_LIMIT: usize = 256;
+/// Bytes of a block number stamped into a block, as upstream's `blk64_t`.
+const BLOCK_STAMP: usize = 8;
 /// Bytes per read-back verification read; the buffer must be this long.
 pub(crate) const VERIFY_CHUNK: usize = 4 * MIB as usize;
 
@@ -196,10 +201,90 @@ pub(crate) struct RawDisk<'a> {
     pub(crate) flush: &'a mut dyn FnMut() -> Result<(), HelperError>,
 }
 
-/// `badblocks -w`: write each pattern over the first `size` bytes, flush,
-/// then read it back. Bad sectors are counted in 512-byte units, and a
-/// failed read counts every unit of its chunk as bad.
+/// Upstream's `pattern_fill`: repeat the pattern's big-endian bytes, without
+/// its leading zero bytes, across the buffer.
+fn fill_pattern(buffer: &mut [u8], pattern: u32) {
+    let bytes = pattern.to_be_bytes();
+    let unit = &bytes[(pattern.leading_zeros() as usize / 8).min(bytes.len() - 1)..];
+    let first = unit.len().min(buffer.len());
+    buffer[..first].copy_from_slice(&unit[..first]);
+    // Double what is filled: its length is always a whole number of units, so
+    // each copy continues the pattern in phase.
+    let mut filled = first;
+    while filled < buffer.len() {
+        let count = filled.min(buffer.len() - filled);
+        buffer.copy_within(..count, filled);
+        filled += count;
+    }
+}
+
+/// Write each block's number, at the same offset in every block, over the
+/// pattern, as upstream does in its first pass when its fake-drive check is
+/// on. Without it a drive that only has a fraction of the advertised space
+/// and wraps around would read back every block as it was written.
+fn stamp_block_numbers(buffer: &mut [u8], device_offset: u64, stamp_offset: usize) {
+    let first = device_offset / BAD_BLOCK_BLOCK as u64;
+    for (index, block) in buffer.chunks_mut(BAD_BLOCK_BLOCK).enumerate() {
+        if let Some(slot) = block.get_mut(stamp_offset..stamp_offset + BLOCK_STAMP) {
+            slot.copy_from_slice(&(first + index as u64).to_le_bytes());
+        }
+    }
+}
+
+/// Where in each block the numbers go: random, so a fake drive cannot be
+/// built to keep them.
+fn random_stamp_offset() -> usize {
+    use std::hash::{BuildHasher, Hasher};
+    let random = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    (random % (BAD_BLOCK_BLOCK - BLOCK_STAMP + 1) as u64) as usize
+}
+
+/// What a bad-block run found, in 512-byte sectors and upstream's blocks.
+#[derive(Default)]
+struct BadBlockTally {
+    sectors: u64,
+    blocks: std::collections::BTreeSet<u64>,
+}
+
+impl BadBlockTally {
+    /// Compare one chunk read from `offset` with what was written.
+    fn compare(&mut self, offset: u64, expected: &[u8], actual: &[u8]) {
+        for (index, (want, got)) in expected.chunks(512).zip(actual.chunks(512)).enumerate() {
+            if want != got {
+                self.fail(offset + index as u64 * 512, 512);
+            }
+        }
+    }
+
+    /// Count `length` bytes at `offset` as unreadable or unwritable.
+    fn fail(&mut self, offset: u64, length: u64) {
+        let (first, last) = (
+            offset / BAD_BLOCK_BLOCK as u64,
+            (offset + length - 1) / BAD_BLOCK_BLOCK as u64,
+        );
+        self.sectors += length.div_ceil(512);
+        self.blocks.extend(first..=last);
+    }
+
+    fn too_many(&self) -> bool {
+        self.blocks.len() >= BAD_BLOCK_LIMIT
+    }
+}
+
+/// Upstream's `BadBlocks`: for each pattern of the chosen passes, write it
+/// over the first `size` bytes, flush, then read it back and compare. The
+/// first pass also stamps every block with its number, so a drive that wraps
+/// around is caught. Bad sectors are counted in 512-byte units, a failed
+/// read counts every unit of its chunk as bad, a failed write ends the test,
+/// and the test stops early at upstream's threshold of 256 bad 512 KiB blocks.
+///
+/// A device that passes has its first and last MiB zeroed again, as upstream
+/// does before it repartitions, so the pattern left behind cannot be read as
+/// a partition table.
 pub(crate) fn test_bad_blocks(
+    passes: BadBlockPasses,
     size: u64,
     written: &mut [u8],
     read: &mut [u8],
@@ -208,48 +293,88 @@ pub(crate) fn test_bad_blocks(
     report: &mut Reporter<'_>,
 ) -> Result<(), HelperError> {
     let chunk = BAD_BLOCK_CHUNK as u64;
+    let patterns = passes.patterns();
+    let stamp_offset = random_stamp_offset();
     report.stage(ProgressStage::TestingMedia, "Checking for bad blocks");
-    let mut meter = Meter::new(size * 2 * BAD_BLOCK_PATTERNS.len() as u64);
+    report.log(format!("Bad-block test: {}", passes.label()));
+    let mut meter = Meter::new(size * 2 * patterns.len() as u64);
     let mut done = 0u64;
-    let mut bad = 0u64;
-    for pattern in BAD_BLOCK_PATTERNS {
-        written.fill(pattern);
-        let label = format!("Bad-block test: writing 0x{pattern:02x}");
+    let mut tally = BadBlockTally::default();
+    for (index, &pattern) in patterns.iter().enumerate() {
+        let (number, stamped) = (index + 1, index == 0);
+        let pass = format!("pass {number} of {}", patterns.len());
+        report.log(format!("Bad-block test: {pass}, pattern 0x{pattern:02X}"));
+        fill_pattern(written, pattern);
         let mut offset = 0;
         while offset < size {
             check_cancel(cancel)?;
             let length = chunk.min(size - offset) as usize;
+            if stamped {
+                stamp_block_numbers(&mut written[..length], offset, stamp_offset);
+            }
             (disk.write_at)(offset, &written[..length])?;
             offset += length as u64;
             done += length as u64;
+            let label = format!(
+                "Bad-block test: {pass}, writing 0x{pattern:02X}{}",
+                found(&tally)
+            );
             report.bytes(ProgressStage::TestingMedia, &mut meter, done, &label);
         }
         (disk.flush)()?;
-        let label = format!("Bad-block test: reading 0x{pattern:02x}");
         let mut offset = 0;
         while offset < size {
             check_cancel(cancel)?;
             let length = chunk.min(size - offset) as usize;
+            if stamped {
+                stamp_block_numbers(&mut written[..length], offset, stamp_offset);
+            }
             match (disk.read_at)(offset, &mut read[..length]) {
-                Ok(()) => {
-                    bad += read[..length]
-                        .chunks(512)
-                        .filter(|sector| sector.iter().any(|byte| *byte != pattern))
-                        .count() as u64
-                }
-                Err(_) => bad += length as u64 / 512,
+                Ok(()) => tally.compare(offset, &written[..length], &read[..length]),
+                Err(_) => tally.fail(offset, length as u64),
             }
             offset += length as u64;
             done += length as u64;
+            let label = format!(
+                "Bad-block test: {pass}, reading 0x{pattern:02X}{}",
+                found(&tally)
+            );
             report.bytes(ProgressStage::TestingMedia, &mut meter, done, &label);
+            stop_if_too_many(&tally)?;
         }
     }
-    if bad > 0 {
+    if tally.sectors > 0 {
         return Err(HelperError::Operation(format!(
-            "bad-block test found {bad} unreliable sectors; this device should not be used"
+            "bad-block test found {} unreliable sectors in {} blocks; this device should not be used",
+            tally.sectors,
+            tally.blocks.len()
         )));
     }
+    // The pattern of the last pass is still on the device.
+    let edge = size.min(MIB) as usize;
+    written[..edge].fill(0);
+    (disk.write_at)(0, &written[..edge])?;
+    (disk.write_at)(size - edge as u64, &written[..edge])?;
+    (disk.flush)()?;
     report.log("Bad-block test passed.");
+    Ok(())
+}
+
+fn found(tally: &BadBlockTally) -> String {
+    match tally.sectors {
+        0 => String::new(),
+        sectors => format!(", {sectors} bad sectors"),
+    }
+}
+
+fn stop_if_too_many(tally: &BadBlockTally) -> Result<(), HelperError> {
+    if tally.too_many() {
+        return Err(HelperError::Operation(format!(
+            "bad-block test found {} unreliable sectors in {BAD_BLOCK_LIMIT} blocks and was \
+             stopped; this device should not be used",
+            tally.sectors
+        )));
+    }
     Ok(())
 }
 
@@ -382,6 +507,7 @@ pub(crate) struct WindowsMediaPlan<'a> {
     pub(crate) layout: winmedia::Layout,
     iso: File,
     listing: isofs::IsoListing,
+    copy: winmedia::CopyPlan,
     customization: Option<((unattend::AnswerFile, u32), &'a WindowsCustomization)>,
 }
 
@@ -426,7 +552,7 @@ pub(crate) fn plan_windows_media<'a>(
         ));
     }
     let layout = winmedia::plan_layout(disk_size, sector, format.scheme, needs.uefi_ntfs)?;
-    winmedia::check_fits(&listing, format.filesystem, layout.data.size)?;
+    let copy = winmedia::plan_copy(&mut iso, &listing, format.filesystem, layout.data.size)?;
     let customization = match customization {
         Some(options) => Some((customization_plan(&mut iso, &listing, options)?, options)),
         None => None,
@@ -438,11 +564,23 @@ pub(crate) fn plan_windows_media<'a>(
         format.filesystem.as_str(),
         if needs.uefi_ntfs { " + UEFI:NTFS" } else { "" }
     ));
+    if let Some(split) = &copy.split {
+        report.log(format!(
+            "{} is too large for {}; it will be split into {}",
+            split.entry.path,
+            format.filesystem.as_str(),
+            (0..split.plan.part_count())
+                .map(|index| split.part_path(index))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     Ok(WindowsMediaPlan {
         needs,
         layout,
         iso,
         listing,
+        copy,
         customization,
     })
 }
@@ -456,18 +594,19 @@ pub(crate) fn copy_windows_files(
     cancel: &CancellationToken,
     report: &mut Reporter<'_>,
 ) -> Result<Vec<CopiedFile>, HelperError> {
-    let total = plan.listing.total_file_bytes();
-    let mut meter = Meter::new(total);
+    let mut meter = Meter::new(plan.copy.total_bytes);
     let mut copies = {
-        let mut on_progress = |done: u64, path: &str| {
-            report.bytes(
-                ProgressStage::ExtractingFiles,
-                &mut meter,
-                done,
-                &format!("Copying {path}"),
-            )
+        let mut on_progress = |done: u64, detail: &str| {
+            report.bytes(ProgressStage::ExtractingFiles, &mut meter, done, detail)
         };
-        winmedia::copy_listing(&mut plan.iso, &plan.listing, root, cancel, &mut on_progress)?
+        winmedia::copy_listing(
+            &mut plan.iso,
+            &plan.listing,
+            &plan.copy,
+            root,
+            cancel,
+            &mut on_progress,
+        )?
     };
     if let Some(((answer, build), options)) = &plan.customization {
         report.stage(
@@ -487,6 +626,25 @@ pub(crate) fn copy_windows_files(
         )?;
     }
     Ok(copies)
+}
+
+/// Add the extended label files to the volume mounted at `root`: upstream's
+/// "Create extended label and icon files". Like upstream, a failure to write
+/// them only reaches the log (`SetAutorun` warns that a security product may
+/// be blocking `autorun.inf`); the media itself is complete without them.
+pub(crate) fn add_extended_label(
+    root: &Path,
+    label: &str,
+    copies: &mut Vec<CopiedFile>,
+    report: &mut Reporter<'_>,
+) {
+    let result = winmedia::add_autorun_files(root, label, copies, &mut |line| report.log(line));
+    if let Err(error) = result {
+        report.log(format!(
+            "Could not create the extended label files: {error}. Security software can block \
+             autorun.inf."
+        ));
+    }
 }
 
 /// Read the copied files back from the volume, now mounted at `read_root`,
@@ -518,10 +676,12 @@ mod tests {
     use super::*;
 
     /// An in-memory device; `broken` is a byte range whose content never
-    /// reads back as written.
+    /// reads back as written, and `wrap` makes it a fake that only has that
+    /// many bytes behind the capacity it claims.
     struct Memory {
         bytes: RefCell<Vec<u8>>,
         broken: Option<std::ops::Range<usize>>,
+        wrap: Option<usize>,
     }
 
     impl Memory {
@@ -529,33 +689,259 @@ mod tests {
             Self {
                 bytes: RefCell::new(vec![0x11; size]),
                 broken: None,
+                wrap: None,
             }
         }
 
         fn write(&self, offset: u64, data: &[u8]) -> Result<(), HelperError> {
-            let start = offset as usize;
-            self.bytes.borrow_mut()[start..start + data.len()].copy_from_slice(data);
+            let mut bytes = self.bytes.borrow_mut();
+            let mut done = 0;
+            while done < data.len() {
+                let (at, room) = self.segment(offset as usize + done, bytes.len());
+                let count = room.min(data.len() - done);
+                bytes[at..at + count].copy_from_slice(&data[done..done + count]);
+                done += count;
+            }
             Ok(())
         }
 
         fn read(&self, offset: u64, buffer: &mut [u8]) -> Result<(), HelperError> {
             let start = offset as usize;
             let bytes = self.bytes.borrow();
-            let end = start + buffer.len();
-            if end > bytes.len() {
+            // A wrapping fake claims the size its caller tests, not its storage.
+            if self.wrap.is_none() && start + buffer.len() > bytes.len() {
                 return Err(HelperError::Operation("short read".into()));
             }
-            buffer.copy_from_slice(&bytes[start..end]);
+            let mut done = 0;
+            while done < buffer.len() {
+                let (at, room) = self.segment(start + done, bytes.len());
+                let count = room.min(buffer.len() - done);
+                buffer[done..done + count].copy_from_slice(&bytes[at..at + count]);
+                done += count;
+            }
             if let Some(broken) = &self.broken {
+                let end = start + buffer.len();
                 for index in broken.clone().filter(|index| (start..end).contains(index)) {
                     buffer[index - start] ^= 0xff;
                 }
             }
             Ok(())
         }
+
+        /// Where `offset` lands in storage, and how many bytes follow it
+        /// before storage ends or wraps.
+        fn segment(&self, offset: usize, stored: usize) -> (usize, usize) {
+            let limit = self.wrap.unwrap_or(stored);
+            let at = offset % limit;
+            (at, limit - at)
+        }
     }
 
-    fn bad_blocks(device: &Memory, cancel: &CancellationToken) -> Result<(), HelperError> {
+    /// What one bad-block run did.
+    struct Run {
+        result: Result<(), HelperError>,
+        /// The device as it stood at each flush: after every write pass,
+        /// then once more after the zeroed edges.
+        flushed: Vec<Vec<u8>>,
+        events: Vec<HelperEvent>,
+    }
+
+    fn run_bad_blocks(
+        passes: BadBlockPasses,
+        device: &Memory,
+        size: u64,
+        cancel: &CancellationToken,
+    ) -> Run {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collected = std::sync::Arc::clone(&events);
+        let mut sink: EventSink =
+            Box::new(move |event| collected.lock().expect("events").push(event));
+        let mut report = Reporter {
+            job_id: JobId::new(1),
+            sink: &mut sink,
+            step: 0,
+            total: 1,
+        };
+        let flushed = RefCell::new(Vec::new());
+        let result = test_bad_blocks(
+            passes,
+            size,
+            &mut vec![0u8; BAD_BLOCK_CHUNK],
+            &mut vec![0u8; BAD_BLOCK_CHUNK],
+            RawDisk {
+                write_at: &mut |offset, bytes| device.write(offset, bytes),
+                read_at: &mut |offset, buffer| device.read(offset, buffer),
+                flush: &mut || {
+                    flushed.borrow_mut().push(device.bytes.borrow().clone());
+                    Ok(())
+                },
+            },
+            cancel,
+            &mut report,
+        );
+        let events = events.lock().expect("events").clone();
+        Run {
+            result,
+            flushed: flushed.into_inner(),
+            events,
+        }
+    }
+
+    fn bad_blocks(passes: BadBlockPasses, device: &Memory) -> Run {
+        let size = device.bytes.borrow().len() as u64;
+        run_bad_blocks(passes, device, size, &CancellationToken::new())
+    }
+
+    /// The device content after a pass of `pattern`: chunk by chunk, as the
+    /// pattern buffer is refilled from its start for each chunk.
+    fn pattern_content(pattern: u32, size: usize) -> Vec<u8> {
+        let mut content = vec![0u8; size];
+        for chunk in content.chunks_mut(BAD_BLOCK_CHUNK) {
+            fill_pattern(chunk, pattern);
+        }
+        content
+    }
+
+    #[test]
+    fn patterns_repeat_like_upstream_pattern_fill() {
+        let fill = |pattern, length| {
+            let mut buffer = vec![0xeeu8; length];
+            fill_pattern(&mut buffer, pattern);
+            buffer
+        };
+        assert_eq!(fill(0x55, 4), [0x55; 4]);
+        assert_eq!(fill(0x00, 4), [0x00; 4]);
+        assert_eq!(fill(0xff, 2), [0xff; 2]);
+        // Big-endian bytes, repeated, ending wherever the buffer does.
+        assert_eq!(
+            fill(0x1c71c7, 8),
+            [0x1c, 0x71, 0xc7, 0x1c, 0x71, 0xc7, 0x1c, 0x71]
+        );
+        assert_eq!(
+            fill(0xe38e38, 7),
+            [0xe3, 0x8e, 0x38, 0xe3, 0x8e, 0x38, 0xe3]
+        );
+        assert_eq!(fill(0x0102_0304, 5), [1, 2, 3, 4, 1]);
+        assert!(fill(0x55, 0).is_empty());
+    }
+
+    #[test]
+    fn every_choice_writes_its_patterns_in_order_over_the_whole_device() {
+        // Not a multiple of the chunk, so the last write is a short one.
+        let size = BAD_BLOCK_CHUNK + 4096;
+        for passes in BadBlockPasses::ALL {
+            let device = Memory::new(size);
+            let run = bad_blocks(passes, &device);
+            run.result.expect("healthy device");
+            let patterns = passes.patterns();
+            assert_eq!(run.flushed.len(), patterns.len() + 1, "{passes:?}");
+            for (index, pattern) in patterns.iter().enumerate() {
+                let expected = pattern_content(*pattern, size);
+                let found = if run.flushed[index] == expected {
+                    0
+                } else {
+                    run.flushed[index]
+                        .iter()
+                        .zip(&expected)
+                        .filter(|(got, want)| got != want)
+                        .count()
+                };
+                if index == 0 {
+                    // Only the first pass carries the block numbers.
+                    assert!(found <= (size / BAD_BLOCK_BLOCK + 1) * BLOCK_STAMP);
+                } else {
+                    assert_eq!(found, 0, "{passes:?} pass {}", index + 1);
+                }
+            }
+            // The last pattern is left in place, apart from zeroed edges (and
+            // the block numbers, when the only pass was the stamped one).
+            let last = pattern_content(*patterns.last().expect("pattern"), size);
+            let device = device.bytes.borrow();
+            assert!(device[..MIB as usize].iter().all(|byte| *byte == 0));
+            assert!(device[size - MIB as usize..].iter().all(|byte| *byte == 0));
+            let end = size - MIB as usize;
+            let changed = device[MIB as usize..end]
+                .iter()
+                .zip(&last[MIB as usize..end])
+                .filter(|(got, want)| got != want)
+                .count();
+            if patterns.len() == 1 {
+                assert!(changed <= size / BAD_BLOCK_BLOCK * BLOCK_STAMP);
+            } else {
+                assert_eq!(changed, 0, "{passes:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_pass_stamps_each_block_with_its_number() {
+        let size = BAD_BLOCK_CHUNK + 4096;
+        let device = Memory::new(size);
+        let run = bad_blocks(BadBlockPasses::Two, &device);
+        run.result.expect("healthy device");
+        let expected = pattern_content(0x55, size);
+        let first = &run.flushed[0];
+        let differing = |block: usize| -> Vec<usize> {
+            let start = block * BAD_BLOCK_BLOCK;
+            (start..(start + BAD_BLOCK_BLOCK).min(size))
+                .filter(|at| first[*at] != expected[*at])
+                .map(|at| at - start)
+                .collect()
+        };
+        // The same eight-byte slot in every whole block, holding its number.
+        // (Block numbers are small, so no byte of the slot equals the 0x55
+        // pattern and the slot is exactly where the content differs.)
+        let slot = differing(0);
+        assert_eq!(slot.len(), BLOCK_STAMP, "{slot:?}");
+        for block in 0..size / BAD_BLOCK_BLOCK {
+            assert_eq!(differing(block), slot);
+            let start = block * BAD_BLOCK_BLOCK + slot[0];
+            let number = u64::from_le_bytes(first[start..start + 8].try_into().expect("slot"));
+            assert_eq!(number, block as u64);
+        }
+        // The second pass writes the bare pattern again.
+        assert_eq!(run.flushed[1][..], pattern_content(0xaa, size)[..]);
+    }
+
+    #[test]
+    fn a_drive_that_wraps_around_is_caught_by_the_block_numbers() {
+        // Claims 8 MiB, stores 2: a constant pattern would read back fine.
+        let mut device = Memory::new(2 * MIB as usize);
+        device.wrap = Some(2 * MIB as usize);
+        let run = run_bad_blocks(
+            BadBlockPasses::One,
+            &device,
+            8 * MIB,
+            &CancellationToken::new(),
+        );
+        let error = run.result.expect_err("fake capacity");
+        assert!(error.to_string().contains("unreliable sectors"), "{error}");
+    }
+
+    #[test]
+    fn bad_block_test_counts_unreliable_sectors_in_every_pass() {
+        for (passes, expected) in [
+            (BadBlockPasses::One, 2),
+            (BadBlockPasses::Two, 4),
+            (BadBlockPasses::FourTlc, 8),
+        ] {
+            let mut device = Memory::new(BAD_BLOCK_CHUNK + 4096);
+            // Three bytes in two different 512-byte sectors.
+            device.broken = Some(1022..1025);
+            let error = bad_blocks(passes, &device).result.expect_err("bad media");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("found {expected} unreliable sectors")),
+                "{passes:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn bad_block_test_stops_after_upstreams_threshold_of_bad_blocks() {
+        // 4 GiB that never reads back: eight blocks fail per chunk.
+        let reads = RefCell::new(0u64);
         let mut sink: EventSink = Box::new(|_| {});
         let mut report = Reporter {
             job_id: JobId::new(1),
@@ -563,39 +949,81 @@ mod tests {
             step: 0,
             total: 1,
         };
-        let size = device.bytes.borrow().len() as u64;
-        test_bad_blocks(
-            size,
+        let error = test_bad_blocks(
+            BadBlockPasses::FourSlc,
+            4096 * MIB,
             &mut vec![0u8; BAD_BLOCK_CHUNK],
             &mut vec![0u8; BAD_BLOCK_CHUNK],
             RawDisk {
-                write_at: &mut |offset, bytes| device.write(offset, bytes),
-                read_at: &mut |offset, buffer| device.read(offset, buffer),
+                write_at: &mut |_, _| Ok(()),
+                read_at: &mut |_, _| {
+                    *reads.borrow_mut() += 1;
+                    Err(HelperError::Operation("unreadable".into()))
+                },
                 flush: &mut || Ok(()),
             },
-            cancel,
+            &CancellationToken::new(),
             &mut report,
         )
+        .expect_err("a dead device");
+        assert!(error.to_string().contains("was stopped"), "{error}");
+        assert_eq!(
+            *reads.borrow(),
+            (BAD_BLOCK_LIMIT * BAD_BLOCK_BLOCK / BAD_BLOCK_CHUNK) as u64
+        );
     }
 
     #[test]
-    fn bad_block_test_covers_the_whole_device_and_ends_on_zeros() {
-        // Not a multiple of the chunk, so the last write is a short one.
-        let device = Memory::new(BAD_BLOCK_CHUNK + 4096);
-        bad_blocks(&device, &CancellationToken::new()).expect("healthy device");
-        assert!(device.bytes.borrow().iter().all(|byte| *byte == 0));
-    }
-
-    #[test]
-    fn bad_block_test_counts_unreliable_sectors() {
-        let mut device = Memory::new(BAD_BLOCK_CHUNK + 4096);
-        // Three bytes in two different 512-byte sectors.
-        device.broken = Some(1022..1025);
-        let error = bad_blocks(&device, &CancellationToken::new()).expect_err("bad media");
-        // Two sectors, seen once for each of the four patterns.
+    fn progress_names_each_pass_and_reaches_the_end() {
+        let size = BAD_BLOCK_CHUNK + 4096;
+        let device = Memory::new(size);
+        let run = bad_blocks(BadBlockPasses::FourMlc, &device);
+        run.result.expect("healthy device");
+        let details: Vec<(u64, u64, String)> = run
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                HelperEvent::Progress {
+                    stage: ProgressStage::TestingMedia,
+                    unit: ProgressUnit::Bytes,
+                    completed,
+                    total: Some(total),
+                    detail: Some(detail),
+                    ..
+                } => Some((*completed, *total, detail.clone())),
+                _ => None,
+            })
+            .collect();
+        let total = size as u64 * 2 * 4;
+        assert!(details.iter().all(|(_, of, _)| *of == total));
+        assert!(details.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+        assert_eq!(details.last().expect("progress").0, total);
+        // Updates are rate limited, so a test this fast sees the first and
+        // the last; the log has every pass.
         assert!(
-            error.to_string().contains("found 8 unreliable sectors"),
-            "{error}"
+            details[0].2.contains("pass 1 of 4, writing 0x00"),
+            "{details:?}"
+        );
+        let last = details.last().expect("progress");
+        assert!(last.2.contains("pass 4 of 4, reading 0xCC"), "{details:?}");
+        let logged: Vec<String> = run
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                HelperEvent::Log { line, .. } => Some(line.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            logged,
+            [
+                "Bad-block test: 4 passes for MLC NAND",
+                "Bad-block test: pass 1 of 4, pattern 0x00",
+                "Bad-block test: pass 2 of 4, pattern 0xFF",
+                "Bad-block test: pass 3 of 4, pattern 0x33",
+                "Bad-block test: pass 4 of 4, pattern 0xCC",
+                "Bad-block test passed.",
+            ]
         );
     }
 
@@ -604,11 +1032,46 @@ mod tests {
         let device = Memory::new(8192);
         let cancel = CancellationToken::new();
         cancel.request();
-        assert!(matches!(
-            bad_blocks(&device, &cancel),
-            Err(HelperError::Cancelled)
-        ));
+        let run = run_bad_blocks(BadBlockPasses::FourSlc, &device, 8192, &cancel);
+        assert!(matches!(run.result, Err(HelperError::Cancelled)));
         assert!(device.bytes.borrow().iter().all(|byte| *byte == 0x11));
+    }
+
+    #[test]
+    fn bad_block_test_stops_in_the_middle_of_a_later_pass() {
+        let size = 2 * BAD_BLOCK_CHUNK;
+        let device = Memory::new(size);
+        let cancel = CancellationToken::new();
+        let writes = RefCell::new(0u32);
+        let mut sink: EventSink = Box::new(|_| {});
+        let mut report = Reporter {
+            job_id: JobId::new(1),
+            sink: &mut sink,
+            step: 0,
+            total: 1,
+        };
+        let result = test_bad_blocks(
+            BadBlockPasses::Two,
+            size as u64,
+            &mut vec![0u8; BAD_BLOCK_CHUNK],
+            &mut vec![0u8; BAD_BLOCK_CHUNK],
+            RawDisk {
+                write_at: &mut |offset, bytes| {
+                    // Two chunks per pass: this is the first chunk of pass 2.
+                    *writes.borrow_mut() += 1;
+                    if *writes.borrow() == 3 {
+                        cancel.request();
+                    }
+                    device.write(offset, bytes)
+                },
+                read_at: &mut |offset, buffer| device.read(offset, buffer),
+                flush: &mut || Ok(()),
+            },
+            &cancel,
+            &mut report,
+        );
+        assert!(matches!(result, Err(HelperError::Cancelled)));
+        assert_eq!(*writes.borrow(), 3);
     }
 
     fn verify(

@@ -16,7 +16,7 @@ Rufust is an **independent, community-built Linux and Windows port inspired by R
 
 Rufust is a native implementation for Linux and Windows 10/11, written in Rust; it is not a rebuild of the upstream Windows executable. On both systems it creates:
 
-- Windows 10/11 installer drives from Windows ISOs. Files over 4 GB are supported through NTFS and the Secure Boot signed UEFI:NTFS loader, with BIOS boot records on MBR.
+- Windows 10/11 installer drives from Windows ISOs. Files over 4 GB are supported through NTFS and the Secure Boot signed UEFI:NTFS loader, or on FAT32 by splitting `install.wim` into `.swm` parts as upstream does, with BIOS boot records on MBR.
 - Bootable drives from ISOHybrid Linux ISOs, raw and compressed disk images, and VHD/VHDX.
 - Formatted drives in FAT, FAT32, exFAT, NTFS, UDF, or ext2/3/4, with optional verification and bad-block checks.
 

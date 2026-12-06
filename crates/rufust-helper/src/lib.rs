@@ -30,7 +30,7 @@ use std::io::{Read, Seek, SeekFrom};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 #[cfg(target_os = "linux")]
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 #[cfg(target_os = "linux")]
@@ -57,6 +57,7 @@ pub const HELPER_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(target_os = "linux")]
 const DECODER_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
+mod autorun;
 mod engine;
 #[cfg(any(windows, test))]
 mod fat32;
@@ -164,6 +165,7 @@ pub mod tools {
     pub const MKUDFFS: &[&str] = &["/usr/sbin/mkudffs", "/usr/bin/mkudffs", "/sbin/mkudffs"];
     pub const BLOCKDEV: &[&str] = &["/usr/sbin/blockdev", "/usr/bin/blockdev", "/sbin/blockdev"];
     pub const UDEVADM: &[&str] = &["/usr/bin/udevadm", "/usr/sbin/udevadm", "/sbin/udevadm"];
+    pub const MOUNT: &[&str] = &["/usr/bin/mount", "/usr/sbin/mount", "/bin/mount"];
     pub const UMOUNT: &[&str] = &["/usr/bin/umount", "/usr/sbin/umount", "/bin/umount"];
     pub const SWAPOFF: &[&str] = &["/usr/sbin/swapoff", "/usr/bin/swapoff", "/sbin/swapoff"];
     pub const BADBLOCKS: &[&str] = &[
@@ -569,6 +571,10 @@ pub fn validate_request(request: &HelperRequest) -> Result<(), HelperError> {
         }
         HelperOperation::FormatMedia { format, .. } => {
             tool_for_filesystem(format.filesystem)?;
+            if format.extended_label.is_some() {
+                find_tool(tools::MOUNT)?;
+                find_tool(tools::UMOUNT)?;
+            }
         }
         HelperOperation::CaptureImage { kind, .. } => {
             if *kind == rufust_core::plan::ImageSourceKind::Ffu {
@@ -1012,7 +1018,7 @@ pub fn execute(
             bad_blocks,
             ..
         } => {
-            if *bad_blocks {
+            if let Some(passes) = bad_blocks {
                 emit(
                     &mut sink,
                     progress(
@@ -1024,7 +1030,9 @@ pub fn execute(
                     ),
                 );
                 if !options.dry_run {
-                    run_badblocks(target_node, &options.cancel)?;
+                    run_badblocks(target_node, *passes, &options.cancel, &mut |pass| {
+                        emit_badblocks_pass(&mut sink, request.job_id, step, stages_total, pass)
+                    })?;
                 }
             }
             step += 1;
@@ -1140,8 +1148,10 @@ pub fn execute(
                     engine::require_dos_sectors(identity.logical_sector_size)?;
                 }
             }
-            if *bad_blocks && !options.dry_run {
-                run_badblocks(target_node, &options.cancel)?;
+            if let Some(passes) = bad_blocks.filter(|_| !options.dry_run) {
+                run_badblocks(target_node, passes, &options.cancel, &mut |pass| {
+                    emit_badblocks_pass(&mut sink, request.job_id, step, stages_total, pass)
+                })?;
             }
             let mut format_context = PartitionFormatContext {
                 job_id: request.job_id,
@@ -1277,8 +1287,103 @@ fn run_partition_format(
             wait_for_first_partition(target_node, context.cancel)?
         };
         format_partition(&part, format, context.cancel)?;
+        if let Some(label) = &format.extended_label {
+            let (job_id, sink) = (context.job_id, &mut *context.sink);
+            add_label_files(
+                &part,
+                format.filesystem,
+                label,
+                context.cancel,
+                &mut |line| emit(sink, HelperEvent::Log { job_id, line }),
+            )?;
+        }
     }
     Ok(())
+}
+
+/// Kernel and FUSE file system types to try, in order, to mount a volume we
+/// formatted. Only the ones that carry an `autorun.inf` for Windows.
+#[cfg(target_os = "linux")]
+fn mount_types(filesystem: FileSystem) -> &'static [&'static str] {
+    match filesystem {
+        FileSystem::Fat | FileSystem::Fat32 => &["vfat"],
+        FileSystem::ExFat => &["exfat"],
+        FileSystem::Ntfs => &["ntfs-3g", "ntfs3"],
+        FileSystem::Udf => &["udf"],
+        FileSystem::Ext2 | FileSystem::Ext3 | FileSystem::Ext4 | FileSystem::Refs => &[],
+    }
+}
+
+/// The fallback path's counterpart of the udisks2 engine's mount: root
+/// mounts the volume it just formatted at a private directory, adds the
+/// extended label files, and unmounts it. Nothing is mounted for longer than
+/// that, with `nosuid,nodev,noexec`, and a volume that will not mount or take
+/// the files is only logged, as upstream does. A volume that will not
+/// unmount is an error.
+#[cfg(target_os = "linux")]
+fn add_label_files(
+    part: &Path,
+    filesystem: FileSystem,
+    label: &str,
+    cancel: &CancellationToken,
+    log: &mut dyn FnMut(String),
+) -> Result<(), HelperError> {
+    let mount = find_tool(tools::MOUNT)?;
+    let umount = find_tool(tools::UMOUNT)?;
+    // /run is root's: a fresh directory there cannot be a planted link.
+    let directory = PathBuf::from(format!("/run/rufust-helper-{}", std::process::id()));
+    std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
+    let mounted = mount_types(filesystem).iter().find_map(|kind| {
+        let mut command = Command::new(mount);
+        command
+            .args(["-t", kind, "-o", "nosuid,nodev,noexec"])
+            .arg(part)
+            .arg(&directory)
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+        match run_command(&mut command, cancel, "mount") {
+            Ok(status) if status.success() => Some(Ok(())),
+            Err(HelperError::Cancelled) => Some(Err(HelperError::Cancelled)),
+            _ => None,
+        }
+    });
+    let result = match mounted {
+        Some(Ok(())) => {
+            let written =
+                windows_media::add_autorun_files(&directory, label, &mut Vec::new(), log).map(drop);
+            let synced = File::open(&directory).and_then(|root| {
+                // SAFETY: syncfs only reads the live descriptor of `root`.
+                match unsafe { libc::syncfs(root.as_raw_fd()) } {
+                    0 => Ok(()),
+                    _ => Err(io::Error::last_os_error()),
+                }
+            });
+            let mut command = Command::new(umount);
+            command.arg(&directory).env_clear();
+            let unmounted = run_command(&mut command, cancel, "unmount").and_then(|status| {
+                status.success().then_some(()).ok_or_else(|| {
+                    HelperError::Operation(format!("could not unmount {}", directory.display()))
+                })
+            });
+            if let Err(error) = written {
+                log(format!(
+                    "Could not create the extended label files: {error}. Security software can \
+                     block autorun.inf."
+                ));
+            }
+            synced.map_err(HelperError::from).and(unmounted)
+        }
+        Some(Err(error)) => Err(error),
+        None => {
+            log(format!(
+                "Could not mount the new {} volume for the extended label files.",
+                filesystem.as_str()
+            ));
+            Ok(())
+        }
+    };
+    let _ = std::fs::remove_dir(&directory);
+    result
 }
 
 #[cfg(target_os = "linux")]
@@ -1945,16 +2050,80 @@ fn flush_device(node: &Path, cancel: &CancellationToken) -> Result<(), HelperErr
     Ok(())
 }
 
+/// One pass of the bad-block test, as `run_badblocks` reports it starting.
 #[cfg(target_os = "linux")]
-fn run_badblocks(node: &Path, cancel: &CancellationToken) -> Result<(), HelperError> {
+struct BadBlocksPass {
+    number: usize,
+    of: usize,
+    pattern: u32,
+}
+
+#[cfg(target_os = "linux")]
+fn emit_badblocks_pass(
+    sink: &mut EventSink,
+    job_id: JobId,
+    step: u64,
+    stages_total: u64,
+    pass: BadBlocksPass,
+) {
+    emit(
+        sink,
+        progress(
+            job_id,
+            ProgressStage::TestingMedia,
+            step,
+            Some(stages_total),
+            Some(format!(
+                "bad-blocks check: pass {} of {}, pattern 0x{:02X}",
+                pass.number, pass.of, pass.pattern
+            )),
+        ),
+    );
+}
+
+/// The arguments of one pass: `badblocks -w` writes the pattern over the
+/// whole device and reads it back. The pattern is spelled the way upstream
+/// and `badblocks` fill their buffers: a number whose big-endian bytes repeat.
+#[cfg(target_os = "linux")]
+fn badblocks_arguments(node: &Path, pattern: u32) -> Vec<std::ffi::OsString> {
+    vec![
+        "-w".into(),
+        "-s".into(),
+        "-t".into(),
+        format!("0x{pattern:x}").into(),
+        node.into(),
+    ]
+}
+
+/// Upstream's bad-block test through e2fsprogs `badblocks`, run once for
+/// each pattern of the chosen passes so that progress is reported, and
+/// cancellation honored, at every pass as well as inside one. `badblocks`
+/// has no block-number stamps, so unlike the udisks2 and Windows engines this
+/// fallback does not catch a drive that wraps around.
+#[cfg(target_os = "linux")]
+fn run_badblocks(
+    node: &Path,
+    passes: rufust_core::plan::BadBlockPasses,
+    cancel: &CancellationToken,
+    on_pass: &mut dyn FnMut(BadBlocksPass),
+) -> Result<(), HelperError> {
     let badblocks = find_tool(tools::BADBLOCKS)?;
-    let mut command = Command::new(badblocks);
-    command.args(["-w", "-s"]).arg(node).env_clear();
-    let status = run_command(&mut command, cancel, "badblocks")?;
-    if !status.success() {
-        return Err(HelperError::Operation(
-            "bad-block test found errors or was interrupted".into(),
-        ));
+    let patterns = passes.patterns();
+    for (index, &pattern) in patterns.iter().enumerate() {
+        check_cancel(cancel)?;
+        on_pass(BadBlocksPass {
+            number: index + 1,
+            of: patterns.len(),
+            pattern,
+        });
+        let mut command = Command::new(badblocks);
+        command.args(badblocks_arguments(node, pattern)).env_clear();
+        let status = run_command(&mut command, cancel, "badblocks")?;
+        if !status.success() {
+            return Err(HelperError::Operation(
+                "bad-block test found errors or was interrupted".into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -2010,8 +2179,9 @@ pub fn sample_dry_request(target_node: PathBuf) -> HelperRequest {
                 cluster_size: None,
                 persistence_bytes: 0,
                 quick_format: true,
+                extended_label: None,
             },
-            bad_blocks: false,
+            bad_blocks: None,
             freedos: None,
         },
         action_name: "Format device".into(),
@@ -2115,8 +2285,9 @@ mod tests {
                     cluster_size: None,
                     persistence_bytes: 0,
                     quick_format: true,
+                    extended_label: None,
                 },
-                bad_blocks: false,
+                bad_blocks: None,
                 freedos: None,
             },
             action_name: "Format device".into(),
@@ -2436,6 +2607,158 @@ mod tests {
         assert_eq!(HELPER_VERSION, env!("CARGO_PKG_VERSION"));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn badblocks_runs_once_per_pattern_with_that_pattern() {
+        use rufust_core::plan::BadBlockPasses;
+        let node = Path::new("/dev/sdz");
+        let run = |passes: BadBlockPasses| -> Vec<Vec<String>> {
+            passes
+                .patterns()
+                .iter()
+                .map(|pattern| {
+                    badblocks_arguments(node, *pattern)
+                        .into_iter()
+                        .map(|argument| argument.to_string_lossy().into_owned())
+                        .collect()
+                })
+                .collect()
+        };
+        assert_eq!(
+            run(BadBlockPasses::One),
+            [["-w", "-s", "-t", "0x55", "/dev/sdz"]]
+        );
+        assert_eq!(
+            run(BadBlockPasses::Two),
+            [
+                ["-w", "-s", "-t", "0x55", "/dev/sdz"],
+                ["-w", "-s", "-t", "0xaa", "/dev/sdz"]
+            ]
+        );
+        // Zero is spelled as a number too, which badblocks accepts.
+        assert_eq!(run(BadBlockPasses::FourTlc)[0][3], "0x0");
+        assert_eq!(run(BadBlockPasses::FourTlc)[2][3], "0x1c71c7");
+        assert_eq!(run(BadBlockPasses::FourTlc)[3][3], "0xe38e38");
+        // badblocks keeps at most four patterns, so a pass per run is as many
+        // as it would allow in one.
+        assert!(BadBlockPasses::ALL
+            .iter()
+            .all(|passes| passes.passes() <= 4));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_windows_readable_file_systems_can_get_label_files() {
+        assert_eq!(mount_types(FileSystem::Fat32), ["vfat"]);
+        assert_eq!(mount_types(FileSystem::ExFat), ["exfat"]);
+        assert_eq!(mount_types(FileSystem::Ntfs), ["ntfs-3g", "ntfs3"]);
+        assert_eq!(mount_types(FileSystem::Udf), ["udf"]);
+        assert!(mount_types(FileSystem::Ext4).is_empty());
+    }
+
+    /// The fallback path's mount, write, and unmount on a real file system:
+    /// a loop device formatted by the helper's own formatter. Run as root
+    /// (`sudo`, as CI does) with `losetup` and `mkfs.fat` installed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires root, losetup, and mkfs.fat"]
+    fn helper_path_adds_the_extended_label_files_on_a_loop_device() {
+        assert_eq!(unsafe { libc::geteuid() }, 0, "mounting needs root");
+        let losetup = ["/usr/sbin/losetup", "/usr/bin/losetup", "/sbin/losetup"]
+            .into_iter()
+            .find(|path| Path::new(path).is_file())
+            .expect("losetup");
+        let directory = std::env::temp_dir().join(format!("rufust-labels-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("scratch directory");
+        let backing = directory.join("volume.img");
+        std::fs::write(&backing, vec![0u8; 64 * 1024 * 1024]).expect("backing file");
+        let attached = Command::new(losetup)
+            .args(["--find", "--show", "--"])
+            .arg(&backing)
+            .output()
+            .expect("attach loop");
+        assert!(attached.status.success(), "losetup attach");
+        let node = String::from_utf8(attached.stdout)
+            .expect("loop name")
+            .trim()
+            .to_owned();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let typed = "Étiquette 日本語, longer than 11";
+            let spec = FormatSpec {
+                scheme: PartitionScheme::SuperFloppy,
+                boot_mode: BootMode::NonBootable,
+                filesystem: FileSystem::Fat32,
+                label: "ETIQUETTE".into(),
+                cluster_size: None,
+                persistence_bytes: 0,
+                quick_format: true,
+                extended_label: Some(typed.into()),
+            };
+            let cancel = CancellationToken::new();
+            format_partition(Path::new(&node), &spec, &cancel).expect("format");
+            let mut log = Vec::new();
+            add_label_files(
+                Path::new(&node),
+                FileSystem::Fat32,
+                typed,
+                &cancel,
+                &mut |line| log.push(line),
+            )
+            .expect("label files");
+            assert!(
+                log.iter()
+                    .any(|line| line.starts_with("Created autorun.inf")),
+                "{log:?}"
+            );
+
+            // Nothing stays mounted or behind in /run, and the files are on
+            // the volume itself.
+            assert!(!Path::new(&format!("/run/rufust-helper-{}", std::process::id())).exists());
+            let mountpoint = directory.join("check");
+            std::fs::create_dir_all(&mountpoint).expect("mount point");
+            let mounted = Command::new("/usr/bin/mount")
+                .args(["-t", "vfat", "-o", "ro"])
+                .arg(&node)
+                .arg(&mountpoint)
+                .status()
+                .expect("mount");
+            assert!(mounted.success(), "mount for the check");
+            let inf = std::fs::read(mountpoint.join("autorun.inf"));
+            let ico = std::fs::read(mountpoint.join("autorun.ico"));
+            let _ = Command::new("/usr/bin/umount").arg(&mountpoint).status();
+            assert_eq!(inf.expect("autorun.inf"), autorun::inf(typed));
+            assert_eq!(ico.expect("autorun.ico"), autorun::icon());
+        }));
+        let _ = Command::new(losetup)
+            .args(["--detach", "--", &node])
+            .status();
+        let _ = std::fs::remove_dir_all(&directory);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancelling_before_a_bad_block_pass_runs_nothing() {
+        let cancel = CancellationToken::new();
+        cancel.request();
+        let mut started = 0;
+        let result = run_badblocks(
+            Path::new("/dev/null"),
+            rufust_core::plan::BadBlockPasses::FourSlc,
+            &cancel,
+            &mut |_| started += 1,
+        );
+        // Without badblocks installed the tool lookup fails first; either way
+        // no pass starts once cancellation was requested.
+        assert!(matches!(
+            result,
+            Err(HelperError::Cancelled | HelperError::MissingTool(_))
+        ));
+        assert_eq!(started, 0);
+    }
+
     #[test]
     fn rejects_file_copy_mode_before_destructive_io() {
         let source_path =
@@ -2459,9 +2782,10 @@ mod tests {
                 cluster_size: None,
                 persistence_bytes: 0,
                 quick_format: true,
+                extended_label: None,
             },
             verification: VerificationLevel::FullReadback,
-            bad_blocks: false,
+            bad_blocks: None,
             install_bootloader: None,
             windows_customization: None,
         };
@@ -2490,9 +2814,10 @@ mod tests {
                 cluster_size: None,
                 persistence_bytes: 0,
                 quick_format: true,
+                extended_label: None,
             },
             verification: VerificationLevel::FullReadback,
-            bad_blocks: false,
+            bad_blocks: None,
             install_bootloader: None,
             windows_customization: None,
         };

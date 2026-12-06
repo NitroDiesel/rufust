@@ -78,6 +78,57 @@ pub fn copy_file(
     Ok(())
 }
 
+/// Fill `buf` from `offset` within a listed file; reading past its end is
+/// an error.
+pub fn read_exact_at(
+    file: &mut File,
+    entry: &IsoEntry,
+    offset: u64,
+    buf: &mut [u8],
+) -> io::Result<()> {
+    if entry.is_dir {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+    }
+    let end = offset
+        .checked_add(buf.len() as u64)
+        .filter(|end| *end <= entry.size)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("read past the end of {}", entry.path),
+            )
+        })?;
+    let mut extent_start = 0u64;
+    let mut filled = 0usize;
+    for extent in &entry.extents {
+        let extent_end = extent_start + extent.len;
+        let pos = offset + filled as u64;
+        if pos >= end {
+            break;
+        }
+        if pos < extent_end {
+            let take = (extent_end.min(end) - pos) as usize;
+            let part = &mut buf[filled..filled + take];
+            match extent.offset {
+                Some(base) => {
+                    file.seek(SeekFrom::Start(base + (pos - extent_start)))?;
+                    file.read_exact(part)?;
+                }
+                None => part.fill(0),
+            }
+            filled += take;
+        }
+        extent_start = extent_end;
+    }
+    if filled != buf.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("{} is shorter than its recorded size", entry.path),
+        ));
+    }
+    Ok(())
+}
+
 /// Read `len` bytes at `offset` within a listed file, or fewer at its end.
 pub fn read_range(
     file: &mut File,
