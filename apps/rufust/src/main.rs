@@ -925,14 +925,12 @@ fn refresh_devices_ui(ui: &AppWindow, state: &mut AppState) {
     apply_state_to_ui(ui, state);
 }
 
-/// Take the BIOS options from the controls. While they are disabled the
-/// controls show unchecked and the user's earlier choice is kept, as
-/// upstream does, so only an enabled control is read.
+/// Take "Add fixes for old BIOSes" from its control. While it is disabled the
+/// control shows unchecked and the user's earlier choice is kept, as upstream
+/// does, so only an enabled control is read.
 fn sync_bios_options(ui: &AppWindow, state: &mut AppState) {
-    if state.bios_options_available() {
+    if state.old_bios_fixes_available() {
         state.old_bios_fixes = ui.get_old_bios_fixes();
-        state.rufus_mbr = ui.get_rufus_mbr();
-        state.bios_id_label = ui.get_bios_id().to_string();
     }
 }
 
@@ -985,16 +983,8 @@ fn apply_state_to_ui(ui: &AppWindow, state: &AppState) {
     ui.set_status_line(state.status_line.clone().into());
     ui.set_log_text(state.log.join("\n").into());
     ui.set_capability_hint(state.capability_hint.clone().into());
-    let bios = state.bios_options_available();
-    ui.set_bios_options_enabled(bios);
-    ui.set_old_bios_fixes(bios && state.old_bios_fixes);
-    ui.set_rufus_mbr(bios && state.rufus_mbr);
-    ui.set_bios_id_choices(ModelRc::new(VecModel::from(
-        state::bios_id_choices()
-            .into_iter()
-            .map(SharedString::from)
-            .collect::<Vec<_>>(),
-    )));
-    ui.set_bios_id(state.bios_id_label.clone().into());
-    ui.set_bios_options_note(state.bios_options_note().into());
+    let fixes = state.old_bios_fixes_available();
+    ui.set_old_bios_fixes_enabled(fixes);
+    ui.set_old_bios_fixes(fixes && state.old_bios_fixes);
+    ui.set_old_bios_fixes_note(state.old_bios_fixes_note().into());
 }

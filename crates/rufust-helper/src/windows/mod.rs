@@ -964,17 +964,6 @@ fn write_windows_media(
         verify_windows_files(&copies, &root, &root, cancel, report)?;
     }
     disk::show_volume(&data, letter);
-    // The BIOS drive ID goes in last: upstream's `WriteMBR` sets the same byte,
-    // but a boot flag other than 0x00/0x80 is not a table every parser reads.
-    if let Some(id) = winmedia::final_bios_id(&format.bios) {
-        let mut first = AlignedBuffer::new(disk.sector as usize);
-        disk.read_at(0, first.as_mut_slice())?;
-        winmedia::apply_bios_id(&mut first.as_mut_slice()[..512], id)?;
-        disk.write_at(0, first.as_slice())?;
-        disk.flush()?;
-        disk.rescan();
-        report.log(format!("Set the BIOS drive ID to {:#04x}.", id.get()));
-    }
     Ok(())
 }
 

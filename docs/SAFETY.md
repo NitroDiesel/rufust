@@ -105,11 +105,9 @@ typed entries computed in `rufust-boot`, never taken from the request) to
 sector 0 of the selected disk through the same `OpenDevice` descriptor that
 the BIOS boot code uses, after the same identity checks, and then requires the
 kernel to report every partition at exactly the planned offset and size before
-anything is formatted. The Rufus MBR's BIOS drive ID is a validated number
-from `0x80` to `0x87` (rejected at decode time otherwise); a non-default ID is
-written as the very last step, after the files are verified and unmounted,
-because Linux does not read a partition table whose boot flag is neither 0x00
-nor 0x80.
+anything is formatted. The Rufus MBR is the same 440 bytes of boot code in every
+request (a bundled asset pinned by digest) with the first partition's boot flag
+set to 0x80; the request carries only the typed flag that disables it.
 
 ## Polkit policy
 

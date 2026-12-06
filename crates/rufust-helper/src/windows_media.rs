@@ -6,8 +6,8 @@
 //!   ESP: two ESPs break Windows Setup) named `UEFI:NTFS` with the
 //!   no-drive-letter attribute; on MBR it is type 0xEF.
 //! * FAT32 needs no extra partition; the firmware boots it directly.
-//! * BIOS targets get the Windows 7 MBR (or, when chosen, upstream's Rufus
-//!   MBR with a BIOS drive ID), an active data partition, and the ms-sys
+//! * BIOS targets get upstream's Rufus MBR (the Windows 7 MBR once the user
+//!   disables the Rufus MBR), an active data partition, and the ms-sys
 //!   NTFS/FAT32 boot records that load BOOTMGR.
 //! * "Add fixes for old BIOSes" moves the data partition to two tracks in and
 //!   adds a one-track type 0xEA partition at the end of the disk (see
@@ -18,7 +18,7 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use rufust_boot::bios::{self, Geometry};
-use rufust_core::plan::{BiosBootOptions, BiosDriveId, BootMode, FileSystem, PartitionScheme};
+use rufust_core::plan::{BiosBootOptions, BootMode, FileSystem, PartitionScheme};
 use rufust_core::progress::CancellationToken;
 use rufust_image::isofs::{self, IsoEntry, IsoListing};
 use sha2::{Digest, Sha256};
@@ -634,35 +634,24 @@ pub(crate) fn patch_mbr(sector: &mut [u8]) -> Result<(), HelperError> {
     Ok(())
 }
 
-/// Install the boot code the BIOS options ask for: upstream's Rufus MBR, or
-/// the Windows 7 MBR. The Rufus MBR goes in with BIOS ID `0x80`; a different
-/// ID is written by [`apply_bios_id`] once the volume checks are done, because
-/// a boot flag other than `0x00`/`0x80` makes some partition-table parsers
-/// reject the table. Returns the name for the log.
+/// Install the MBR boot code `WriteMBR` falls back to for Windows media
+/// (`windows_mbr:`): upstream's Rufus MBR, which `use_rufus_mbr` makes the
+/// default, or the Windows 7 MBR when the user disabled the Rufus MBR
+/// (`SETTING_DISABLE_RUFUS_MBR`). `needs_masquerading` is for WinPE 1.x media
+/// and is never true for the Windows installers built here, so the Rufus MBR
+/// goes in with BIOS ID `0x80`. Returns the name for the log.
 pub(crate) fn install_mbr(
     sector: &mut [u8],
     bios_options: &BiosBootOptions,
 ) -> Result<&'static str, HelperError> {
-    if bios_options.rufus_mbr.is_some() {
-        bios::install_rufus_mbr(sector, BiosDriveId::DEFAULT)
-            .map_err(|error| HelperError::Operation(error.to_string()))?;
-        Ok("Rufus MBR")
-    } else {
+    if bios_options.disable_rufus_mbr {
         patch_mbr(sector)?;
         Ok("Windows 7 MBR")
+    } else {
+        bios::install_rufus_mbr(sector, false)
+            .map_err(|error| HelperError::Operation(error.to_string()))?;
+        Ok("Rufus MBR")
     }
-}
-
-/// The BIOS drive ID to apply as the very last step, when it is not `0x80`.
-pub(crate) fn final_bios_id(bios_options: &BiosBootOptions) -> Option<BiosDriveId> {
-    bios_options
-        .rufus_mbr
-        .filter(|id| *id != BiosDriveId::DEFAULT)
-}
-
-/// Write the BIOS drive ID into sector 0, which already holds the Rufus MBR.
-pub(crate) fn apply_bios_id(sector: &mut [u8], id: BiosDriveId) -> Result<(), HelperError> {
-    bios::set_bios_id(sector, id).map_err(|error| HelperError::Operation(error.to_string()))
 }
 
 fn put(area: &mut [u8], at: usize, bytes: &[u8]) {
@@ -1138,42 +1127,45 @@ mod tests {
     }
 
     #[test]
-    fn the_chosen_mbr_goes_in_and_the_id_goes_in_last() {
-        // No Rufus MBR chosen: the Windows 7 MBR, as before this option.
+    fn the_rufus_mbr_is_the_default_and_the_windows_7_mbr_its_opt_out() {
+        // `use_rufus_mbr = TRUE`: no setting means the Rufus MBR.
         let mut sector = mbr_sector();
         let table = sector[0x1b8..0x1fe].to_vec();
-        let name = install_mbr(&mut sector, &BiosBootOptions::default()).expect("Windows 7 MBR");
-        assert_eq!(name, "Windows 7 MBR");
+        assert_eq!(
+            install_mbr(&mut sector, &BiosBootOptions::default()).expect("Rufus MBR"),
+            "Rufus MBR"
+        );
+        assert_eq!(&sector[..bios::BOOT_CODE_LEN], bios::MBR_RUFUS);
+        // The first partition is marked for BIOS drive 0x80, not masqueraded.
+        assert_eq!(sector[0x1be], 0x80);
+        assert_eq!(&sector[0x1bf..0x1fe], &table[7..], "partition data kept");
+        assert_eq!(&sector[0x1b8..0x1bc], &[9, 8, 7, 6], "disk signature kept");
+        assert_eq!(bios::rufus_mbr_id(&sector), Some(0x80));
+
+        // `DisableRufusMBR`: the Windows 7 MBR, with the table untouched.
+        let options = BiosBootOptions {
+            old_bios_fixes: false,
+            disable_rufus_mbr: true,
+        };
+        let mut sector = mbr_sector();
+        assert_eq!(
+            install_mbr(&mut sector, &options).expect("Windows 7 MBR"),
+            "Windows 7 MBR"
+        );
         assert_eq!(&sector[..MBR_WIN7.len()], MBR_WIN7);
         assert_eq!(&sector[0x1b8..0x1fe], &table[..]);
-        assert_eq!(final_bios_id(&BiosBootOptions::default()), None);
+        assert_eq!(bios::rufus_mbr_id(&sector), None);
 
-        for id in BiosDriveId::all() {
-            let options = BiosBootOptions {
-                old_bios_fixes: false,
-                rufus_mbr: Some(id),
-            };
-            let mut sector = mbr_sector();
-            assert_eq!(
-                install_mbr(&mut sector, &options).expect("Rufus MBR"),
-                "Rufus MBR"
-            );
-            // The code is installed with the default ID so the table stays
-            // valid until the volume checks are done.
-            assert_eq!(&sector[..bios::BOOT_CODE_LEN], bios::MBR_RUFUS);
-            assert_eq!(sector[0x1be], 0x80);
-            match final_bios_id(&options) {
-                None => assert_eq!(id, BiosDriveId::DEFAULT),
-                Some(last) => {
-                    assert_eq!(last, id);
-                    apply_bios_id(&mut sector, last).expect("apply");
-                    assert_eq!(sector[0x1be], id.get());
-                }
-            }
-            assert_eq!(&sector[0x1bf..0x1fe], &table[7..], "partition data kept");
-            assert_eq!(&sector[0x1b8..0x1bc], &[9, 8, 7, 6], "disk signature kept");
-            assert_eq!(bios::rufus_mbr_id(&sector), Some(sector[0x1be]));
-        }
+        // The old-BIOS fixes do not choose the MBR.
+        let fixes = BiosBootOptions {
+            old_bios_fixes: true,
+            disable_rufus_mbr: false,
+        };
+        let mut sector = mbr_sector();
+        assert_eq!(install_mbr(&mut sector, &fixes).expect("MBR"), "Rufus MBR");
+
+        // No partition for the Rufus MBR to boot is an error, not a blank MBR.
+        assert!(install_mbr(&mut [0u8; 512], &BiosBootOptions::default()).is_err());
     }
 
     #[test]

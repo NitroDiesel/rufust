@@ -26,7 +26,7 @@ remains the authority on what a release enables.
 | Partition scheme MBR / GPT / super floppy | done | Super Floppy Disk is offered for non-bootable formats only, as upstream (0.1.7). |
 | Target system BIOS / UEFI / BIOS or UEFI | partial | Honored for Windows media (0.1.6): UEFI:NTFS for UEFI, Windows 7 MBR and boot record for BIOS. Follows the scheme like upstream. |
 | Add fixes for old BIOSes (extra partition, alignment) | partial | Upstream `CreatePartition` arithmetic for Windows installer media on MBR with a BIOS target (Linux udisks2 and Windows): data partition two tracks in, one-track type 0xEA partition at the end (not added when UEFI:NTFS is). Enabled only where upstream enables it. FreeDOS and Linux file-copy media adopt it as they land. |
-| Use Rufus MBR with BIOS ID | partial | Upstream's Rufus MBR with the BIOS drive ID (0x80 to 0x87) in the first partition's boot flag, for Windows installer media. Rufus 4.16 itself has no such control: it writes the Rufus MBR by default (hidden Alt-A toggle, 0x81 for WinPE). Rufust keeps the Windows 7 MBR unless the box is checked. |
+| Use Rufus MBR (Alt-A toggle) with BIOS ID | partial | As in 4.16 (there is no control or ID choice in its window): the Rufus MBR is the default boot code for Windows installer media, the Windows 7 MBR only when `disable_rufus_mbr` is set (upstream `SETTING_DISABLE_RUFUS_MBR`), and the first partition's boot flag is 0x80. Upstream's 0x81 (`needs_masquerading`) is for WinPE 1.x images, which Rufust does not build. The Alt-A chord that toggles the setting is wired up once the shortcuts of #33 land; until then the setting lives in `settings.conf`. FreeDOS and Linux file-copy media adopt the MBR choice as they land. |
 | Runtime UEFI media validation (uefi-md5sum) | planned | |
 | UEFI bootloader revocation / DBX checks | planned | Needs signed DBX data. |
 | Download ISO (Fido) | planned | Needs HTTPS + signature policy from SAFETY.md. |
@@ -83,7 +83,7 @@ remains the authority on what a release enables.
    the Windows CA 2023 bootloader option remains.
 3. ~~Plug-and-play AppImage through udisks2~~ (0.1.6).
 4. Non-hybrid Linux ISO file-copy with Syslinux/GRUB, then persistence.
-5. FreeDOS, bad-block passes, extended label/icon, ~~old-BIOS fixes, Rufus MBR~~ (Windows media; other bootable media adopt them as they land).
+5. FreeDOS, bad-block passes, extended label/icon, ~~old-BIOS fixes, Rufus MBR~~ (Windows media; other bootable media adopt them as they land; the Alt-A chord follows the shortcuts).
 6. Drive capture, Windows To Go, ISO download, revocation checks, i18n.
 
 Each step ships as its own reviewed PR and release with tests, and updates

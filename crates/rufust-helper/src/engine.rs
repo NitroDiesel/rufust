@@ -313,9 +313,9 @@ pub(crate) fn plan_windows_media<'a>(
     report: &mut Reporter<'_>,
 ) -> Result<WindowsMediaPlan<'a>, HelperError> {
     let needs = winmedia::requirements(format.filesystem, format.scheme, format.boot_mode)?;
-    if !format.bios.is_default() && !needs.bios_boot {
+    if format.bios.old_bios_fixes && !needs.bios_boot {
         return Err(HelperError::Operation(
-            "the BIOS options need a target system that a BIOS boots".into(),
+            "the old-BIOS fixes need a target system that a BIOS boots".into(),
         ));
     }
     let mut iso = source.try_clone()?;

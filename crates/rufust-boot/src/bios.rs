@@ -1,11 +1,12 @@
 //! BIOS boot support shared by every disk engine that partitions an MBR
-//! disk: upstream's Rufus MBR with a BIOS drive ID, and the partition layout
-//! of "Add fixes for old BIOSes (extra partition, align, etc.)".
+//! disk: upstream's Rufus MBR, and the partition layout of "Add fixes for old
+//! BIOSes (extra partition, align, etc.)".
 //!
 //! Upstream references: `CreatePartition` in `src/drive.c` (the offsets and
 //! the "BIOS Compatibility" partition), `WriteMBR` in `src/format.c` (the
-//! boot-flag byte and `write_rufus_mbr`), `write_rufus_mbr`/`write_bootmark`
-//! in `src/ms-sys/br.c`, and the MBR source in `res/mbr/mbr.S`.
+//! boot-flag byte, `use_rufus_mbr`, and `write_rufus_mbr`),
+//! `write_rufus_mbr`/`write_bootmark` in `src/ms-sys/br.c`, and the MBR source
+//! in `res/mbr/mbr.S`.
 //!
 //! The engines own their disk access; this module only does the arithmetic
 //! and the byte patching, so Linux and Windows write the same bytes.
@@ -17,14 +18,21 @@
 //! [`BIOS_ID_OFFSET`], `0x1be`): the code reads it at run time as
 //! `partition_table`, boots the partition's boot record with that drive number
 //! in `DL`, and installs an INT 13h override that swaps drive `0x80` with it.
-//! Upstream writes `0x80` normally and `0x81` for WinPE media that expects a
-//! second disk. Every BIOS accepts `0x80`; boot flags other than `0x00` and
-//! `0x80` are non-standard, so some partition-table parsers refuse to read a
-//! table that has one. Engines therefore write the ID last.
-
-use rufust_core::plan::BiosDriveId;
+//! Upstream's `WriteMBR` sets it to `0x80`, or to `0x81` when
+//! `needs_masquerading` (`HAS_WINPE(img_report) && !img_report.uses_minint`):
+//! a Windows XP-era PE image (`ntdetect.com`, `setupldr.bin`, and
+//! `txtsetup.sif` under `/i386`, `/amd64`, or `/minint`) whose
+//! `txtsetup.sif` does not pass `/minint`. Such an image has no `bootmgr`, and
+//! none of the media Rufust builds is one, so every engine here passes
+//! `false`. Linux does not read a partition table whose boot flag is neither
+//! `0x00` nor `0x80`, which is what the `0x81` costs there.
 
 use crate::BootError;
+
+/// The boot flag, and so BIOS drive, of an ordinary bootable drive.
+pub const BIOS_ID_DEFAULT: u8 = 0x80;
+/// What upstream writes when the media needs to masquerade as a second disk.
+pub const BIOS_ID_MASQUERADED: u8 = 0x81;
 
 /// Upstream's Rufus MBR: the first 440 bytes of `res/mbr/mbr.S` as built into
 /// `src/ms-sys/inc/mbr_rufus.h` (GPL-3.0-or-later, © Pete Batard).
@@ -72,12 +80,13 @@ pub fn write_boot_marks(sector: &mut [u8]) {
 
 /// Install upstream's Rufus MBR in sector 0 (`sector` holds the whole first
 /// sector as read from the disk), keeping the disk signature and partition
-/// table, and mark the first partition with BIOS drive `id`.
+/// table, and set the first partition's boot flag as `WriteMBR` does:
+/// [`BIOS_ID_MASQUERADED`] when the media `needs_masquerading`, otherwise
+/// [`BIOS_ID_DEFAULT`].
 ///
-/// Upstream sets the byte in `WriteMBR` and then calls `write_rufus_mbr`; the
-/// result is the same bytes. The first partition must exist: the code boots
-/// it.
-pub fn install_rufus_mbr(sector: &mut [u8], id: BiosDriveId) -> Result<(), BootError> {
+/// Upstream sets the byte and then calls `write_rufus_mbr`; the result is the
+/// same bytes. The first partition must exist: the code boots it.
+pub fn install_rufus_mbr(sector: &mut [u8], needs_masquerading: bool) -> Result<(), BootError> {
     check_sector(sector)?;
     let entry = &sector[BIOS_ID_OFFSET..BIOS_ID_OFFSET + ENTRY_LEN];
     if entry[ENTRY_TYPE] == 0
@@ -93,21 +102,12 @@ pub fn install_rufus_mbr(sector: &mut [u8], id: BiosDriveId) -> Result<(), BootE
         ));
     }
     sector[..MBR_RUFUS.len()].copy_from_slice(MBR_RUFUS);
-    sector[BIOS_ID_OFFSET] = id.get();
+    sector[BIOS_ID_OFFSET] = if needs_masquerading {
+        BIOS_ID_MASQUERADED
+    } else {
+        BIOS_ID_DEFAULT
+    };
     write_boot_marks(sector);
-    Ok(())
-}
-
-/// Set only the BIOS ID of a sector that already carries the Rufus MBR, which
-/// is how the engines apply a non-default ID after everything else is done.
-pub fn set_bios_id(sector: &mut [u8], id: BiosDriveId) -> Result<(), BootError> {
-    check_sector(sector)?;
-    if sector[..MBR_RUFUS.len()] != *MBR_RUFUS {
-        return Err(BootError::Invalid(
-            "the Rufus MBR is not installed in this sector".into(),
-        ));
-    }
-    sector[BIOS_ID_OFFSET] = id.get();
     Ok(())
 }
 
@@ -401,39 +401,40 @@ mod tests {
     }
 
     #[test]
-    fn rufus_mbr_carries_each_bios_id_and_keeps_the_table() {
-        for id in BiosDriveId::all() {
+    fn rufus_mbr_carries_upstreams_boot_flag_and_keeps_the_table() {
+        // `needs_masquerading ? 0x81 : 0x80`, as `WriteMBR` sets it.
+        for (masquerade, id) in [(false, 0x80u8), (true, 0x81)] {
             let mut sector = mbr_with_one_partition();
             let table = sector[0x1b8..0x1fe].to_vec();
-            install_rufus_mbr(&mut sector, id).expect("install");
+            install_rufus_mbr(&mut sector, masquerade).expect("install");
             assert_eq!(&sector[..BOOT_CODE_LEN], MBR_RUFUS);
-            assert_eq!(sector[BIOS_ID_OFFSET], id.get(), "BIOS ID {id:?}");
+            assert_eq!(sector[BIOS_ID_OFFSET], id, "masquerade {masquerade}");
             // Only the boot-flag byte differs from the table that was there.
             assert_eq!(&sector[0x1b8..0x1be], &table[..6]);
             assert_eq!(&sector[0x1bf..0x1fe], &table[7..]);
             assert_eq!(&sector[0x1fe..], &[0x55, 0xaa]);
-            assert_eq!(rufus_mbr_id(&sector), Some(id.get()));
+            assert_eq!(rufus_mbr_id(&sector), Some(id));
         }
+        assert_eq!((BIOS_ID_DEFAULT, BIOS_ID_MASQUERADED), (0x80, 0x81));
     }
 
     #[test]
-    fn the_id_can_be_applied_last() {
+    fn rufus_mbr_replaces_whatever_boot_code_was_there() {
         let mut sector = mbr_with_one_partition();
-        install_rufus_mbr(&mut sector, BiosDriveId::DEFAULT).expect("install");
-        assert_eq!(sector[BIOS_ID_OFFSET], 0x80);
-        set_bios_id(&mut sector, BiosDriveId::new(0x82).expect("id")).expect("set");
-        assert_eq!(sector[BIOS_ID_OFFSET], 0x82);
+        sector[..BOOT_CODE_LEN].fill(0xcc);
+        install_rufus_mbr(&mut sector, false).expect("install");
         assert_eq!(&sector[..BOOT_CODE_LEN], MBR_RUFUS);
-        // Not the Rufus MBR: refuse to patch somebody else's boot code.
-        let mut other = mbr_with_one_partition();
-        assert!(set_bios_id(&mut other, BiosDriveId::DEFAULT).is_err());
+        // Installing again changes nothing.
+        let once = sector;
+        install_rufus_mbr(&mut sector, false).expect("install");
+        assert_eq!(sector, once);
     }
 
     #[test]
     fn rufus_mbr_needs_a_partition_to_boot_and_whole_sectors() {
         let mut empty = [0u8; 512];
-        assert!(install_rufus_mbr(&mut empty, BiosDriveId::DEFAULT).is_err());
-        assert!(install_rufus_mbr(&mut [0u8; 100], BiosDriveId::DEFAULT).is_err());
+        assert!(install_rufus_mbr(&mut empty, false).is_err());
+        assert!(install_rufus_mbr(&mut [0u8; 100], false).is_err());
         assert_eq!(rufus_mbr_id(&empty), None);
     }
 
@@ -443,7 +444,7 @@ mod tests {
         let mut sector = vec![0u8; 4096];
         sector[BIOS_ID_OFFSET + 4] = 0x07;
         sector[BIOS_ID_OFFSET + 12] = 1;
-        install_rufus_mbr(&mut sector, BiosDriveId::DEFAULT).expect("install");
+        install_rufus_mbr(&mut sector, false).expect("install");
         for end in (0x200..=4096).step_by(0x200) {
             assert_eq!(&sector[end - 2..end], &[0x55, 0xaa], "mark ending at {end}");
         }

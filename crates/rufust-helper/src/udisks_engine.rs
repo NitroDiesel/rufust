@@ -11,7 +11,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use rufust_boot::bios::{self, Geometry, DEFAULT_SECTORS_PER_TRACK};
-use rufust_core::plan::{BiosBootOptions, BiosDriveId, ImageSourceKind};
+use rufust_core::plan::{BiosBootOptions, ImageSourceKind};
 use rufust_helper_protocol::WindowsCustomization;
 
 use super::*;
@@ -714,17 +714,6 @@ fn write_windows_media(
         mounted.unmount()?;
     }
 
-    // The BIOS drive ID goes in last. Upstream's `WriteMBR` sets the same
-    // byte, but Linux (and some other parsers) refuse a partition table with
-    // a boot flag other than 0x00 or 0x80, so nothing may need the partitions
-    // after this write.
-    if let Some(id) = winmedia::final_bios_id(&format.bios) {
-        apply_bios_id(target, id)?;
-        report.log(format!(
-            "Set the BIOS drive ID to {:#04x}. Linux does not read a partition table with that boot flag, so this system will stop showing the partitions; the BIOS still boots the drive.",
-            id.get()
-        ));
-    }
     Ok(())
 }
 
@@ -964,18 +953,6 @@ fn install_bios_boot_code(
     device.write_all_at(&area, data_offset)?;
     device.sync_all()?;
     Ok(mbr)
-}
-
-/// Set the Rufus MBR's BIOS drive ID, as the last write of the operation.
-fn apply_bios_id(target: &Target<'_>, id: BiosDriveId) -> Result<(), HelperError> {
-    unmount_all(target.udisks, target.disk)?;
-    let device = target.open_raw()?;
-    let mut sector = [0u8; 512];
-    device.read_exact_at(&mut sector, 0)?;
-    winmedia::apply_bios_id(&mut sector, id)?;
-    device.write_all_at(&sector, 0)?;
-    device.sync_all()?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1518,7 +1495,9 @@ mod tests {
                 let mut sector = [0u8; 512];
                 disk_file.read_exact_at(&mut sector, 0).expect("read MBR");
                 let table = sector[0x1be..0x1fe].to_vec();
-                winmedia::patch_mbr(&mut sector).expect("patch MBR");
+                // Upstream's default: the Rufus MBR, which keeps the table.
+                winmedia::install_mbr(&mut sector, &BiosBootOptions::default()).expect("MBR");
+                assert_eq!(&sector[..bios::BOOT_CODE_LEN], bios::MBR_RUFUS);
                 assert_eq!(&sector[0x1be..0x1fe], &table[..]);
                 disk_file.write_all_at(&sector, 0).expect("write MBR");
                 let mut area = vec![0u8; winmedia::BOOT_AREA_BYTES];
@@ -1686,7 +1665,7 @@ mod tests {
                 quick_format: true,
                 bios: BiosBootOptions {
                     old_bios_fixes: true,
-                    rufus_mbr: None,
+                    disable_rufus_mbr: false,
                 },
             };
             format_volume(&udisks, &created.data, &format)
@@ -1696,47 +1675,48 @@ mod tests {
             std::fs::write(mounted.path.join("probe.txt"), b"rufust").expect("write");
             mounted.unmount().expect("unmount");
 
-            // The boot code the engine writes, applied to the backing file.
+            // The boot code the engine writes, applied to the backing file:
+            // the Rufus MBR by default (boot flag 0x80), the Windows 7 MBR
+            // once the Rufus MBR is disabled. The table must survive both.
             unmount_all(&udisks, &disk.block).expect("unmount");
             let mut sector = [0u8; 512];
             disk_file.read_exact_at(&mut sector, 0).expect("read MBR");
-            for id in BiosDriveId::all() {
-                let table = sector[0x1b8..0x1fe].to_vec();
-                let options = BiosBootOptions {
-                    old_bios_fixes: true,
-                    rufus_mbr: Some(id),
-                };
-                let mut written = sector;
-                winmedia::install_mbr(&mut written, &options).expect("Rufus MBR");
-                assert_eq!(&written[..bios::BOOT_CODE_LEN], bios::MBR_RUFUS);
-                winmedia::apply_bios_id(&mut written, id).expect("BIOS ID");
-                assert_eq!(written[0x1be], id.get(), "{what}");
-                assert_eq!(&written[0x1bf..0x1fe], &table[7..], "{what}");
-            }
-            let mut written = sector;
+            let table = sector[0x1b8..0x1fe].to_vec();
+            let mut windows7 = sector;
             winmedia::install_mbr(
-                &mut written,
+                &mut windows7,
                 &BiosBootOptions {
                     old_bios_fixes: true,
-                    rufus_mbr: BiosDriveId::new(0x81),
+                    disable_rufus_mbr: true,
                 },
             )
-            .expect("Rufus MBR");
-            winmedia::apply_bios_id(&mut written, BiosDriveId::new(0x81).expect("ID")).expect("ID");
-            disk_file.write_all_at(&written, 0).expect("write MBR");
+            .expect("Windows 7 MBR");
+            assert_eq!(bios::rufus_mbr_id(&windows7), None, "{what}");
+            assert_eq!(&windows7[0x1b8..0x1fe], &table[..], "{what}");
+            let mut rufus = sector;
+            winmedia::install_mbr(&mut rufus, &format.bios).expect("Rufus MBR");
+            assert_eq!(&rufus[..bios::BOOT_CODE_LEN], bios::MBR_RUFUS, "{what}");
+            assert_eq!(rufus[0x1be], 0x80, "{what}: BIOS drive 0x80");
+            assert_eq!(&rufus[0x1bf..0x1fe], &table[7..], "{what}");
+            disk_file.write_all_at(&rufus, 0).expect("write MBR");
             disk_file.sync_all().expect("sync backing file");
+            drop_cached_pages(&disk_file).expect("drop cache");
+            udisks.rescan(&disk.block).expect("rescan");
             let mut read_back = [0u8; 512];
             disk_file
                 .read_exact_at(&mut read_back, 0)
                 .expect("read back");
-            assert_eq!(bios::rufus_mbr_id(&read_back), Some(0x81), "{what}");
-            let entries = read_back[0x1be..0x1fe].to_vec();
-            assert_eq!(entries[0], 0x81, "{what}: the BIOS ID is the boot flag");
+            assert_eq!(bios::rufus_mbr_id(&read_back), Some(0x80), "{what}");
+            let entry = &read_back[0x1be..0x1ce];
             assert_eq!(
-                u32::from_le_bytes([entries[8], entries[9], entries[10], entries[11]]),
+                u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]),
                 (layout.data.offset / 512) as u32,
                 "{what}"
             );
+            // The kernel still sees the same partitions: the table is valid.
+            let again = adopt_old_bios_partitions(&udisks, &disk.block, &layout, &cancel)
+                .unwrap_or_else(|error| panic!("{what}: {error}"));
+            assert_eq!(again.data_span, layout.data, "{what}");
             drop(disk);
         }
         let _ = std::fs::remove_dir_all(&dir);

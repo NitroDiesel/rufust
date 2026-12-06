@@ -73,12 +73,14 @@ Completed product work includes:
   `assets/icons/LICENSE.txt` and `THIRD_PARTY.md`;
 - standalone 512-byte-sector VHD/VHDX conversion through protected
   `qemu-nbd`/`nbdcopy` streaming when those tools are installed.
-- the Expert options "Add fixes for old BIOSes" and "Use Rufus MBR with BIOS
-  ID" for Windows installer media on MBR with a BIOS target (typed `bios`
-  field of the request's `FormatSpec`; udisks2 and Windows engines). Rufus 4.16
-  itself has no Rufus-MBR control, so the checkbox and the 0x80 to 0x87 choice
-  follow older upstream releases; the Windows 7 MBR stays the default.
-  FreeDOS and Linux file-copy media must carry the options when they land.
+- the Expert option "Add fixes for old BIOSes" and upstream's Rufus MBR for
+  Windows installer media on MBR with a BIOS target (the typed `bios` field of
+  the request's `FormatSpec`; udisks2 and Windows engines). As in Rufus 4.16
+  the Rufus MBR is the default boot code (`use_rufus_mbr`), turned off by the
+  `disable_rufus_mbr` setting (`SETTING_DISABLE_RUFUS_MBR`, Alt-A upstream; the
+  chord waits for the shortcut table of #33), and the boot flag is 0x80. The
+  `needs_masquerading` 0x81 is for WinPE 1.x images, which Rufust does not
+  build. FreeDOS and Linux file-copy media must carry both when they land.
 
 The authoritative feature truth is
 [`CAPABILITIES.md`](CAPABILITIES.md). Recognized but blocked flows include
@@ -153,7 +155,7 @@ Repository ownership is divided as follows:
   executor.
 - `crates/rufust-boot/` holds the BIOS code every engine shares: upstream's Rufus
   MBR (`mbr_rufus_0x0.bin`, a bundled asset recorded in `THIRD_PARTY.md`), the
-  BIOS-drive-ID patching, the MBR table writer with its CHS values, and the
+  boot-flag patching, the MBR table writer with its CHS values, and the
   partition arithmetic of "Add fixes for old BIOSes" (`bios.rs`). The rest of
   the crate, `rufust-downloads/`, and `rufust-i18n/` contain planned or
   partial supporting domains; their presence does not make a product flow

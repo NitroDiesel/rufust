@@ -143,74 +143,10 @@ pub struct ImageSource {
     pub sha256: Option<[u8; 32]>,
 }
 
-/// The BIOS drive number the Rufus MBR reports the USB drive as, stored in
-/// the first partition's boot-flag byte (offset 0x1be of the MBR, where the
-/// boot code reads it back as `partition_table`). `0x80` is the first fixed
-/// disk and the default; `0x81` is what upstream's WinPE masquerade uses.
+/// The BIOS options of upstream's drive properties and settings.
 ///
-/// Serialized as the plain number; anything outside `0x80..=0x87` is
-/// rejected when a request is decoded.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(
-    feature = "serde",
-    derive(serde::Serialize, serde::Deserialize),
-    serde(try_from = "u8", into = "u8")
-)]
-pub struct BiosDriveId(u8);
-
-impl BiosDriveId {
-    /// The first fixed disk, which every BIOS boots from.
-    pub const DEFAULT: Self = Self(0x80);
-    pub const FIRST: u8 = 0x80;
-    pub const LAST: u8 = 0x87;
-
-    pub const fn new(id: u8) -> Option<Self> {
-        if id >= Self::FIRST && id <= Self::LAST {
-            Some(Self(id))
-        } else {
-            None
-        }
-    }
-
-    pub const fn get(self) -> u8 {
-        self.0
-    }
-
-    /// Every drive number the choice offers, `0x80` first.
-    pub fn all() -> impl Iterator<Item = Self> {
-        (Self::FIRST..=Self::LAST).map(Self)
-    }
-}
-
-impl Default for BiosDriveId {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
-
-impl TryFrom<u8> for BiosDriveId {
-    type Error = String;
-
-    fn try_from(id: u8) -> Result<Self, Self::Error> {
-        Self::new(id).ok_or_else(|| {
-            format!(
-                "BIOS drive ID {id:#04x} is outside {:#04x}..={:#04x}",
-                Self::FIRST,
-                Self::LAST
-            )
-        })
-    }
-}
-
-impl From<BiosDriveId> for u8 {
-    fn from(id: BiosDriveId) -> Self {
-        id.0
-    }
-}
-
-/// The advanced BIOS options of upstream's drive properties: "Add fixes for
-/// old BIOSes (extra partition, align, etc.)" and the Rufus MBR with a BIOS
-/// drive ID. Both apply to bootable media on an MBR disk that a BIOS boots.
+/// Both are about the boot code and partitions of bootable media on an MBR
+/// disk that a BIOS boots (upstream `EnableOldBiosFixes`, `WriteMBR`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(
     feature = "serde",
@@ -218,30 +154,29 @@ impl From<BiosDriveId> for u8 {
     serde(default)
 )]
 pub struct BiosBootOptions {
-    /// Start the first partition after two tracks and add a one-track
-    /// "BIOS Compatibility" partition (type 0xEA) at the end of the disk.
+    /// "Add fixes for old BIOSes (extra partition, align, etc.)": start the
+    /// first partition two tracks in and add a one-track "BIOS Compatibility"
+    /// partition (type 0xEA) at the end of the disk.
     pub old_bios_fixes: bool,
-    /// Write upstream's Rufus MBR, presenting the drive under this BIOS
-    /// number, instead of the Windows 7 MBR.
-    pub rufus_mbr: Option<BiosDriveId>,
+    /// Upstream's `SETTING_DISABLE_RUFUS_MBR` ("Use Rufus MBR" turned off with
+    /// Alt-A): write the Windows 7 MBR instead of the Rufus MBR, which
+    /// upstream uses by default (`use_rufus_mbr = TRUE`).
+    pub disable_rufus_mbr: bool,
 }
 
 impl BiosBootOptions {
-    pub fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-
-    /// Where the options can take effect: bootable media that a BIOS boots
-    /// from an MBR disk (upstream `EnableOldBiosFixes`).
+    /// Whether the old-BIOS fixes can take effect: bootable media that a BIOS
+    /// boots from an MBR disk (upstream `EnableOldBiosFixes`).
     pub fn applies_to(scheme: PartitionScheme, boot_mode: BootMode) -> bool {
         scheme == PartitionScheme::Mbr && matches!(boot_mode, BootMode::Bios | BootMode::Dual)
     }
 
+    /// The old-BIOS fixes are refused where nothing could use them. Disabling
+    /// the Rufus MBR is a setting, not a choice about this media, so it is
+    /// accepted anywhere and has no effect where no MBR boot code is written.
     pub fn validate(&self, scheme: PartitionScheme, boot_mode: BootMode) -> Result<(), String> {
-        if !self.is_default() && !Self::applies_to(scheme, boot_mode) {
-            return Err(
-                "the old-BIOS fixes and the Rufus MBR need an MBR disk that a BIOS boots".into(),
-            );
+        if self.old_bios_fixes && !Self::applies_to(scheme, boot_mode) {
+            return Err("the old-BIOS fixes need an MBR disk that a BIOS boots".into());
         }
         Ok(())
     }
@@ -258,7 +193,7 @@ pub struct PartitionPlan {
     /// Extra Linux persistence partition size in bytes (0 = none).
     pub persistence_bytes: u64,
     pub quick_format: bool,
-    /// Old-BIOS fixes and the Rufus MBR, off unless chosen.
+    /// The old-BIOS fixes (off unless chosen) and the Rufus MBR setting.
     pub bios: BiosBootOptions,
 }
 
@@ -396,6 +331,14 @@ impl OperationPlan {
             .bios
             .validate(self.partition.scheme, self.partition.boot_mode)
             .map_err(PlanError::IncompatibleOptions)?;
+        // A disk image or a plain format brings its own partitions.
+        if self.partition.bios.old_bios_fixes
+            && matches!(self.write_mode, WriteMode::DdImage | WriteMode::FormatOnly)
+        {
+            return Err(PlanError::IncompatibleOptions(
+                "the old-BIOS fixes need bootable media with partitions of its own".into(),
+            ));
+        }
         if self.partition.persistence_bytes > 0 {
             let remaining = self
                 .target_fingerprint
@@ -578,13 +521,13 @@ mod tests {
     }
 
     #[test]
-    fn bios_options_need_an_mbr_disk_that_a_bios_boots() {
+    fn old_bios_fixes_need_an_mbr_disk_that_a_bios_boots() {
         let mut plan = sample_plan();
         plan.partition.bios = BiosBootOptions {
             old_bios_fixes: true,
-            rufus_mbr: BiosDriveId::new(0x81),
+            disable_rufus_mbr: false,
         };
-        // GPT with UEFI: nothing for the options to change.
+        // GPT with UEFI: nothing for the fixes to change.
         assert!(matches!(
             plan.validate(),
             Err(PlanError::IncompatibleOptions(_))
@@ -598,21 +541,26 @@ mod tests {
             plan.partition.boot_mode = mode;
             assert!(plan.validate().is_ok());
         }
-        // Without the options nothing is checked.
+        // A disk image brings its own partitions.
+        plan.write_mode = WriteMode::DdImage;
+        assert!(plan.validate().is_err());
+        // Without the fixes nothing is checked.
+        plan.write_mode = WriteMode::IsoFileCopy;
         plan.partition.scheme = PartitionScheme::Gpt;
+        plan.partition.boot_mode = BootMode::Uefi;
         plan.partition.bios = BiosBootOptions::default();
         assert!(plan.validate().is_ok());
     }
 
     #[test]
-    fn bios_drive_ids_are_the_first_eight_fixed_disks() {
-        assert_eq!(BiosDriveId::default().get(), 0x80);
-        assert_eq!(BiosDriveId::new(0x7f), None);
-        assert_eq!(BiosDriveId::new(0x88), None);
-        let ids: Vec<u8> = BiosDriveId::all().map(BiosDriveId::get).collect();
-        assert_eq!(ids, (0x80..=0x87).collect::<Vec<u8>>());
-        assert_eq!(BiosDriveId::try_from(0x81).map(u8::from), Ok(0x81));
-        assert!(BiosDriveId::try_from(0x00).is_err());
+    fn disabling_the_rufus_mbr_is_a_setting_that_any_media_may_carry() {
+        // Upstream's flag is global; it only matters where an MBR is written.
+        let mut plan = sample_plan();
+        plan.partition.bios.disable_rufus_mbr = true;
+        assert!(plan.validate().is_ok());
+        plan.write_mode = WriteMode::DdImage;
+        assert!(plan.validate().is_ok());
+        assert!(!BiosBootOptions::default().disable_rufus_mbr);
     }
 
     #[test]

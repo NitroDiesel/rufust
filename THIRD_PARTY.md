@@ -20,8 +20,8 @@ The Rufus MBR in `crates/rufust-boot/assets/ms-sys/mbr_rufus_0x0.bin` is the
 converted unchanged to binary. It is © 2012-2014 Pete Batard and licensed
 **GPL-3.0-or-later**; its SHA-256 is
 `4fca7dcfac9f90390d00ab42c2e814952fbce41c83aa87c5c696e663efd60259`, which a
-unit test pins. Rufust writes it where upstream's `write_rufus_mbr` does and
-sets the BIOS drive ID in the first partition's boot flag.
+unit test pins. Rufust writes it where upstream's `write_rufus_mbr` does, with
+0x80 in the first partition's boot flag.
 
 ## Test fixtures
 

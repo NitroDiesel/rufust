@@ -86,10 +86,13 @@ Hot-plug polls disk interfaces and volume names twice a second.
   ends the disk, both aligned to the track length that `DISK_GEOMETRY_EX`
   reports (`rufust_boot::bios::old_bios_layout`, ported from upstream's
   `CreatePartition`). `IOCTL_DISK_SET_DRIVE_LAYOUT_EX` takes those offsets as
-  they are and fills in the CHS values. With "Use Rufus MBR with BIOS ID", the
-  Rufus MBR replaces the Windows 7 MBR, and a BIOS ID other than 0x80 is
-  written to the first partition's boot flag after verification, with the
-  disk handle's flush (a flush on a dismounted volume handle fails).
+  they are and fills in the CHS values.
+- **MBR boot code.** Windows installer media for BIOS gets upstream's Rufus
+  MBR by default, as Rufus 4.16 does (`use_rufus_mbr`), with the first
+  partition's boot flag at 0x80; the Windows 7 MBR is used when the
+  `disable_rufus_mbr` setting is on. The MBR is written through the disk
+  handle, which is also what is flushed (a flush on a dismounted volume handle
+  fails).
 - **File systems.** FAT, FAT32, exFAT, NTFS, and UDF come from Windows' own
   provider (`fmifs.dll` `FormatEx`). FAT32 over 32 GB, which Windows refuses,
   uses a built-in formatter ported from upstream's `FormatLargeFAT32`

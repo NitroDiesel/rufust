@@ -331,8 +331,9 @@ fn builds_windows_installer_media() {
         let mbr = read_disk(&identity, 0, 512);
         let uefi_ntfs = filesystem == FileSystem::Ntfs;
         if scheme == PartitionScheme::Mbr {
-            // Windows 7 boot code, an active data partition, and 0xEF.
-            assert_eq!(&mbr[..440], &winmedia_mbr()[..440]);
+            // Upstream's default Rufus MBR (BIOS drive 0x80), an active data
+            // partition, and 0xEF.
+            assert_eq!(&mbr[..440], rufust_boot::bios::MBR_RUFUS);
             assert_eq!(mbr[446], 0x80);
             assert_eq!(mbr[446 + 16 + 4], if uefi_ntfs { 0xef } else { 0 });
             let boot = read_disk(&identity, MIB, 512);
@@ -454,14 +455,14 @@ fn entries(mbr: &[u8]) -> Vec<Entry> {
         .collect()
 }
 
-/// "Add fixes for old BIOSes" and the Rufus MBR with each BIOS ID, read back
-/// from the disk: the partition starts, the extra partition, the boot code,
-/// and the boot-flag byte that holds the ID.
+/// "Add fixes for old BIOSes" and the Rufus MBR default, read back from the
+/// disk: the partition starts, the extra partition, the boot code (Rufus MBR
+/// unless disabled, then Windows 7), and the boot flag that is BIOS drive 0x80.
 #[test]
 #[ignore = "needs an elevated shell and an attached VHD in RUFUST_TEST_DISK"]
 fn builds_old_bios_and_rufus_mbr_media() {
     use rufust_boot::bios::{self, Geometry};
-    use rufust_core::plan::{BiosBootOptions, BiosDriveId};
+    use rufust_core::plan::BiosBootOptions;
 
     let Some(identity) = target("RUFUST_TEST_DISK") else {
         return;
@@ -493,22 +494,22 @@ fn builds_old_bios_and_rufus_mbr_media() {
     let tracks = platform::sectors_per_track(&identity.sysfs_path).expect("geometry");
     let geometry = Geometry::new(identity.logical_sector_size, tracks);
 
-    // (file system, old-BIOS fixes, Rufus MBR). The 0x81 case ends with the
-    // boot flag that some parsers refuse, so only the raw bytes are checked.
+    // (file system, old-BIOS fixes, Rufus MBR disabled).
     let cases = [
-        (FileSystem::Fat32, true, None),
-        (FileSystem::Ntfs, true, Some(BiosDriveId::DEFAULT)),
-        (FileSystem::Fat32, false, Some(BiosDriveId::DEFAULT)),
-        (FileSystem::Fat32, true, BiosDriveId::new(0x81)),
-        (FileSystem::Ntfs, false, BiosDriveId::new(0x83)),
+        (FileSystem::Fat32, true, false),
+        (FileSystem::Ntfs, true, false),
+        (FileSystem::Fat32, false, false),
+        (FileSystem::Fat32, true, true),
+        (FileSystem::Ntfs, false, true),
     ];
-    for (filesystem, old_bios_fixes, rufus_mbr) in cases {
-        let what = format!("{filesystem:?} fixes={old_bios_fixes} rufus={rufus_mbr:?}");
+    for (filesystem, old_bios_fixes, disable_rufus_mbr) in cases {
+        let what =
+            format!("{filesystem:?} fixes={old_bios_fixes} rufus disabled={disable_rufus_mbr}");
         let mut spec = format(PartitionScheme::Mbr, filesystem, "CCCOMA_X64FRE");
         spec.boot_mode = BootMode::Dual;
         spec.bios = BiosBootOptions {
             old_bios_fixes,
-            rufus_mbr,
+            disable_rufus_mbr,
         };
         let events = run(
             &identity,
@@ -585,17 +586,14 @@ fn builds_old_bios_and_rufus_mbr_media() {
             found[0].kind
         );
 
-        // The boot code and, for the Rufus MBR, the BIOS ID in the boot flag.
-        match rufus_mbr {
-            Some(id) => {
-                assert_eq!(&mbr[..440], bios::MBR_RUFUS, "{what}");
-                assert_eq!(found[0].flag, id.get(), "{what}");
-            }
-            None => {
-                assert_eq!(&mbr[..440], &winmedia_mbr()[..440], "{what}");
-                assert_eq!(found[0].flag, 0x80, "{what}");
-            }
+        // The boot code: upstream's default Rufus MBR, or Windows 7's once it is
+        // disabled. Either way the first partition is BIOS drive 0x80.
+        if disable_rufus_mbr {
+            assert_eq!(&mbr[..440], &winmedia_mbr()[..440], "{what}");
+        } else {
+            assert_eq!(&mbr[..440], bios::MBR_RUFUS, "{what}");
         }
+        assert_eq!(found[0].flag, 0x80, "{what}");
         let boot = read_disk(&identity, u64::from(found[0].first) * sector, 512);
         assert_eq!(&boot[510..], &[0x55, 0xaa], "{what}");
         if filesystem == FileSystem::Ntfs {
@@ -604,18 +602,16 @@ fn builds_old_bios_and_rufus_mbr_media() {
             assert_eq!(hidden, found[0].first, "{what}: NTFS hidden sectors");
         }
 
-        if rufus_mbr.is_none_or(|id| id == BiosDriveId::DEFAULT) {
-            let (name, _, root) = describe(&identity, data_start);
-            assert_eq!(name, filesystem.as_str(), "{what}");
-            let bootmgr = std::fs::read(root.join("bootmgr")).expect("bootmgr");
-            assert_eq!(bootmgr.len(), 50_000, "{what}");
-            if uefi_ntfs {
-                let (name, label, _) = describe(&identity, u64::from(found[1].first) * sector);
-                assert_eq!(
-                    (name.as_str(), label.as_str()),
-                    ("FAT", winmedia::UEFI_NTFS_LABEL)
-                );
-            }
+        let (name, _, root) = describe(&identity, data_start);
+        assert_eq!(name, filesystem.as_str(), "{what}");
+        let bootmgr = std::fs::read(root.join("bootmgr")).expect("bootmgr");
+        assert_eq!(bootmgr.len(), 50_000, "{what}");
+        if uefi_ntfs {
+            let (name, label, _) = describe(&identity, u64::from(found[1].first) * sector);
+            assert_eq!(
+                (name.as_str(), label.as_str()),
+                ("FAT", winmedia::UEFI_NTFS_LABEL)
+            );
         }
     }
 }

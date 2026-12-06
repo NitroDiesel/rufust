@@ -16,6 +16,10 @@ pub struct Settings {
     pub speed_unit: SpeedUnit,
     /// Windows User Experience choices, like upstream's `WUEOptions`.
     pub wue_options: Vec<WueOption>,
+    /// Upstream's `SETTING_DISABLE_RUFUS_MBR` (`DisableRufusMBR`), which its
+    /// Alt-A chord toggles: write the Windows 7 MBR instead of the Rufus MBR.
+    /// Off by default, as upstream's `use_rufus_mbr = TRUE`.
+    pub disable_rufus_mbr: bool,
 }
 
 impl Default for Settings {
@@ -24,6 +28,7 @@ impl Default for Settings {
             size_unit: SizeUnit::Auto,
             speed_unit: SpeedUnit::MBps,
             wue_options: crate::wue::default_selection(),
+            disable_rufus_mbr: false,
         }
     }
 }
@@ -74,6 +79,9 @@ impl Settings {
                         .filter_map(|key| WueOption::from_key(key.trim()))
                         .collect();
                 }
+                "disable_rufus_mbr" => {
+                    settings.disable_rufus_mbr = matches!(value.trim(), "true" | "1");
+                }
                 _ => {}
             }
         }
@@ -86,10 +94,11 @@ impl Settings {
             .map(WueOption::key)
             .collect();
         format!(
-            "size_unit={}\nspeed_unit={}\nwue_options={}\n",
+            "size_unit={}\nspeed_unit={}\nwue_options={}\ndisable_rufus_mbr={}\n",
             self.size_unit.label(),
             self.speed_unit.label(),
-            wue.join(",")
+            wue.join(","),
+            self.disable_rufus_mbr
         )
     }
 }
@@ -143,6 +152,7 @@ mod tests {
             size_unit: SizeUnit::Gb,
             speed_unit: SpeedUnit::Mbps,
             wue_options: vec![WueOption::LocalAccount, WueOption::QualityOfLife],
+            disable_rufus_mbr: true,
         };
         assert_eq!(Settings::parse(&settings.serialize()), settings);
         assert_eq!(
@@ -158,6 +168,25 @@ mod tests {
             Settings::parse("wue_options=silent,regional,bogus\n").wue_options,
             [WueOption::Regional]
         );
+    }
+
+    #[test]
+    fn the_rufus_mbr_is_on_until_the_setting_disables_it() {
+        // Upstream: `use_rufus_mbr = !ReadSettingBool(SETTING_DISABLE_RUFUS_MBR)`.
+        assert!(!Settings::default().disable_rufus_mbr);
+        assert!(!Settings::parse("").disable_rufus_mbr);
+        assert!(!Settings::parse("disable_rufus_mbr=false\n").disable_rufus_mbr);
+        assert!(!Settings::parse("disable_rufus_mbr=maybe\n").disable_rufus_mbr);
+        assert!(Settings::parse("disable_rufus_mbr=true\n").disable_rufus_mbr);
+        assert!(Settings::parse("disable_rufus_mbr = 1\n").disable_rufus_mbr);
+        // Saved settings from before the option keep the default.
+        assert!(!Settings::parse("size_unit=MB\nspeed_unit=MB/s\n").disable_rufus_mbr);
+        let disabled = Settings {
+            disable_rufus_mbr: true,
+            ..Settings::default()
+        };
+        assert!(disabled.serialize().contains("disable_rufus_mbr=true\n"));
+        assert_eq!(Settings::parse(&disabled.serialize()), disabled);
     }
 
     #[cfg(windows)]
