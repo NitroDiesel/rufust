@@ -1243,6 +1243,152 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// FAT32 media from an image whose `install.wim` is over the (lowered)
+    /// FAT32 limit: the WIM is split into `.swm` parts through the real
+    /// daemon, the parts pass read-back, and they rebuild the original.
+    #[test]
+    #[ignore = "needs udisks2 and an active desktop session; attaches loop devices"]
+    fn loop_devices_split_install_wim_for_fat32() {
+        use rufust_image::isofs::fixture::{self, Node};
+        use winmedia::tests::{assert_parts_rebuild, split_fixture_wim, SMALL_SPLIT};
+
+        let udisks = Udisks::connect().expect("udisks2");
+        let dir = std::env::temp_dir().join(format!("rufust-udisks-swm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("fixture directory");
+        let wim = split_fixture_wim();
+        let iso_path = dir.join("windows-split.iso");
+        std::fs::write(
+            &iso_path,
+            fixture::udf(vec![
+                Node::File("bootmgr", 4096),
+                Node::Dir(
+                    "efi",
+                    vec![Node::Dir("boot", vec![Node::File("bootx64.efi", 9000)])],
+                ),
+                Node::Dir(
+                    "sources",
+                    vec![
+                        Node::File("boot.wim", 7000),
+                        Node::Bytes("install.wim", wim.bytes.clone()),
+                    ],
+                ),
+            ]),
+        )
+        .expect("write ISO fixture");
+        let disk_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(dir.join("disk.img"))
+            .expect("backing file");
+        disk_file.set_len(320 * MIB).expect("size backing file");
+        let block = udisks.loop_setup(&disk_file).expect("loop setup");
+        let disk = LoopDisk {
+            udisks: &udisks,
+            block,
+        };
+        let number = udisks.device_number(&disk.block).expect("device number");
+        let identity = DeviceIdentity {
+            node: PathBuf::from("/dev/loop"),
+            sysfs_path: PathBuf::from("/sys/devices/virtual/block/loop"),
+            kernel_name: "loop".into(),
+            major: libc::major(number),
+            minor: libc::minor(number),
+            size_bytes: udisks.size(&disk.block).expect("size"),
+            logical_sector_size: 512,
+            model: String::new(),
+            vendor: String::new(),
+            serial: String::new(),
+            transport: String::new(),
+            removable: true,
+            read_only: false,
+        };
+        let cancel = CancellationToken::new();
+        let target = Target {
+            udisks: &udisks,
+            disk: &disk.block,
+            identity: &identity,
+            cancel: &cancel,
+        };
+        let format = FormatSpec {
+            scheme: PartitionScheme::Gpt,
+            boot_mode: BootMode::Uefi,
+            filesystem: FileSystem::Fat32,
+            label: "CCCOMA_X64F".into(),
+            cluster_size: None,
+            persistence_bytes: 0,
+            quick_format: true,
+            extended_label: None,
+        };
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collected = std::sync::Arc::clone(&events);
+        let mut sink: EventSink = Box::new(move |event| {
+            collected.lock().expect("events").push(event);
+        });
+        let mut report = Reporter {
+            job_id: JobId::new(1),
+            sink: &mut sink,
+            step: 0,
+            total: 9,
+        };
+        let source = File::open(&iso_path).expect("open ISO fixture");
+        winmedia::TEST_SPLIT_LIMITS.with(|limits| limits.set(Some(SMALL_SPLIT)));
+        let result = write_windows_media(
+            &target,
+            &source,
+            WindowsMediaOptions {
+                format: &format,
+                verification: VerificationLevel::FullReadback,
+                bad_blocks: None,
+                customization: None,
+            },
+            &mut report,
+        );
+        winmedia::TEST_SPLIT_LIMITS.with(|limits| limits.set(None));
+        result.expect("FAT32 Windows media with a split install.wim");
+        let events = events.lock().expect("events");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            HelperEvent::Log { line, .. } if line.contains("will be split into sources/install.swm")
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            HelperEvent::Progress {
+                stage: ProgressStage::Verifying,
+                ..
+            }
+        )));
+        drop(events);
+
+        let data = udisks
+            .partitions(&disk.block)
+            .expect("partitions")
+            .into_iter()
+            .find(|part| {
+                udisks
+                    .partition_geometry(part)
+                    .is_ok_and(|geometry| geometry.number == 1)
+            })
+            .expect("data partition");
+        let mounted = Mounted::new(&udisks, &data, "ro").expect("mount data");
+        let sources = mounted.path.join("sources");
+        assert!(!sources.join("install.wim").exists());
+        let mut parts = Vec::new();
+        for number in 1.. {
+            let name = rufust_image::wim_split::part_name("install", number);
+            match std::fs::read(sources.join(&name)) {
+                Ok(bytes) => parts.push(bytes),
+                Err(_) => break,
+            }
+        }
+        assert!(parts.len() >= 4, "{} parts", parts.len());
+        assert_parts_rebuild(&parts, &wim);
+        mounted.unmount().expect("unmount data");
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A real Windows ISO, customized, on a loop device whose backing file
     /// is kept for a firmware boot test:
     /// `RUFUST_WINDOWS_ISO=… RUFUST_TEST_DISK=/path/disk.img [RUFUST_TEST_SILENT=1]`.

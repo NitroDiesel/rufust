@@ -91,8 +91,9 @@ Hot-plug polls disk interfaces and volume names twice a second.
   512-byte-sector VHD/VHDX images are attached read-only through
   `virtdisk.dll` and copied from their disk; differencing disks are refused.
 - **Windows installer media.** The shared `windows_media.rs` layout, copy,
-  customization, and boot-record code. On MBR, the UEFI:NTFS partition is
-  created as FAT12 for its files and switched to type 0xEF afterwards.
+  customization, boot-record, and FAT32 `install.wim` split code. On MBR,
+  the UEFI:NTFS partition is created as FAT12 for its files and switched to
+  type 0xEF afterwards.
 - **Verification.** Image writes are read back from the disk and hashed;
   copied files are read back after a dismount so the cache is not trusted.
 - **Bad-block test.** The shared test of `engine.rs` over the locked disk's
@@ -148,8 +149,9 @@ powershell -ExecutionPolicy Bypass -File scripts\windows\vhd-tests.ps1
 
 They format with every provider and scheme, write raw, gzip, and VHDX images
 with read-back verification, build Windows installer media (MBR BIOS+UEFI with
-UEFI:NTFS, GPT UEFI, FAT32) from a synthetic ISO, run large FAT32 on a sparse
-40 GiB disk, and drive the window's pipe launcher through a format and a
+UEFI:NTFS, GPT UEFI, FAT32, and FAT32 with a synthetic `install.wim` split
+into `.swm` parts under a lowered size limit) from a synthetic ISO, run large
+FAT32 on a sparse 40 GiB disk, and drive the window's pipe launcher through a format and a
 cancellation. CI runs them on every push.
 
 `scripts\windows\usb-tests.ps1 -DiskNumber N -Serial S` runs the same tests on

@@ -48,7 +48,7 @@ remains the authority on what a release enables.
 | Upstream feature | Status | Notes |
 |---|---|---|
 | Windows installer from ISO (NTFS/exFAT + UEFI:NTFS, or FAT32) | done | 0.1.6, with BIOS boot records on MBR. |
-| Split install.wim > 4 GB on FAT32 | planned | |
+| Split install.wim > 4 GB on FAT32 | done | Pure-Rust port of upstream's `WimSplitFile` (wimlib `wimlib_split`, 4094 MiB parts) into `install.swm`, `install2.swm`, ...; resources are copied as stored. Each part counts its whole file, blob table included, against the part size, so no part exceeds 4 GiB. Solid (ESD/LZMS), pipable, and already-split WIMs stay blocked, as in wimlib. Parts are read back like every copied file. |
 | Windows User Experience dialog: bypass TPM/Secure Boot/RAM, no online account, local account, regional options, no data collection, no BitLocker, QoL improvements, SkuSiPolicy.p7b, S-Mode | done | 1.0.0. Shown on Start for Windows 10/11 media with upstream's options per build; choices persist. The answer file is `autounattend.xml` at the media root with upstream's `RunSynchronous` bypass (upstream's own fallback), since Rufust does not rewrite `boot.wim`. Includes upstream's empty `appraiserres.dll` and signed Setup wrapper for in-place upgrades. S-Mode appears while Advanced is open, like upstream's expert mode. |
 | Silent erase-and-install option | done | 1.0.0, with the edition choice, the three acknowledgements, and the ` (SILENT)` label. |
 | Windows CA 2023 signed bootloaders | planned | Next: needs extracting `EFI_EX`/`Fonts_EX` from the LZX-compressed `boot.wim`. |
@@ -77,8 +77,8 @@ remains the authority on what a release enables.
 
 ## Order
 
-1. ~~Windows installer media with UEFI:NTFS and BIOS boot records~~ (0.1.6);
-   FAT32 with split WIM remains.
+1. ~~Windows installer media with UEFI:NTFS and BIOS boot records~~ (0.1.6)
+   and ~~FAT32 with split WIM~~.
 2. ~~Windows User Experience options through `autounattend.xml`~~ (1.0.0);
    the Windows CA 2023 bootloader option remains.
 3. ~~Plug-and-play AppImage through udisks2~~ (0.1.6).
