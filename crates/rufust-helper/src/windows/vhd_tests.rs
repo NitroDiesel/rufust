@@ -407,10 +407,19 @@ fn ntfs_runs(path: &std::path::Path) -> u32 {
 }
 
 /// Every file under `directory`, as `/`-separated paths from `root`.
+/// Windows' own folders at the root (locked even to administrators) are
+/// not part of the media and are skipped.
 fn files_under(root: &std::path::Path, directory: &std::path::Path, found: &mut Vec<String>) {
     for entry in std::fs::read_dir(directory).expect("list directory") {
         let entry = entry.expect("entry");
         let path = entry.path();
+        if directory == root
+            && ["System Volume Information", "$RECYCLE.BIN"]
+                .iter()
+                .any(|name| entry.file_name().eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
         if entry.file_type().expect("type").is_dir() {
             files_under(root, &path, found);
         } else {
