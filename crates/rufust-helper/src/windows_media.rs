@@ -6,14 +6,19 @@
 //!   ESP: two ESPs break Windows Setup) named `UEFI:NTFS` with the
 //!   no-drive-letter attribute; on MBR it is type 0xEF.
 //! * FAT32 needs no extra partition; the firmware boots it directly.
-//! * BIOS targets get the Windows 7 MBR, an active data partition, and the
-//!   ms-sys NTFS/FAT32 boot records that load BOOTMGR.
+//! * BIOS targets get upstream's Rufus MBR (the Windows 7 MBR once the user
+//!   disables the Rufus MBR), an active data partition, and the ms-sys
+//!   NTFS/FAT32 boot records that load BOOTMGR.
+//! * "Add fixes for old BIOSes" moves the data partition to two tracks in and
+//!   adds a one-track type 0xEA partition at the end of the disk (see
+//!   [`plan_old_bios_layout`]).
 
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use rufust_core::plan::{BootMode, FileSystem, PartitionScheme};
+use rufust_boot::bios::{self, Geometry};
+use rufust_core::plan::{BiosBootOptions, BootMode, FileSystem, PartitionScheme};
 use rufust_core::progress::CancellationToken;
 use rufust_image::isofs::{self, IsoEntry, IsoListing};
 use rufust_image::wim_split::{IsoFileReader, SplitLimits};
@@ -89,6 +94,74 @@ impl Span {
 pub(crate) struct Layout {
     pub data: Span,
     pub uefi_ntfs: Option<Span>,
+    /// The one-track "BIOS Compatibility" partition of the old-BIOS fixes.
+    pub compat: Option<Span>,
+}
+
+impl Layout {
+    /// The partitions after the data partition, in disk order.
+    pub fn extras(&self) -> impl Iterator<Item = (Span, ExtraPartition)> {
+        [
+            self.uefi_ntfs.map(|span| (span, ExtraPartition::UefiNtfs)),
+            self.compat.map(|span| (span, ExtraPartition::Compat)),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExtraPartition {
+    UefiNtfs,
+    Compat,
+}
+
+impl From<bios::Extent> for Span {
+    fn from(extent: bios::Extent) -> Self {
+        Self {
+            offset: extent.offset,
+            size: extent.size,
+        }
+    }
+}
+
+impl From<Span> for bios::Extent {
+    fn from(span: Span) -> Self {
+        Self {
+            offset: span.offset,
+            size: span.size,
+        }
+    }
+}
+
+/// The MBR entries of a layout, for an engine that writes the table itself
+/// (the Windows engine hands the same layout to the disk IOCTLs instead):
+/// the data partition first and active, then the extra partition, typed as
+/// upstream types them (UEFI:NTFS 0xEF, the compatibility partition 0xEA).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn mbr_entries(
+    layout: &Layout,
+    filesystem: FileSystem,
+    sector_size: u32,
+) -> Result<Vec<bios::MbrPartition>, HelperError> {
+    let kind = match filesystem {
+        FileSystem::Fat => 0x0e,
+        FileSystem::Fat32 => 0x0c,
+        _ => 0x07,
+    };
+    let entry = |flag, kind, span: Span| {
+        bios::MbrPartition::new(flag, kind, span.into(), sector_size)
+            .map_err(|error| HelperError::Operation(error.to_string()))
+    };
+    let mut entries = vec![entry(0x80, kind, layout.data)?];
+    for (span, extra) in layout.extras() {
+        let kind = match extra {
+            ExtraPartition::UefiNtfs => 0xef,
+            ExtraPartition::Compat => bios::EXTRA_PARTITION_TYPE,
+        };
+        entries.push(entry(0, kind, span)?);
+    }
+    Ok(entries)
 }
 
 /// What a Windows target needs, decided before anything is written.
@@ -171,7 +244,7 @@ pub(crate) fn plan_layout(
     };
     if data_end <= MIB + 64 * MIB {
         return Err(HelperError::Operation(
-            "the device is too small for Windows installer media".into(),
+            "the device is too small for this media".into(),
         ));
     }
     Ok(Layout {
@@ -180,6 +253,43 @@ pub(crate) fn plan_layout(
             size: data_end - MIB,
         },
         uefi_ntfs: uefi,
+        compat: None,
+    })
+}
+
+/// The layout with "Add fixes for old BIOSes" checked, from upstream's
+/// `CreatePartition` arithmetic (shared in `rufust_boot::bios`). The extra
+/// partition is UEFI:NTFS when the media has one and otherwise the
+/// one-track compatibility partition, as upstream.
+pub(crate) fn plan_old_bios_layout(
+    disk_size: u64,
+    geometry: Geometry,
+    cluster_size: Option<u32>,
+    uefi_ntfs: bool,
+) -> Result<Layout, HelperError> {
+    plan_old_bios_layout_for(
+        disk_size,
+        geometry,
+        cluster_size,
+        uefi_ntfs,
+        bios::WINDOWS_MEDIA_MIN_DATA,
+    )
+}
+
+/// [`plan_old_bios_layout`] for media that needs `min_data` bytes at least.
+pub(crate) fn plan_old_bios_layout_for(
+    disk_size: u64,
+    geometry: Geometry,
+    cluster_size: Option<u32>,
+    uefi_ntfs: bool,
+    min_data: u64,
+) -> Result<Layout, HelperError> {
+    let layout = bios::old_bios_layout_for(disk_size, geometry, cluster_size, uefi_ntfs, min_data)
+        .map_err(|error| HelperError::Operation(error.to_string()))?;
+    Ok(Layout {
+        data: layout.main.into(),
+        uefi_ntfs: layout.uefi_ntfs.map(Span::from),
+        compat: layout.compat.map(Span::from),
     })
 }
 
@@ -241,14 +351,25 @@ pub(crate) fn plan_copy(
 }
 
 pub(crate) struct CopiedFile {
-    path: PathBuf,
-    size: u64,
-    sha256: [u8; 32],
+    pub(crate) path: PathBuf,
+    pub(crate) size: u64,
+    pub(crate) sha256: [u8; 32],
+}
+
+impl CopiedFile {
+    /// A record for bytes Rufust itself wrote to `path`.
+    pub(crate) fn of(path: PathBuf, bytes: &[u8]) -> Self {
+        Self {
+            path,
+            size: bytes.len() as u64,
+            sha256: Sha256::digest(bytes).into(),
+        }
+    }
 }
 
 /// Destination for one entry. `IsoEntry::path` is already made of safe
 /// names; refuse anything else rather than trust it.
-fn destination(root: &Path, relative: &str) -> Result<PathBuf, HelperError> {
+pub(crate) fn destination(root: &Path, relative: &str) -> Result<PathBuf, HelperError> {
     let relative = Path::new(relative);
     if relative.as_os_str().is_empty()
         || !relative
@@ -267,7 +388,7 @@ fn destination(root: &Path, relative: &str) -> Result<PathBuf, HelperError> {
     Ok(path)
 }
 
-fn create_new(path: &Path) -> io::Result<File> {
+pub(crate) fn create_new(path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -279,7 +400,7 @@ fn create_new(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-fn ensure_parent(path: &Path, root: &Path) -> Result<(), HelperError> {
+pub(crate) fn ensure_parent(path: &Path, root: &Path) -> Result<(), HelperError> {
     if let Some(parent) = path.parent() {
         if parent != root {
             std::fs::create_dir_all(parent)?;
@@ -678,6 +799,26 @@ pub(crate) fn patch_mbr(sector: &mut [u8]) -> Result<(), HelperError> {
     sector[0x1fe] = 0x55;
     sector[0x1ff] = 0xaa;
     Ok(())
+}
+
+/// Install the MBR boot code `WriteMBR` falls back to for Windows media
+/// (`windows_mbr:`): upstream's Rufus MBR, which `use_rufus_mbr` makes the
+/// default, or the Windows 7 MBR when the user disabled the Rufus MBR
+/// (`SETTING_DISABLE_RUFUS_MBR`). `needs_masquerading` is for WinPE 1.x media
+/// and is never true for the Windows installers built here, so the Rufus MBR
+/// goes in with BIOS ID `0x80`. Returns the name for the log.
+pub(crate) fn install_mbr(
+    sector: &mut [u8],
+    bios_options: &BiosBootOptions,
+) -> Result<&'static str, HelperError> {
+    if bios_options.disable_rufus_mbr {
+        patch_mbr(sector)?;
+        Ok("Windows 7 MBR")
+    } else {
+        bios::install_rufus_mbr(sector, false)
+            .map_err(|error| HelperError::Operation(error.to_string()))?;
+        Ok("Rufus MBR")
+    }
 }
 
 fn put(area: &mut [u8], at: usize, bytes: &[u8]) {
@@ -1323,5 +1464,241 @@ pub(crate) mod tests {
         let mut blank = vec![0u8; BOOT_AREA_BYTES];
         assert!(patch_boot_record(&mut blank, FileSystem::Ntfs, 2048).is_err());
         assert!(patch_boot_record(&mut blank, FileSystem::Fat32, 2048).is_err());
+    }
+
+    #[test]
+    fn the_bundled_rufus_mbr_is_the_upstream_array() {
+        // SHA-256 of `mbr_rufus_0x0` from upstream Rufus 4.16 `mbr_rufus.h`.
+        assert_eq!(
+            crate::hex_lower(&Sha256::digest(bios::MBR_RUFUS)),
+            "4fca7dcfac9f90390d00ab42c2e814952fbce41c83aa87c5c696e663efd60259"
+        );
+    }
+
+    fn mbr_sector() -> [u8; 512] {
+        let mut sector = [0u8; 512];
+        sector[0x1b8..0x1bc].copy_from_slice(&[9, 8, 7, 6]);
+        sector[0x1be] = 0x80;
+        sector[0x1c2] = 0x07;
+        sector[0x1c6..0x1ca].copy_from_slice(&126u32.to_le_bytes());
+        sector[0x1ca..0x1ce].copy_from_slice(&200_000u32.to_le_bytes());
+        sector[0x1fe] = 0x55;
+        sector[0x1ff] = 0xaa;
+        sector
+    }
+
+    #[test]
+    fn the_rufus_mbr_is_the_default_and_the_windows_7_mbr_its_opt_out() {
+        // `use_rufus_mbr = TRUE`: no setting means the Rufus MBR.
+        let mut sector = mbr_sector();
+        let table = sector[0x1b8..0x1fe].to_vec();
+        assert_eq!(
+            install_mbr(&mut sector, &BiosBootOptions::default()).expect("Rufus MBR"),
+            "Rufus MBR"
+        );
+        assert_eq!(&sector[..bios::BOOT_CODE_LEN], bios::MBR_RUFUS);
+        // The first partition is marked for BIOS drive 0x80, not masqueraded.
+        assert_eq!(sector[0x1be], 0x80);
+        assert_eq!(&sector[0x1bf..0x1fe], &table[7..], "partition data kept");
+        assert_eq!(&sector[0x1b8..0x1bc], &[9, 8, 7, 6], "disk signature kept");
+        assert_eq!(bios::rufus_mbr_id(&sector), Some(0x80));
+
+        // `DisableRufusMBR`: the Windows 7 MBR, with the table untouched.
+        let options = BiosBootOptions {
+            old_bios_fixes: false,
+            disable_rufus_mbr: true,
+        };
+        let mut sector = mbr_sector();
+        assert_eq!(
+            install_mbr(&mut sector, &options).expect("Windows 7 MBR"),
+            "Windows 7 MBR"
+        );
+        assert_eq!(&sector[..MBR_WIN7.len()], MBR_WIN7);
+        assert_eq!(&sector[0x1b8..0x1fe], &table[..]);
+        assert_eq!(bios::rufus_mbr_id(&sector), None);
+
+        // The old-BIOS fixes do not choose the MBR.
+        let fixes = BiosBootOptions {
+            old_bios_fixes: true,
+            disable_rufus_mbr: false,
+        };
+        let mut sector = mbr_sector();
+        assert_eq!(install_mbr(&mut sector, &fixes).expect("MBR"), "Rufus MBR");
+
+        // No partition for the Rufus MBR to boot is an error, not a blank MBR.
+        assert!(install_mbr(&mut [0u8; 512], &BiosBootOptions::default()).is_err());
+    }
+
+    #[test]
+    fn the_old_bios_layout_adds_the_extra_partition_to_the_mbr_entries() {
+        let geometry = Geometry::new(512, 63);
+        let disk = 100_000 * 63 * 512;
+        let compat = plan_old_bios_layout(disk, geometry, None, false).expect("layout");
+        assert_eq!(compat.data.offset, 126 * 512);
+        assert_eq!(compat.uefi_ntfs, None);
+        assert_eq!(compat.compat.expect("compat").size, 63 * 512);
+        let entries = mbr_entries(&compat, FileSystem::Ntfs, 512).expect("entries");
+        assert_eq!(entries.len(), 2);
+        assert_eq!((entries[0].flag, entries[0].kind), (0x80, 0x07));
+        assert_eq!(entries[0].first_sector, 126);
+        assert_eq!((entries[1].flag, entries[1].kind), (0, 0xea));
+        assert_eq!(entries[1].first_sector, 99_999 * 63);
+        assert_eq!(entries[1].sectors, 63);
+        assert_eq!(
+            u64::from(entries[0].first_sector + entries[0].sectors),
+            compat.compat.expect("compat").offset / 512,
+            "the data partition runs right up to the extra one"
+        );
+
+        let uefi = plan_old_bios_layout(disk, geometry, None, true).expect("layout");
+        let entries = mbr_entries(&uefi, FileSystem::Ntfs, 512).expect("entries");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[1].kind, 0xef,
+            "UEFI:NTFS replaces the compat partition"
+        );
+        assert!(uefi.compat.is_none());
+        let fat = mbr_entries(&compat, FileSystem::Fat32, 512).expect("entries");
+        assert_eq!(fat[0].kind, 0x0c);
+
+        // The layout without the fixes is untouched: one MiB in, nothing extra.
+        let plain = plan_layout(disk, 512, PartitionScheme::Mbr, false).expect("layout");
+        assert_eq!((plain.data.offset, plain.compat), (MIB, None));
+    }
+
+    #[test]
+    fn plans_use_the_old_bios_layout_only_when_asked() {
+        use crate::engine::{plan_iso_media, IsoMedia, Reporter, WindowsMediaPlan};
+
+        fn windows(
+            media: Result<IsoMedia<'_>, HelperError>,
+        ) -> Result<Box<WindowsMediaPlan<'_>>, HelperError> {
+            media.map(|media| match media {
+                IsoMedia::Windows(plan) => plan,
+                IsoMedia::Linux(_) => panic!("a Windows image"),
+            })
+        }
+        use rufust_core::progress::JobId;
+        use rufust_helper_protocol::FormatSpec;
+
+        let dir = TempDir::new("old-bios");
+        let iso_path = dir.0.join("windows.iso");
+        std::fs::write(
+            &iso_path,
+            fixture::udf(vec![
+                Node::File("bootmgr", 4096),
+                Node::Dir(
+                    "efi",
+                    vec![Node::Dir("boot", vec![Node::File("bootx64.efi", 9000)])],
+                ),
+                Node::Dir(
+                    "sources",
+                    vec![
+                        Node::File("boot.wim", 70_000),
+                        Node::File("install.wim", 3_000_000),
+                    ],
+                ),
+            ]),
+        )
+        .expect("write ISO fixture");
+        let source = File::open(&iso_path).expect("open ISO");
+        let mut sink: crate::EventSink = Box::new(|_| {});
+        let mut report = Reporter {
+            job_id: JobId::new(1),
+            sink: &mut sink,
+            step: 0,
+            total: 9,
+        };
+        let mut format = FormatSpec {
+            scheme: PartitionScheme::Mbr,
+            boot_mode: BootMode::Dual,
+            filesystem: FileSystem::Fat32,
+            label: "WIN".into(),
+            cluster_size: None,
+            persistence_bytes: 0,
+            quick_format: true,
+            bios: BiosBootOptions::default(),
+            extended_label: None,
+        };
+        let geometry = Geometry::new(512, 63);
+        let disk = 4 * GIB / (63 * 512) * (63 * 512);
+        let plain = windows(plan_iso_media(
+            &source,
+            &iso_path,
+            &format,
+            None,
+            disk,
+            geometry,
+            &mut report,
+        ))
+        .expect("plain plan");
+        assert_eq!(plain.layout.data.offset, MIB);
+        assert_eq!(plain.layout.compat, None);
+
+        format.bios.old_bios_fixes = true;
+        let fixed = windows(plan_iso_media(
+            &source,
+            &iso_path,
+            &format,
+            None,
+            disk,
+            geometry,
+            &mut report,
+        ))
+        .expect("old-BIOS plan");
+        // Upstream aligns to the cluster size the file system defaults to (4 KB
+        // for FAT32 here), not to 512: two 4096-aligned tracks, 128 sectors.
+        assert_eq!(fixed.layout.data.offset, 65_536);
+        assert_eq!(fixed.layout.data.size % 4096, 0);
+        assert_eq!(fixed.layout.compat.expect("compat").offset, disk - 63 * 512);
+        assert_eq!(fixed.layout.uefi_ntfs, None, "FAT32 needs no UEFI:NTFS");
+
+        // A chosen cluster size is what it aligns to: 512 gives 126 sectors.
+        format.cluster_size = Some(512);
+        let small = windows(plan_iso_media(
+            &source,
+            &iso_path,
+            &format,
+            None,
+            disk,
+            geometry,
+            &mut report,
+        ))
+        .expect("512-byte cluster plan");
+        assert_eq!(small.layout.data.offset, 126 * 512);
+        format.cluster_size = None;
+
+        // NTFS for BIOS or UEFI keeps UEFI:NTFS, and so drops the extra partition.
+        format.filesystem = FileSystem::Ntfs;
+        let ntfs = windows(plan_iso_media(
+            &source,
+            &iso_path,
+            &format,
+            None,
+            disk,
+            geometry,
+            &mut report,
+        ))
+        .expect("NTFS plan");
+        assert!(ntfs.layout.uefi_ntfs.is_some());
+        assert_eq!(ntfs.layout.compat, None);
+        // NTFS needs the partition to start on a multiple of its 4096-byte
+        // clusters or Windows refuses to format it.
+        assert_eq!(ntfs.layout.data.offset, 65_536);
+        assert_eq!(ntfs.layout.data.offset % 4096, 0);
+        assert_eq!(ntfs.layout.data.size % 4096, 0);
+
+        // The options only make sense where a BIOS boots the disk.
+        format.boot_mode = BootMode::Uefi;
+        assert!(windows(plan_iso_media(
+            &source,
+            &iso_path,
+            &format,
+            None,
+            disk,
+            geometry,
+            &mut report,
+        ))
+        .is_err());
     }
 }

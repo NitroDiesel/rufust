@@ -8,14 +8,15 @@
 //! |--------------|---------------------------------|--------------------------------|
 //! | Ctrl+L       | open or close the log           | the Log window                 |
 //! | Ctrl+P       | persistent log                  | append the log to `rufust.log` |
+//! | Alt+A        | use the Rufus MBR               | the Rufus MBR setting          |
 //! | Alt+F        | list USB hard drives            | the Expert option of that name |
 //! | Ctrl+Alt+E   | expert mode                     | S Mode in the Windows dialog   |
 //! | Ctrl+Alt+D   | dark mode (restarts upstream)   | switches the theme at once     |
 //!
 //! Every other Alt+letter chord, Alt+comma, period, plus and minus, and
-//! Ctrl+Alt+F/Y/Z belong to features Rufust does not have (Rufus MBR, fake
-//! drive detection, port cycling, dual UEFI/BIOS mode, Joliet and Rock Ridge
-//! switches, zeroing the drive, and so on).
+//! Ctrl+Alt+F/Y/Z belong to features Rufust does not have (fake drive detection,
+//! port cycling, dual UEFI/BIOS mode, Joliet and Rock Ridge switches, zeroing the
+//! drive, and so on).
 
 use crate::settings::{Settings, ThemePreference};
 
@@ -33,6 +34,8 @@ pub enum Shortcut {
     ToggleLog,
     /// Ctrl+P.
     PersistentLog,
+    /// Alt+A.
+    RufusMbr,
     /// Alt+F.
     ListUsbHardDrives,
     /// Ctrl+Alt+E.
@@ -52,6 +55,7 @@ pub fn lookup(key: &str, modifiers: Modifiers) -> Option<Shortcut> {
     match (letter, modifiers.ctrl, modifiers.alt) {
         ('l', true, false) => Some(Shortcut::ToggleLog),
         ('p', true, false) => Some(Shortcut::PersistentLog),
+        ('a', false, true) => Some(Shortcut::RufusMbr),
         ('f', false, true) => Some(Shortcut::ListUsbHardDrives),
         ('e', true, true) => Some(Shortcut::ExpertMode),
         ('d', true, true) => Some(Shortcut::DarkMode),
@@ -85,7 +89,7 @@ impl Shortcut {
             Self::ToggleLog | Self::PersistentLog => true,
             // Display only, like the Switch theme button.
             Self::DarkMode => !context.log_open,
-            Self::ListUsbHardDrives | Self::ExpertMode => {
+            Self::RufusMbr | Self::ListUsbHardDrives | Self::ExpertMode => {
                 !context.busy && !context.inspecting && !context.log_open
             }
         }
@@ -96,6 +100,8 @@ impl Shortcut {
         match self {
             Self::ToggleLog => "Log",
             Self::PersistentLog => "Persistent log",
+            // `MSG_349`.
+            Self::RufusMbr => "Use Rufus MBR",
             Self::ListUsbHardDrives => "Hard disk detection",
             Self::ExpertMode => "Expert Mode",
             Self::DarkMode => "Dark mode",
@@ -113,6 +119,13 @@ pub fn toggle_message(shortcut: Shortcut, enabled: bool) -> String {
 }
 
 impl Settings {
+    /// Alt+A, upstream's `use_rufus_mbr = !use_rufus_mbr` saved as
+    /// `SETTING_DISABLE_RUFUS_MBR`. Returns whether the Rufus MBR is now used.
+    pub fn toggle_rufus_mbr(&mut self) -> bool {
+        self.disable_rufus_mbr = !self.disable_rufus_mbr;
+        !self.disable_rufus_mbr
+    }
+
     /// Ctrl+Alt+E. Returns the new state.
     pub fn toggle_expert_mode(&mut self) -> bool {
         self.expert_mode = !self.expert_mode;
@@ -152,9 +165,10 @@ mod tests {
         meta: false,
     };
 
-    const ALL: [Shortcut; 5] = [
+    const ALL: [Shortcut; 6] = [
         Shortcut::ToggleLog,
         Shortcut::PersistentLog,
+        Shortcut::RufusMbr,
         Shortcut::ListUsbHardDrives,
         Shortcut::ExpertMode,
         Shortcut::DarkMode,
@@ -165,6 +179,8 @@ mod tests {
         assert_eq!(lookup("l", CTRL), Some(Shortcut::ToggleLog));
         assert_eq!(lookup("L", CTRL), Some(Shortcut::ToggleLog));
         assert_eq!(lookup("p", CTRL), Some(Shortcut::PersistentLog));
+        assert_eq!(lookup("a", ALT), Some(Shortcut::RufusMbr));
+        assert_eq!(lookup("A", ALT), Some(Shortcut::RufusMbr));
         assert_eq!(lookup("f", ALT), Some(Shortcut::ListUsbHardDrives));
         assert_eq!(lookup("e", CTRL_ALT), Some(Shortcut::ExpertMode));
         assert_eq!(lookup("d", CTRL_ALT), Some(Shortcut::DarkMode));
@@ -201,8 +217,12 @@ mod tests {
     fn upstream_chords_without_a_rufust_feature_stay_unbound() {
         for letter in 'a'..='z' {
             let key = letter.to_string();
-            // Alt+F is the only bare Alt letter bound.
-            assert_eq!(lookup(&key, ALT).is_some(), letter == 'f', "Alt+{letter}");
+            // Alt+A and Alt+F are the only bare Alt letters bound.
+            assert_eq!(
+                lookup(&key, ALT).is_some(),
+                letter == 'a' || letter == 'f',
+                "Alt+{letter}"
+            );
             // Only D and E are bound with Ctrl+Alt.
             assert_eq!(
                 lookup(&key, CTRL_ALT).is_some(),
@@ -238,6 +258,7 @@ mod tests {
         assert!(Shortcut::ToggleLog.allowed(busy));
         assert!(Shortcut::PersistentLog.allowed(busy));
         assert!(Shortcut::DarkMode.allowed(busy));
+        assert!(!Shortcut::RufusMbr.allowed(busy));
         assert!(!Shortcut::ListUsbHardDrives.allowed(busy));
         assert!(!Shortcut::ExpertMode.allowed(busy));
         let inspecting = Context {
@@ -310,5 +331,26 @@ mod tests {
             toggle_message(Shortcut::DarkMode, false),
             "Dark mode disabled"
         );
+        // `MSG_349`, "Use Rufus MBR", with upstream's enabled/disabled word.
+        assert_eq!(
+            toggle_message(Shortcut::RufusMbr, true),
+            "Use Rufus MBR enabled"
+        );
+        assert_eq!(
+            toggle_message(Shortcut::RufusMbr, false),
+            "Use Rufus MBR disabled"
+        );
+    }
+
+    #[test]
+    fn alt_a_flips_the_disable_setting_and_reports_whether_the_rufus_mbr_is_used() {
+        // Upstream: `use_rufus_mbr = !use_rufus_mbr; WriteSettingBool(
+        // SETTING_DISABLE_RUFUS_MBR, !use_rufus_mbr)`, with the Rufus MBR on at first.
+        let mut settings = Settings::default();
+        assert!(!settings.disable_rufus_mbr);
+        assert!(!settings.toggle_rufus_mbr(), "now off");
+        assert!(settings.disable_rufus_mbr);
+        assert!(settings.toggle_rufus_mbr(), "on again");
+        assert!(!settings.disable_rufus_mbr);
     }
 }

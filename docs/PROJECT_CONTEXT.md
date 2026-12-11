@@ -49,7 +49,8 @@ Completed product work includes:
   `appraiserres.dll` and signed Setup wrapper bypasses. The request carries
   only typed, validated choices; the helper library renders the XML;
 
-- FreeDOS boot media in upstream's layout on every engine: Rufus MBR, one
+- FreeDOS boot media in upstream's layout on every engine: the Rufus MBR (the
+  Windows 7 MBR once Alt+A turns the Rufus MBR off), one
   active FAT16/FAT32 partition with the ms-sys FreeDOS boot record, upstream's
   FreeDOS 1.4 files, and `AUTOEXEC.BAT`/`CONFIG.SYS` for the locale's
   keyboard and code page, written through raw access and read back;
@@ -67,7 +68,8 @@ Completed product work includes:
   status reporting;
 - upstream's "Create extended label and icon files": an `autorun.inf` with the
   label as typed and an `autorun.ico` from the Rufus icon set, written after
-  plain formats and Windows media by every engine (`autorun.rs`);
+  plain formats, Windows media and Linux ISO file-copy media by every engine
+  (`autorun.rs`);
 - a short-lived polkit-authorized helper with target revalidation, source file
   descriptor binding, symlink rejection, fixed-path tool allowlists, privilege
   dropping for decoders, managed child process groups, cooperative
@@ -82,10 +84,21 @@ Completed product work includes:
   `assets/icons/LICENSE.txt` and `THIRD_PARTY.md`;
 - standalone 512-byte-sector VHD/VHDX conversion through protected
   `qemu-nbd`/`nbdcopy` streaming when those tools are installed.
+- the Expert option "Add fixes for old BIOSes" and upstream's Rufus MBR for
+  Windows installer media on MBR with a BIOS target (the typed `bios` field of
+  the request's `FormatSpec`; udisks2 and Windows engines). As in Rufus 4.16
+  the Rufus MBR is the default boot code (`use_rufus_mbr`), turned off by the
+  `disable_rufus_mbr` setting (`SETTING_DISABLE_RUFUS_MBR`, Alt-A upstream; the
+  chord waits for the shortcut table of #33), and the boot flag is 0x80. The
+  `needs_masquerading` 0x81 is for WinPE 1.x images, which Rufust does not
+  build. FreeDOS media carries both. Linux ISO file-copy media takes the
+  old-BIOS fixes but keeps the Syslinux or GRUB MBR, as upstream `WriteMBR`
+  writes those before its Rufus/Windows 7 fallback.
 
 The authoritative feature truth is
 [`CAPABILITIES.md`](CAPABILITIES.md). Recognized but blocked flows include
-non-hybrid Linux ISO file-copy media, FAT32 Windows media with a file over
+BIOS boot of Linux ISOs that need a Syslinux 5+ or GRUB version Rufust does
+not embed (no downloads), FAT32 Windows media with a file over
 4 GB other than a splittable `install.wim`, Windows To Go, parent-dependent/4Kn/journal-replay VHD/VHDX, persistence,
 bootloader installation, Windows CA 2023 bootloaders, Secure Boot revocation
 checks, and drive capture. Keep these disabled with a reason until an
@@ -155,7 +168,11 @@ Repository ownership is divided as follows:
   engine (`udisks.rs`, `udisks_engine.rs`, `windows_media.rs` with the bundled
   UEFI:NTFS and ms-sys boot-record assets) and the narrow privileged
   executor.
-- `crates/rufust-boot/`, `rufust-downloads/`, and `rufust-i18n/` contain planned or
+- `crates/rufust-boot/` holds the BIOS code every engine shares: upstream's Rufus
+  MBR (`mbr_rufus_0x0.bin`, a bundled asset recorded in `THIRD_PARTY.md`), the
+  boot-flag patching, the MBR table writer with its CHS values, and the
+  partition arithmetic of "Add fixes for old BIOSes" (`bios.rs`). The rest of
+  the crate, `rufust-downloads/`, and `rufust-i18n/` contain planned or
   partial supporting domains; their presence does not make a product flow
   available.
 - `packaging/` owns distro integration, AppImage staging/auditing, icons,
@@ -343,10 +360,15 @@ These are known follow-ups, not claims that the current release is broken:
   formatting, raw writing, Windows media, verification, cancellation, and
   disconnect during write. Automated tests, loop-backed udisks2 tests, and
   QEMU boots do not replace this gate.
+- Linux ISO file-copy follow-ups (first slice landed: UEFI, Syslinux 4/6 on
+  FAT32, GRUB 2.16 on MBR, label patching, the ISOHybrid ISO/DD choice):
+  Syslinux on NTFS, GRUB4DOS, ReactOS/KolibriOS, Rock Ridge long names and
+  symlinks (the reader uses Joliet), QEMU boot tests of real distributions,
+  then persistence. Code: `rufust-image` `linux.rs`/`fat.rs`, helper
+  `linux_media.rs`/`syslinux.rs`, dispatched from `engine::plan_iso_media`.
 - Windows media follow-ups, in `PARITY.md` order: the Windows CA 2023
-  bootloader option (needs a WIM/LZX extractor for `boot.wim`), then
-  non-hybrid Linux ISO file-copy with Syslinux/GRUB. FAT32 media splits a
-  `sources/install.wim` over 4 GB into `.swm` parts
+  bootloader option (needs a WIM/LZX extractor for `boot.wim`). FAT32 media
+  splits a `sources/install.wim` over 4 GB into `.swm` parts
   (`rufust-image/src/wim_split.rs`); boot-testing Setup from split media is
   still open. Rufust does not rewrite `boot.wim`, so the hardware bypass
   always uses upstream's `RunSynchronous` fallback from the root

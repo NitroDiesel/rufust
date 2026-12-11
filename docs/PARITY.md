@@ -16,7 +16,8 @@ remains the authority on what a release enables.
 |---|---|---|
 | Device list with hot-plug refresh | done | sysfs + mountinfo; system disks rejected. |
 | List USB hard drives (advanced) | done | Expert option. |
-| Boot selection: Disk or ISO image | partial | Raw, ISOHybrid, compressed, VHD/VHDX, and Windows ISOs done (0.1.6); non-hybrid Linux ISO file-copy planned. |
+| Boot selection: Disk or ISO image | partial | Raw, ISOHybrid, compressed, VHD/VHDX, and Windows ISOs done (0.1.6). Linux and other ISOs in ISO (file copy) mode: UEFI loaders (as files or from `efi.img`/El Torito), Syslinux 4.07 or 6.04-pre1 and GRUB 2.16 for BIOS, label patching of boot configs; upstream downloads other Syslinux/GRUB versions, Rufust refuses BIOS for those with the reason and still writes them for UEFI. GRUB4DOS, ReactOS, KolibriOS, and Syslinux on NTFS are not installed yet. |
+| ISOHybrid: "Write in ISO Image mode (Recommended)" or "DD Image mode" | done | Asked on Start, as upstream, unless the image is DD-only (Manjaro, Pop!_OS, Proxmox, openSUSE installers, UEFI GRUB without FAT); ISO mode is shown disabled with its reason when the options cannot build it. |
 | Boot selection: Non bootable | done | Format only. |
 | Boot selection: FreeDOS | done | Upstream's layout on Linux (udisks2 and the native helper) and Windows: MBR with the Rufus MBR, one active FAT16 ("FAT") or FAT32 partition for BIOS, the ms-sys FreeDOS boot record, upstream's FreeDOS 1.4 files, and `AUTOEXEC.BAT`/`CONFIG.SYS` for the keyboard and code page chosen from the system locale as `dos_locale.c` does. Label defaults to `FREEDOS`. A QEMU/SeaBIOS boot test is a follow-up. |
 | Boot selection: Syslinux, ReactOS, GRUB, GRUB4DOS, UEFI:NTFS (cheat mode) | planned | UEFI:NTFS payload is bundled (0.1.6); the cheat-mode entries follow bootloader installation. |
@@ -25,8 +26,8 @@ remains the authority on what a release enables.
 | Persistent partition size (Linux live) | planned | Slider exists; capability stays blocked. |
 | Partition scheme MBR / GPT / super floppy | done | Super Floppy Disk is offered for non-bootable formats only, as upstream (0.1.7). |
 | Target system BIOS / UEFI / BIOS or UEFI | partial | Honored for Windows media (0.1.6): UEFI:NTFS for UEFI, Windows 7 MBR and boot record for BIOS. Follows the scheme like upstream. |
-| Add fixes for old BIOSes (extra partition, alignment) | planned | |
-| Use Rufus MBR with BIOS ID | planned | |
+| Add fixes for old BIOSes (extra partition, alignment) | done | Upstream `CreatePartition` arithmetic for Windows installer media, Linux (and other) ISOs in ISO file-copy mode, and FreeDOS on MBR with a BIOS target (Linux udisks2 and native helper, Windows): the data partition two tracks in, rounded up to the cluster size the file system will have, and a one-track type 0xEA partition at the end (not added when UEFI:NTFS is). Enabled only where upstream enables it: bootable media a BIOS boots from MBR, not DD-only images. GRUB's `core.img` (43 KB) still fits before the moved partition. |
+| Use Rufus MBR (Alt-A toggle) with BIOS ID | done | As in 4.16 (it has no control or ID choice in its window): the Rufus MBR is the default boot code for Windows installer media and FreeDOS (the fallback of `WriteMBR`; Syslinux and GRUB media keep their own MBR, as upstream), and the Windows 7 MBR is written only when the Rufus MBR is disabled with Alt-A, saved as `disable_rufus_mbr` (upstream `SETTING_DISABLE_RUFUS_MBR`) and logged as "Use Rufus MBR enabled/disabled". The first partition's boot flag is 0x80: upstream's 0x81 (`needs_masquerading`) is for WinPE 1.x images, which Rufust does not build. |
 | Runtime UEFI media validation (uefi-md5sum) | planned | |
 | UEFI bootloader revocation / DBX checks | planned | Needs signed DBX data. |
 | Download ISO (Fido) | planned | Needs HTTPS + signature policy from SAFETY.md. |
@@ -41,7 +42,7 @@ remains the authority on what a release enables.
 | Cluster size | done | |
 | Quick format / slow format | done | |
 | Check device for bad blocks | done | Upstream's list of passes beside the box (enabled with it): 1 pass (0x55, the default), 2 passes (0x55, 0xAA), and 4 passes for SLC, MLC, or TLC NAND with upstream's patterns. Each pass writes a pattern over the whole device and reads it back; progress and the log name the pass. The first pass stamps every 512 KiB block with its number to catch fake capacity, and the test stops at 256 bad blocks, as upstream. The pass choice is not remembered, as upstream. The pkexec fallback runs `badblocks` once per pattern, without the stamps. |
-| Create extended label and icon files (autorun.inf) | done | On by default, as upstream, and off for ext2/3/4 and disk-image writes. Writes `autorun.inf` (UTF-16LE, with the label as typed instead of the file system's shortened one) and `autorun.ico` (the Rufus icon set) after a plain format or Windows media, and keeps an `autorun.inf` the image already has. A volume that cannot take the files only logs, as upstream. |
+| Create extended label and icon files (autorun.inf) | done | On by default, as upstream, and off for ext2/3/4 and disk-image writes. Writes `autorun.inf` (UTF-16LE, with the label as typed instead of the file system's shortened one) and `autorun.ico` (the Rufus icon set) after a plain format, Windows media, or Linux ISO file-copy media, and keeps an `autorun.inf` the image already has. A volume that cannot take the files only logs, as upstream. |
 
 ## Windows media
 
@@ -82,9 +83,11 @@ remains the authority on what a release enables.
 2. ~~Windows User Experience options through `autounattend.xml`~~ (1.0.0);
    the Windows CA 2023 bootloader option remains.
 3. ~~Plug-and-play AppImage through udisks2~~ (0.1.6).
-4. Non-hybrid Linux ISO file-copy with Syslinux/GRUB, then persistence.
-5. ~~FreeDOS, bad-block passes, extended label/icon~~, old-BIOS fixes, Rufus
-   MBR (FreeDOS already writes the Rufus MBR with 0x80).
+4. ~~Non-hybrid Linux ISO file-copy with Syslinux/GRUB~~ (first slice: UEFI, Syslinux 4/6 on FAT32, GRUB 2.16, with the old-BIOS fixes and the extended label); remaining: Syslinux on NTFS, GRUB4DOS, ReactOS/KolibriOS, Rock Ridge names, boot tests; then persistence.
+5. ~~FreeDOS, bad-block passes, extended label/icon, old-BIOS fixes, Rufus MBR~~
+   (the old-BIOS fixes for Windows, FreeDOS and Linux file-copy media; the
+   Rufus MBR for Windows and FreeDOS media, since Syslinux and GRUB media
+   keep their own MBR as upstream `WriteMBR` does).
 6. Drive capture, Windows To Go, ISO download, revocation checks, i18n.
 
 Each step ships as its own reviewed PR and release with tests, and updates

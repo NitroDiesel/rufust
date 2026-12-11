@@ -71,6 +71,10 @@ pub struct Settings {
     pub speed_unit: SpeedUnit,
     /// Windows User Experience choices, like upstream's `WUEOptions`.
     pub wue_options: Vec<WueOption>,
+    /// Upstream's `SETTING_DISABLE_RUFUS_MBR` (`DisableRufusMBR`), which its
+    /// Alt-A chord toggles: write the Windows 7 MBR instead of the Rufus MBR.
+    /// Off by default, as upstream's `use_rufus_mbr = TRUE`.
+    pub disable_rufus_mbr: bool,
     /// The Advanced section is open, like upstream's
     /// `ShowAdvancedDriveProperties` and `ShowAdvancedFormatOptions`, which
     /// Rufust shows as one section.
@@ -90,6 +94,7 @@ impl Default for Settings {
             size_unit: SizeUnit::Auto,
             speed_unit: SpeedUnit::MBps,
             wue_options: crate::wue::default_selection(),
+            disable_rufus_mbr: false,
             show_advanced: false,
             expert_mode: false,
             persistent_log: false,
@@ -144,6 +149,7 @@ impl Settings {
                         .filter_map(|key| WueOption::from_key(key.trim()))
                         .collect();
                 }
+                "disable_rufus_mbr" => set_flag(&mut settings.disable_rufus_mbr, value),
                 "show_advanced" => set_flag(&mut settings.show_advanced, value),
                 "expert_mode" => set_flag(&mut settings.expert_mode, value),
                 "persistent_log" => set_flag(&mut settings.persistent_log, value),
@@ -165,7 +171,7 @@ impl Settings {
             .collect();
         format!(
             "size_unit={}\nspeed_unit={}\nwue_options={}\nshow_advanced={}\nexpert_mode={}\n\
-             persistent_log={}\ntheme={}\n",
+             persistent_log={}\ntheme={}\ndisable_rufus_mbr={}\n",
             self.size_unit.label(),
             self.speed_unit.label(),
             wue.join(","),
@@ -173,6 +179,7 @@ impl Settings {
             u8::from(self.expert_mode),
             u8::from(self.persistent_log),
             self.theme.key(),
+            u8::from(self.disable_rufus_mbr),
         )
     }
 }
@@ -241,6 +248,7 @@ mod tests {
             size_unit: SizeUnit::Gb,
             speed_unit: SpeedUnit::Mbps,
             wue_options: vec![WueOption::LocalAccount, WueOption::QualityOfLife],
+            disable_rufus_mbr: true,
             show_advanced: true,
             expert_mode: true,
             persistent_log: true,
@@ -260,6 +268,25 @@ mod tests {
             Settings::parse("wue_options=silent,regional,bogus\n").wue_options,
             [WueOption::Regional]
         );
+    }
+
+    #[test]
+    fn the_rufus_mbr_is_on_until_the_setting_disables_it() {
+        // Upstream: `use_rufus_mbr = !ReadSettingBool(SETTING_DISABLE_RUFUS_MBR)`.
+        assert!(!Settings::default().disable_rufus_mbr);
+        assert!(!Settings::parse("").disable_rufus_mbr);
+        assert!(!Settings::parse("disable_rufus_mbr=false\n").disable_rufus_mbr);
+        assert!(!Settings::parse("disable_rufus_mbr=maybe\n").disable_rufus_mbr);
+        assert!(Settings::parse("disable_rufus_mbr=true\n").disable_rufus_mbr);
+        assert!(Settings::parse("disable_rufus_mbr = 1\n").disable_rufus_mbr);
+        // Saved settings from before the option keep the default.
+        assert!(!Settings::parse("size_unit=MB\nspeed_unit=MB/s\n").disable_rufus_mbr);
+        let disabled = Settings {
+            disable_rufus_mbr: true,
+            ..Settings::default()
+        };
+        assert!(disabled.serialize().contains("disable_rufus_mbr=1\n"));
+        assert_eq!(Settings::parse(&disabled.serialize()), disabled);
     }
 
     #[test]
@@ -296,6 +323,7 @@ mod tests {
             |s: &mut Settings| s.persistent_log = true,
             |s: &mut Settings| s.theme = ThemePreference::Light,
             |s: &mut Settings| s.theme = ThemePreference::Dark,
+            |s: &mut Settings| s.disable_rufus_mbr = true,
         ] {
             let mut settings = Settings::default();
             change(&mut settings);
@@ -320,7 +348,8 @@ mod tests {
                 "show_advanced",
                 "expert_mode",
                 "persistent_log",
-                "theme"
+                "theme",
+                "disable_rufus_mbr"
             ]
         );
         // The Windows silent install is never written, even when chosen.

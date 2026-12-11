@@ -310,18 +310,41 @@ pub(crate) fn wait_for_volume(
     loop {
         check_cancel(cancel)?;
         disk.confirm()?;
-        if let Some(volume) = platform::volumes().into_iter().find(|volume| {
+        let volumes = platform::volumes();
+        if let Some(volume) = volumes.iter().find(|volume| {
             volume.extents.len() == 1
                 && volume.on_disk(disk.number)
                 && volume.extents[0].offset == offset
         }) {
             disk.confirm()?;
-            return Ok(volume);
+            return Ok(volume.clone());
         }
         if Instant::now() >= deadline {
-            return Err(HelperError::Operation(
-                "Windows did not create a volume for the new partition".into(),
-            ));
+            // Say what Windows did create, so a timeout can be told apart
+            // from a volume at another offset or on another disk.
+            let seen = volumes
+                .iter()
+                .filter(|volume| volume.on_disk(disk.number))
+                .map(|volume| {
+                    let extents = volume
+                        .extents
+                        .iter()
+                        .map(|extent| format!("{}+{}", extent.offset, extent.length))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!("{} at {extents}", volume.name)
+                })
+                .collect::<Vec<_>>();
+            let seen = if seen.is_empty() {
+                "none".to_owned()
+            } else {
+                seen.join("; ")
+            };
+            return Err(HelperError::Operation(format!(
+                "Windows did not create a volume for the new partition at byte {offset} \
+                 of disk {} within 20 s (volumes on that disk: {seen})",
+                disk.number
+            )));
         }
         std::thread::sleep(Duration::from_millis(250));
     }

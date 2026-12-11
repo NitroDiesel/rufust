@@ -122,6 +122,19 @@ to the target (`OpenDevice` on udisks2, the locked whole-disk descriptor in
 the native helper, the locked and dismounted volume on Windows). Nothing is
 mounted by root and no file path crosses the boundary.
 
+The old-BIOS fixes add no new privileged surface. Because udisks2 aligns the
+partitions it creates, the engine instead writes the MBR partition table (four
+typed entries computed in `rufust-boot`, never taken from the request) to
+sector 0 of the selected disk through the same `OpenDevice` descriptor that
+the BIOS boot code uses, after the same identity checks, and then requires the
+kernel to report every partition at exactly the planned offset and size before
+anything is formatted. The native helper, which makes FreeDOS media only,
+writes the same table (after an empty `parted mklabel`) to the target it
+already holds open and locked, then rereads it. Windows hands the same layout
+to the disk IOCTLs. The Rufus MBR is the same 440 bytes of boot code in every
+request (a bundled asset pinned by digest) with the first partition's boot flag
+set to 0x80; the request carries only the typed flag that disables it.
+
 ## Polkit policy
 
 The packaged policy in `packaging/polkit/` authorizes a single helper entry point. Authorization is expected for each destructive operation (`auth_admin`), is never granted to inactive sessions, and is not replaced by permissive udev rules such as `MODE="0666"`.

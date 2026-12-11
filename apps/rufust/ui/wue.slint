@@ -374,3 +374,106 @@ export component SilentInstallDialog inherits ModalOverlay {
         }
     }
 }
+
+// Upstream's "ISOHybrid image detected" choice (MSG_274-277): write the
+// image file by file (ISO Image mode, recommended) or sector by sector
+// (DD Image mode). ISO mode is disabled with its reason when the current
+// options cannot build it.
+export component IsoModeDialog inherits ModalOverlay {
+    in property <bool> iso-available: true;
+    in property <string> iso-reason;
+    callback accepted(bool);
+    callback rejected();
+
+    property <bool> iso-mode: root.iso-available;
+    // Focusable positions: ISO, DD, Cancel, OK.
+    property <int> focus-slot: 2;
+    property <int> focus-tick: 0;
+
+    function focus-at(slot: int) {
+        root.focus-slot = slot;
+        root.focus-tick += 1;
+    }
+
+    dismiss => { root.rejected(); }
+    restore-focus => { root.focus-at(root.focus-slot); }
+    advance-focus => {
+        root.focus-at(root.focus-slot == 3 && !root.iso-available ? 1 : mod(root.focus-slot + 1, 4));
+    }
+
+    DialogPanel {
+        width: min(480px, parent.width - 32px);
+        height: min(layout.preferred-height, parent.height - 32px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        layout := VerticalLayout {
+            padding: Theme.space-5;
+            spacing: Theme.space-3;
+            Text {
+                text: "ISOHybrid image detected";
+                color: Theme.text;
+                font-family: Theme.display-font;
+                font-size: 16px;
+                font-weight: 600;
+            }
+            Text {
+                text: "The image you have selected is an 'ISOHybrid' image. This means it can be written either in ISO Image (file copy) mode or DD Image (disk image) mode.\nRufust recommends using ISO Image mode, so that you always have full access to the drive after writing it.\nHowever, if you encounter issues during boot, you can try writing this image again in DD Image mode.\n\nPlease select the mode that you want to use to write this image:";
+                color: Theme.text;
+                font-family: Theme.body-font;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+            WueCheck {
+                property <int> focus-key: root.focus-slot == 0 ? root.focus-tick : -1;
+                changed focus-key => { if self.focus-key >= 0 { self.focus-check(); } }
+                text: "Write in ISO Image mode (Recommended)";
+                enabled: root.iso-available;
+                checked: root.iso-mode;
+                toggled(on) => { root.iso-mode = true; root.focus-slot = 0; }
+            }
+            if !root.iso-available: Text {
+                text: root.iso-reason;
+                color: Theme.muted;
+                font-family: Theme.body-font;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            WueCheck {
+                property <int> focus-key: root.focus-slot == 1 ? root.focus-tick : -1;
+                changed focus-key => { if self.focus-key >= 0 { self.focus-check(); } }
+                text: "Write in DD Image mode";
+                checked: !root.iso-mode;
+                toggled(on) => { root.iso-mode = false; root.focus-slot = 1; }
+            }
+            HorizontalLayout {
+                spacing: Theme.space-2;
+                padding-top: Theme.space-1;
+                Rectangle { horizontal-stretch: 1; }
+                WorkbenchButton {
+                    property <int> focus-key: root.focus-slot == 2 ? root.focus-tick : -1;
+                    changed focus-key => { if self.focus-key >= 0 { self.focus-button(); } }
+                    changed has-keyboard-focus => {
+                        if self.has-keyboard-focus { root.focus-slot = 2; }
+                    }
+                    text: "Cancel";
+                    initial-focus: true;
+                    handles-escape: true;
+                    clicked => { root.rejected(); }
+                    escape-pressed => { root.rejected(); }
+                }
+                WorkbenchButton {
+                    property <int> focus-key: root.focus-slot == 3 ? root.focus-tick : -1;
+                    changed focus-key => { if self.focus-key >= 0 { self.focus-button(); } }
+                    changed has-keyboard-focus => {
+                        if self.has-keyboard-focus { root.focus-slot = 3; }
+                    }
+                    text: "OK";
+                    primary: true;
+                    handles-escape: true;
+                    clicked => { root.accepted(root.iso-mode); }
+                    escape-pressed => { root.rejected(); }
+                }
+            }
+        }
+    }
+}

@@ -9,6 +9,8 @@ pub mod freedos;
 use rufust_core::plan::{BootMode, FileSystem, ImageSourceKind, WriteMode};
 use thiserror::Error;
 
+pub mod bios;
+
 #[derive(Debug, Error)]
 pub enum BootError {
     #[error("boot configuration unavailable: {0}")]
