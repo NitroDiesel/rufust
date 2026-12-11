@@ -2,6 +2,12 @@
 //! `$XDG_CONFIG_HOME/rufust/settings.conf` on Linux and
 //! `%APPDATA%\Rufust\settings.conf` on Windows, or a `settings.conf` that already
 //! sits beside `rufust.exe` (portable use).
+//!
+//! Only preferences that upstream Rufus also remembers (its `settings.h`
+//! keys) are kept, plus the display units and a manual theme. Choices that
+//! gate a safety confirmation or expose other disks (quick format, the
+//! verification and bad-block checks, listing USB hard or fixed disks, the
+//! silent install) always start from their defaults.
 
 #[cfg(windows)]
 use std::path::Path;
@@ -10,12 +16,76 @@ use std::path::PathBuf;
 use crate::units::{SizeUnit, SpeedUnit};
 use crate::wue::WueOption;
 
+/// The theme the user picked by hand. Upstream's `DarkMode` setting: 0 follows
+/// the system, 1 forces dark, anything else forces light.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThemePreference {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    fn key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        [Self::System, Self::Light, Self::Dark]
+            .into_iter()
+            .find(|theme| key.eq_ignore_ascii_case(theme.key()))
+    }
+
+    /// The preference to remember after the user switches the theme by hand.
+    /// Switching to what the system already shows goes back to following it,
+    /// so the Switch theme button reaches all three states.
+    pub fn after_switch(dark: bool, system_dark: bool) -> Self {
+        match (dark, system_dark) {
+            (true, true) | (false, false) => Self::System,
+            (true, false) => Self::Dark,
+            (false, true) => Self::Light,
+        }
+    }
+
+    /// Whether the window starts dark. A set `RUFUST_THEME` overrides the
+    /// saved choice: anything but `light` means dark, as before it was saved.
+    pub fn is_dark(self, environment: Option<&str>, system_dark: bool) -> bool {
+        if let Some(value) = environment {
+            return !value.eq_ignore_ascii_case("light");
+        }
+        match self {
+            Self::System => system_dark,
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Settings {
     pub size_unit: SizeUnit,
     pub speed_unit: SpeedUnit,
     /// Windows User Experience choices, like upstream's `WUEOptions`.
     pub wue_options: Vec<WueOption>,
+    /// Upstream's `SETTING_DISABLE_RUFUS_MBR` (`DisableRufusMBR`), which its
+    /// Alt-A chord toggles: write the Windows 7 MBR instead of the Rufus MBR.
+    /// Off by default, as upstream's `use_rufus_mbr = TRUE`.
+    pub disable_rufus_mbr: bool,
+    /// The Advanced section is open, like upstream's
+    /// `ShowAdvancedDriveProperties` and `ShowAdvancedFormatOptions`, which
+    /// Rufust shows as one section.
+    pub show_advanced: bool,
+    /// Upstream's `ExpertMode` (Ctrl+Alt+E): offers the S Mode choice in the
+    /// Windows User Experience dialog without opening Advanced.
+    pub expert_mode: bool,
+    /// Upstream's `PersistentLog` (Ctrl+P): append each session's log to
+    /// `rufust.log` beside the settings file when the program closes.
+    pub persistent_log: bool,
+    pub theme: ThemePreference,
 }
 
 impl Default for Settings {
@@ -24,6 +94,11 @@ impl Default for Settings {
             size_unit: SizeUnit::Auto,
             speed_unit: SpeedUnit::MBps,
             wue_options: crate::wue::default_selection(),
+            disable_rufus_mbr: false,
+            show_advanced: false,
+            expert_mode: false,
+            persistent_log: false,
+            theme: ThemePreference::System,
         }
     }
 }
@@ -74,6 +149,15 @@ impl Settings {
                         .filter_map(|key| WueOption::from_key(key.trim()))
                         .collect();
                 }
+                "disable_rufus_mbr" => set_flag(&mut settings.disable_rufus_mbr, value),
+                "show_advanced" => set_flag(&mut settings.show_advanced, value),
+                "expert_mode" => set_flag(&mut settings.expert_mode, value),
+                "persistent_log" => set_flag(&mut settings.persistent_log, value),
+                "theme" => {
+                    if let Some(theme) = ThemePreference::from_key(value.trim()) {
+                        settings.theme = theme;
+                    }
+                }
                 _ => {}
             }
         }
@@ -86,12 +170,33 @@ impl Settings {
             .map(WueOption::key)
             .collect();
         format!(
-            "size_unit={}\nspeed_unit={}\nwue_options={}\n",
+            "size_unit={}\nspeed_unit={}\nwue_options={}\nshow_advanced={}\nexpert_mode={}\n\
+             persistent_log={}\ntheme={}\ndisable_rufus_mbr={}\n",
             self.size_unit.label(),
             self.speed_unit.label(),
-            wue.join(",")
+            wue.join(","),
+            u8::from(self.show_advanced),
+            u8::from(self.expert_mode),
+            u8::from(self.persistent_log),
+            self.theme.key(),
+            u8::from(self.disable_rufus_mbr),
         )
     }
+}
+
+/// An unreadable value keeps the default rather than guessing.
+fn set_flag(flag: &mut bool, value: &str) {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => *flag = true,
+        "0" | "false" | "no" | "off" => *flag = false,
+        _ => {}
+    }
+}
+
+/// The folder holding `settings.conf`. The persistent log goes beside it, so
+/// a portable copy keeps its log with its settings.
+pub fn directory() -> Option<PathBuf> {
+    path_in(CONFIG_DIR)?.parent().map(PathBuf::from)
 }
 
 const CONFIG_DIR: &str = "rufust";
@@ -143,6 +248,11 @@ mod tests {
             size_unit: SizeUnit::Gb,
             speed_unit: SpeedUnit::Mbps,
             wue_options: vec![WueOption::LocalAccount, WueOption::QualityOfLife],
+            disable_rufus_mbr: true,
+            show_advanced: true,
+            expert_mode: true,
+            persistent_log: true,
+            theme: ThemePreference::Dark,
         };
         assert_eq!(Settings::parse(&settings.serialize()), settings);
         assert_eq!(
@@ -158,6 +268,118 @@ mod tests {
             Settings::parse("wue_options=silent,regional,bogus\n").wue_options,
             [WueOption::Regional]
         );
+    }
+
+    #[test]
+    fn the_rufus_mbr_is_on_until_the_setting_disables_it() {
+        // Upstream: `use_rufus_mbr = !ReadSettingBool(SETTING_DISABLE_RUFUS_MBR)`.
+        assert!(!Settings::default().disable_rufus_mbr);
+        assert!(!Settings::parse("").disable_rufus_mbr);
+        assert!(!Settings::parse("disable_rufus_mbr=false\n").disable_rufus_mbr);
+        assert!(!Settings::parse("disable_rufus_mbr=maybe\n").disable_rufus_mbr);
+        assert!(Settings::parse("disable_rufus_mbr=true\n").disable_rufus_mbr);
+        assert!(Settings::parse("disable_rufus_mbr = 1\n").disable_rufus_mbr);
+        // Saved settings from before the option keep the default.
+        assert!(!Settings::parse("size_unit=MB\nspeed_unit=MB/s\n").disable_rufus_mbr);
+        let disabled = Settings {
+            disable_rufus_mbr: true,
+            ..Settings::default()
+        };
+        assert!(disabled.serialize().contains("disable_rufus_mbr=1\n"));
+        assert_eq!(Settings::parse(&disabled.serialize()), disabled);
+    }
+
+    #[test]
+    fn the_new_preferences_default_off_and_follow_the_system_theme() {
+        let defaults = Settings::default();
+        assert!(!defaults.show_advanced && !defaults.expert_mode && !defaults.persistent_log);
+        assert_eq!(defaults.theme, ThemePreference::System);
+        // A file from before these keys existed reads as the defaults.
+        let old = Settings::parse("size_unit=GB\nspeed_unit=Mb/s\nwue_options=regional\n");
+        assert!(!old.show_advanced && !old.expert_mode && !old.persistent_log);
+        assert_eq!(old.theme, ThemePreference::System);
+        assert_eq!(old.size_unit, SizeUnit::Gb);
+    }
+
+    #[test]
+    fn flags_and_theme_parse_leniently_and_keep_the_default_when_unreadable() {
+        let parsed = Settings::parse(
+            "show_advanced=true\nexpert_mode = 1\npersistent_log=YES\ntheme=LIGHT\n",
+        );
+        assert!(parsed.show_advanced && parsed.expert_mode && parsed.persistent_log);
+        assert_eq!(parsed.theme, ThemePreference::Light);
+        let off = Settings::parse("show_advanced=0\nexpert_mode=off\npersistent_log=no\n");
+        assert!(!off.show_advanced && !off.expert_mode && !off.persistent_log);
+        let unreadable = Settings::parse("show_advanced=maybe\ntheme=blue\npersistent_log=\n");
+        assert!(!unreadable.show_advanced && !unreadable.persistent_log);
+        assert_eq!(unreadable.theme, ThemePreference::System);
+    }
+
+    #[test]
+    fn each_new_preference_survives_a_round_trip_alone() {
+        for change in [
+            |s: &mut Settings| s.show_advanced = true,
+            |s: &mut Settings| s.expert_mode = true,
+            |s: &mut Settings| s.persistent_log = true,
+            |s: &mut Settings| s.theme = ThemePreference::Light,
+            |s: &mut Settings| s.theme = ThemePreference::Dark,
+            |s: &mut Settings| s.disable_rufus_mbr = true,
+        ] {
+            let mut settings = Settings::default();
+            change(&mut settings);
+            assert_ne!(settings, Settings::default());
+            assert_eq!(Settings::parse(&settings.serialize()), settings);
+        }
+    }
+
+    #[test]
+    fn nothing_that_gates_a_safety_confirmation_is_saved() {
+        let text = Settings::default().serialize();
+        let keys: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(key, _)| key))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "size_unit",
+                "speed_unit",
+                "wue_options",
+                "show_advanced",
+                "expert_mode",
+                "persistent_log",
+                "theme",
+                "disable_rufus_mbr"
+            ]
+        );
+        // The Windows silent install is never written, even when chosen.
+        let settings = Settings {
+            wue_options: vec![WueOption::SilentInstall, WueOption::Regional],
+            ..Settings::default()
+        };
+        assert!(!settings.serialize().contains("silent"));
+    }
+
+    #[test]
+    fn the_theme_follows_the_saved_choice_unless_the_environment_says_otherwise() {
+        use ThemePreference::{Dark, Light, System};
+        assert!(System.is_dark(None, true));
+        assert!(!System.is_dark(None, false));
+        assert!(Dark.is_dark(None, false));
+        assert!(!Light.is_dark(None, true));
+        // RUFUST_THEME wins: only `light` (any case) means light.
+        assert!(!Dark.is_dark(Some("Light"), true));
+        assert!(Light.is_dark(Some("dark"), false));
+        assert!(System.is_dark(Some("anything"), false));
+    }
+
+    #[test]
+    fn switching_by_hand_returns_to_the_system_theme_when_it_matches() {
+        use ThemePreference::{Dark, Light, System};
+        assert_eq!(ThemePreference::after_switch(true, false), Dark);
+        assert_eq!(ThemePreference::after_switch(false, true), Light);
+        assert_eq!(ThemePreference::after_switch(true, true), System);
+        assert_eq!(ThemePreference::after_switch(false, false), System);
     }
 
     #[cfg(windows)]

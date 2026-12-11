@@ -18,6 +18,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use rufust_boot::bios::Geometry;
 use rufust_core::plan::{BootMode, FileSystem, PartitionScheme};
 use rufust_core::progress::CancellationToken;
 use rufust_image::fat::{FatVolume, ReadAt as FatReadAt};
@@ -53,6 +54,7 @@ pub(crate) struct LinuxMediaPlan {
     pub(crate) bios: Option<BiosLoader>,
     iso: File,
     listing: IsoListing,
+    copy: winmedia::CopyPlan,
     boot: LinuxBoot,
     iso_label: Option<String>,
     usb_label: String,
@@ -216,11 +218,12 @@ pub(crate) fn plan(
     listing: IsoListing,
     format: &rufust_helper_protocol::FormatSpec,
     disk_size: u64,
-    sector: u64,
+    geometry: Geometry,
     source_name: &str,
     log: &mut dyn FnMut(String),
 ) -> Result<LinuxMediaPlan, HelperError> {
     let needs = requirements(format.filesystem, format.scheme, format.boot_mode)?;
+    let sector = u64::from(geometry.sector_size);
     let iso_label = rufust_image::iso_volume_label(&mut iso).map_err(|error| {
         HelperError::Operation(format!("could not read the ISO label: {error}"))
     })?;
@@ -241,8 +244,8 @@ pub(crate) fn plan(
             "this image has a file larger than 4 GB, which FAT32 cannot store; choose NTFS".into(),
         ));
     }
-    let layout = winmedia::plan_layout(disk_size, sector, format.scheme, needs.uefi_ntfs)?;
-    winmedia::check_fits(&listing, format.filesystem, layout.data.size)?;
+    let layout = crate::engine::plan_iso_layout(format, needs, disk_size, geometry, log)?;
+    let copy = winmedia::plan_copy(&mut iso, &listing, format.filesystem, layout.data.size)?;
     if let Some(syslinux) = &boot.syslinux {
         log(format!(
             "Uses Syslinux {} ({})",
@@ -284,6 +287,7 @@ pub(crate) fn plan(
         bios,
         iso,
         listing,
+        copy,
         boot,
         iso_label,
         usb_label: format.filesystem.volume_label(&format.label),
@@ -333,7 +337,7 @@ fn add_file(path: &Path, bytes: &[u8]) -> Result<(), HelperError> {
 
 impl LinuxMediaPlan {
     pub(crate) fn total_file_bytes(&self) -> u64 {
-        self.listing.total_file_bytes()
+        self.copy.total_bytes
     }
 
     /// Copy the image into the mounted data volume at `root`, then add what
@@ -363,7 +367,8 @@ impl LinuxMediaPlan {
                 .collect(),
             udf: self.listing.udf,
         };
-        let mut copies = winmedia::copy_listing(&mut self.iso, &listing, root, cancel, progress)?;
+        let mut copies =
+            winmedia::copy_listing(&mut self.iso, &listing, &self.copy, root, cancel, progress)?;
         check_cancel(cancel)?;
         if self.boot.efi_image.is_some() {
             self.extract_efi_image(root, &mut copies, log)?;
@@ -842,6 +847,8 @@ mod tests {
             cluster_size: None,
             persistence_bytes: 0,
             quick_format: true,
+            bios: rufust_core::plan::BiosBootOptions::default(),
+            extended_label: None,
         }
     }
 
@@ -863,10 +870,34 @@ mod tests {
             listing,
             format,
             2 * 1024 * 1024 * 1024,
-            512,
+            Geometry::new(512, 63),
             "live.iso",
             &mut |_| {},
         )
+    }
+
+    /// Upstream offers "Add fixes for old BIOSes" for any image a BIOS boots
+    /// from MBR, so Linux media takes the same layout as Windows media.
+    #[test]
+    fn old_bios_fixes_move_the_partition_and_leave_room_for_core_img() {
+        let dir = TempDir::new("old-bios");
+        let mut format = spec(
+            FileSystem::Fat32,
+            PartitionScheme::Mbr,
+            BootMode::Dual,
+            "LIVE",
+        );
+        format.bios.old_bios_fixes = true;
+        let plan = planned(&dir, live_image("4.07", "2.12"), &format).expect("plan");
+        // Two tracks rounded up to FAT32's default 4 KB clusters.
+        assert_eq!(plan.layout.data.offset, 65_536);
+        assert!(plan.layout.compat.is_some());
+        let core = (GRUB2_CORE.len() as u64).div_ceil(SECTOR) * SECTOR;
+        assert!(SECTOR + core <= plan.layout.data.offset);
+        drop(plan);
+
+        format.boot_mode = BootMode::Uefi;
+        assert!(planned(&dir, live_image("4.07", "2.12"), &format).is_err());
     }
 
     #[test]

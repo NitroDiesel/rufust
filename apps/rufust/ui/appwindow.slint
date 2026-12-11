@@ -57,9 +57,19 @@ export component AppWindow inherits Window {
 
     in-out property <bool> quick-format: true;
     in-out property <bool> check-bad-blocks: false;
+    in-out property <[string]> bad-block-pass-choices;
+    in-out property <string> bad-block-passes: "1 pass";
+    in-out property <bool> extended-label: true;
+    // False for ext2/3/4 and disk images, where upstream disables the option.
+    in property <bool> extended-label-enabled: true;
     in-out property <bool> verify-write: true;
     in-out property <bool> list-usb-hdd: false;
     in-out property <bool> list-fixed-disks: false;
+    // Advanced drive properties: "Add fixes for old BIOSes", enabled only
+    // where upstream enables it.
+    in property <bool> old-bios-fixes-enabled: false;
+    in property <string> old-bios-fixes-note: "";
+    in-out property <bool> old-bios-fixes: false;
 
     in-out property <float> persistence-gb: 0;
     in-out property <float> persistence-max-gb: 0;
@@ -94,6 +104,9 @@ export component AppWindow inherits Window {
     in-out property <string> iso-mode-reason: "";
     in-out property <bool> show-log: false;
     in-out property <string> log-text: "";
+    // One line beside the Log title: where it was saved, or that the
+    // persistent log is on.
+    in-out property <string> log-note: "";
     in-out property <bool> show-about: false;
     in-out property <bool> show-advanced: false;
     in-out property <string> capability-hint: "";
@@ -109,6 +122,7 @@ export component AppWindow inherits Window {
     callback target-selected(string);
     callback filesystem-selected(string);
     callback cluster-selected(string);
+    callback bad-block-passes-selected(string);
     callback size-unit-selected(string);
     callback speed-unit-selected(string);
     callback start-clicked();
@@ -123,6 +137,7 @@ export component AppWindow inherits Window {
     callback iso-mode-accepted(bool);
     callback iso-mode-rejected();
     callback toggle-log();
+    callback save-log();
     callback toggle-about();
     callback toggle-advanced();
     callback toggle-theme();
@@ -297,34 +312,59 @@ export component AppWindow inherits Window {
                                 released(v) => { root.persistence-changed(v); }
                             }
                         }
-                        HorizontalLayout {
-                            spacing: Theme.space-3;
-                            VerticalLayout {
-                                // Equal halves line up with the select columns above.
-                                width: (parent.width - Theme.space-3) / 2;
-                                spacing: Theme.space-2;
-                                CheckRow {
-                                    text: "Quick format";
-                                    checked <=> root.quick-format;
-                                    enabled: root.can-configure;
-                                    toggled => { root.option-changed(); }
+                        VerticalLayout {
+                            spacing: Theme.space-2;
+                            HorizontalLayout {
+                                spacing: Theme.space-3;
+                                VerticalLayout {
+                                    // Equal halves line up with the select columns above.
+                                    width: (parent.width - Theme.space-3) / 2;
+                                    alignment: start;
+                                    CheckRow {
+                                        text: "Quick format";
+                                        checked <=> root.quick-format;
+                                        enabled: root.can-configure;
+                                        toggled => { root.option-changed(); }
+                                    }
                                 }
-                                CheckRow {
-                                    text: "Check device for bad blocks";
-                                    checked <=> root.check-bad-blocks;
-                                    enabled: root.can-configure;
-                                    toggled => { root.option-changed(); }
+                                VerticalLayout {
+                                    width: (parent.width - Theme.space-3) / 2;
+                                    alignment: start;
+                                    CheckRow {
+                                        text: "Verify once written";
+                                        checked <=> root.verify-write;
+                                        enabled: root.can-configure;
+                                        toggled => { root.option-changed(); }
+                                    }
                                 }
                             }
-                            VerticalLayout {
-                                // Equal halves line up with the select columns above.
-                                width: (parent.width - Theme.space-3) / 2;
-                                alignment: start;
-                                CheckRow {
-                                    text: "Verify once written";
-                                    checked <=> root.verify-write;
-                                    enabled: root.can-configure;
-                                    toggled => { root.option-changed(); }
+                            // Upstream's order: label files, then the bad-block test
+                            // with its number of passes beside it.
+                            CheckRow {
+                                text: "Create extended label and icon files";
+                                checked <=> root.extended-label;
+                                enabled: root.can-configure && root.extended-label-enabled;
+                                toggled => { root.option-changed(); }
+                            }
+                            HorizontalLayout {
+                                spacing: Theme.space-3;
+                                VerticalLayout {
+                                    width: (parent.width - Theme.space-3) / 2;
+                                    alignment: center;
+                                    CheckRow {
+                                        text: "Check device for bad blocks";
+                                        checked <=> root.check-bad-blocks;
+                                        enabled: root.can-configure;
+                                        toggled => { root.option-changed(); }
+                                    }
+                                }
+                                SelectField {
+                                    horizontal-stretch: 1;
+                                    accessible-name: "Number of passes";
+                                    choices: root.bad-block-pass-choices;
+                                    value <=> root.bad-block-passes;
+                                    enabled: root.can-configure && root.check-bad-blocks;
+                                    selected(v) => { root.bad-block-passes-selected(v); }
                                 }
                             }
                         }
@@ -350,6 +390,13 @@ export component AppWindow inherits Window {
                             enabled: root.can-configure;
                             toggled => { root.option-changed(); root.refresh-devices(); }
                         }
+                        CheckRow {
+                            text: "Add fixes for old BIOSes (extra partition, align, etc.)";
+                            checked <=> root.old-bios-fixes;
+                            enabled: root.can-configure && root.old-bios-fixes-enabled;
+                            toggled => { root.option-changed(); }
+                        }
+                        HelperLabel { message: root.old-bios-fixes-note; }
                     }
 
                     // Status / write track
@@ -588,7 +635,10 @@ export component AppWindow inherits Window {
     if root.show-log: ModalOverlay {
         dismiss => { root.toggle-log(); }
         restore-focus => { log-close.focus-button(); }
-        advance-focus => { log-close.focus-button(); }
+        advance-focus => {
+            if log-save.has-keyboard-focus { log-close.focus-button(); }
+            else { log-save.focus-button(); }
+        }
         DialogPanel {
             width: min(560px, parent.width - 32px);
             height: min(460px, parent.height - 32px);
@@ -600,13 +650,31 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     spacing: Theme.space-2;
                     Text {
-                        horizontal-stretch: 1;
                         text: "Log";
                         color: Theme.text;
                         font-family: Theme.display-font;
                         font-size: 16px;
                         font-weight: 600;
                         vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: root.log-note;
+                        color: Theme.muted;
+                        font-family: Theme.body-font;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        accessible-role: text;
+                        accessible-label: root.log-note;
+                    }
+                    log-save := WorkbenchButton {
+                        text: "Save";
+                        enabled: root.log-text != "";
+                        handles-escape: true;
+                        clicked => { root.save-log(); }
+                        escape-pressed => { root.toggle-log(); }
                     }
                     log-close := WorkbenchButton {
                         text: "Close";

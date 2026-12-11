@@ -81,6 +81,26 @@ Hot-plug polls disk interfaces and volume names twice a second.
   volumes are found by their extent on the target disk, never by drive letter;
   their letters are removed while formatting (so Explorer does not offer to
   format them) and one is assigned when the job finishes.
+- **Old-BIOS fixes.** With "Add fixes for old BIOSes", the data partition
+  starts two tracks in, rounded up to the cluster size the file system will
+  have (`CEILING_ALIGN(bytes_per_track, ClusterSize) * 2`, where upstream's
+  `ClusterSize` is the default the drive properties list, 4 KB for NTFS: NTFS
+  refuses a partition that starts elsewhere with `FCC_ALIGNMENT_VIOLATION`, 0x25
+  in `format.h`). A one-track type 0xEA partition (or UEFI:NTFS) ends the disk.
+  Both are aligned to the track length that `DISK_GEOMETRY_EX` reports (`rufust_boot::bios::old_bios_layout`, ported from upstream's
+  `CreatePartition`). `IOCTL_DISK_SET_DRIVE_LAYOUT_EX` takes those offsets as
+  they are and fills in the CHS values.
+- **MBR boot code.** Windows installer media for BIOS gets upstream's Rufus
+  MBR by default, as Rufus 4.16 does (`use_rufus_mbr`), with the first
+  partition's boot flag at 0x80; the Windows 7 MBR is used when the
+  `disable_rufus_mbr` setting is on. The MBR is written through the disk
+  handle, which is also what is flushed (a flush on a dismounted volume handle
+  fails).
+- **Failed jobs.** A job that ends in an error, a cancellation included, gives
+  the new volumes the drive letters it took away, takes each volume's lock once
+  so a half-finished format keeps no claim on it, and asks Windows to reread
+  the disk's layout. `FormatEx` errors stop the format, as upstream's callback
+  does, and the failure message includes what the provider printed.
 - **File systems.** FAT, FAT32, exFAT, NTFS, and UDF come from Windows' own
   provider (`fmifs.dll` `FormatEx`). FAT32 over 32 GB, which Windows refuses,
   uses a built-in formatter ported from upstream's `FormatLargeFAT32`
@@ -91,25 +111,53 @@ Hot-plug polls disk interfaces and volume names twice a second.
   512-byte-sector VHD/VHDX images are attached read-only through
   `virtdisk.dll` and copied from their disk; differencing disks are refused.
 - **Windows installer media.** The shared `windows_media.rs` layout, copy,
-  customization, and boot-record code. On MBR, the UEFI:NTFS partition is
-  created as FAT12 for its files and switched to type 0xEF afterwards.
+  customization, boot-record, and FAT32 `install.wim` split code. On MBR,
+  the UEFI:NTFS partition is created as FAT12 for its files and switched to
+  type 0xEF afterwards.
+- **FreeDOS media.** One active FAT16/FAT32 partition on MBR, formatted by
+  Windows; the shared `rufust-boot` code writes the FreeDOS boot record and
+  files through the locked, dismounted volume (so Windows rereads the file
+  system afterwards), reads them back, and installs the Rufus MBR (the
+  Windows 7 MBR when the Rufus MBR is disabled). With the old-BIOS fixes the
+  partition starts two tracks in and is followed by the 0xEA partition. The
+  keyboard and code page come from `GetKeyboardLayoutName`,
+  `GetSystemDefaultLangID`, and `GetOEMCP`, as upstream reads them.
 - **Linux ISO media (ISO file copy).** The same layout and copy code, from
   `linux_media.rs`. Syslinux and GRUB boot code go to the MBR and the gap
   before the partition through the disk handle, and Syslinux's boot record
   and patched `ldlinux.sys` through the locked, still-mounted volume, like
-  the Windows boot records; BIOS loaders need 512-byte sectors.
+  the Windows boot records; BIOS loaders need 512-byte sectors. The old-BIOS layout and the extended label files are
+  shared with Windows media; the MBR stays Syslinux's or GRUB's.
 - **Verification.** Image writes are read back from the disk and hashed;
   copied files are read back after a dismount so the cache is not trusted.
+- **Bad-block test.** The shared test of `engine.rs` over the locked disk's
+  handle: one, two, or four passes with upstream's patterns, each written over
+  the whole disk and read back, block numbers stamped in the first pass, and
+  a stop at 256 bad blocks. A disk that passes has its first and last MiB
+  zeroed before it is partitioned.
+- **Extended label files.** When the request carries a label, `autorun.inf`
+  (UTF-16LE) and `autorun.ico` are written through the new volume's path after
+  the disk is rechecked, before its drive letter returns; Windows media adds
+  them before the copied files are read back. An image's own `autorun.inf`
+  stays.
 
 The desktop's VHD/VHDX capacity preview uses `OpenVirtualDisk` with
 get-info access, which needs no elevation.
 
 ## Desktop integration
 
-- File chooser: the common Open dialog, owned by the workbench window.
-- Theme: `RUFUST_THEME`, else the "app mode" (`AppsUseLightTheme`) setting.
+- File chooser: the common Open dialog, owned by the workbench window. The
+  Log window's Save uses the common Save dialog (it asks before replacing a
+  file) and writes Windows line endings.
+- Drag-and-drop: winit registers the window as an OLE drop target and reports
+  `DroppedFile`. The window never runs elevated, so Explorer can drop onto it
+  (UIPI would block a drop onto an elevated window).
+- Theme: `RUFUST_THEME`, else a theme chosen by hand and saved (Ctrl+Alt+D or
+  Switch theme), else the "app mode" (`AppsUseLightTheme`) setting.
 - Settings: `%APPDATA%\Rufust\settings.conf`, or a `settings.conf` that
   already sits beside `rufust.exe`, which makes that copy portable.
+- Persistent log (Ctrl+P): `rufust.log` in the same folder as `settings.conf`,
+  so a portable copy keeps its log beside its settings.
 - Regional options for the Windows User Experience dialog: the system and user
   locales, display language, keyboard layout, and time zone key name, read
   from Windows as upstream does.
@@ -143,8 +191,10 @@ powershell -ExecutionPolicy Bypass -File scripts\windows\vhd-tests.ps1
 
 They format with every provider and scheme, write raw, gzip, and VHDX images
 with read-back verification, build Windows installer media (MBR BIOS+UEFI with
-UEFI:NTFS, GPT UEFI, FAT32) from a synthetic ISO, run large FAT32 on a sparse
-40 GiB disk, and drive the window's pipe launcher through a format and a
+UEFI:NTFS, GPT UEFI, FAT32, and FAT32 with a synthetic `install.wim` split
+into `.swm` parts under a lowered size limit) from a synthetic ISO, build FreeDOS
+media on FAT16 and FAT32 and read it back through Windows' FAT driver, run large
+FAT32 on a sparse 40 GiB disk, and drive the window's pipe launcher through a format and a
 cancellation. CI runs them on every push.
 
 `scripts\windows\usb-tests.ps1 -DiskNumber N -Serial S` runs the same tests on
@@ -181,9 +231,11 @@ Authenticode-signed yet, so SmartScreen may warn on first launch.
 ## Open gates
 
 - The rest of the physical-media smoke test: a USB SSD or hard disk, a drive
-  over 32 GB (large FAT32), a full bad-block pass, and unplugging during a
-  write. The flash-drive run above covers format, image write, Windows media,
-  verification, and cancellation.
+  over 32 GB (large FAT32), a full multi-pass bad-block run on a physical
+  drive, and unplugging during a write. The flash-drive run above covers
+  format, image write, Windows media, verification, and cancellation.
+- Explorer showing the extended label and icon from `autorun.inf` on a
+  physical USB drive (the VHD tests check the files, not the shell).
 - Boot tests of Windows-built media in QEMU/OVMF and on hardware.
 - Authenticode signing of release executables and the installer.
 - ext2/3/4 and ReFS creation, drive capture, and the other features blocked

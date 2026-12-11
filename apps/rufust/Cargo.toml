@@ -21,6 +21,7 @@ rufust-helper-protocol = { path = "../../crates/rufust-helper-protocol" }
 rufust-helper = { path = "../../crates/rufust-helper" }
 rufust-platform = { path = "../../crates/rufust-platform" }
 rufust-image = { path = "../../crates/rufust-image" }
+rufust-boot = { path = "../../crates/rufust-boot" }
 slint = { version = "=1.9.2", default-features = false, features = ["backend-winit", "renderer-femtovg", "std", "accessibility", "compat-1-2"] }
 i-slint-backend-winit = { version = "=1.9.2", default-features = false }
 libc = "0.2"

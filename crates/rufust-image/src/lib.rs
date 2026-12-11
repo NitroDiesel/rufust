@@ -14,6 +14,7 @@ pub mod fat;
 pub mod isofs;
 pub mod linux;
 pub mod wim;
+pub mod wim_split;
 pub mod windows;
 
 #[derive(Debug, Error)]
@@ -51,6 +52,10 @@ pub struct ImageReport {
     pub linux_live: bool,
     pub persistence_supported: bool,
     pub largest_file_bytes: Option<u64>,
+    /// Why FAT32 media cannot hold this image's files, when it cannot. A
+    /// `sources/install.wim` over 4 GB alone does not block FAT32; it is
+    /// split into `install.swm` parts as upstream does.
+    pub fat32_blocker: Option<String>,
     /// Version, editions, and setup details of Windows installer ISOs.
     pub windows: Option<windows::WindowsImage>,
     /// How a non-Windows ISO boots, for ISO (file copy) mode.
@@ -139,6 +144,7 @@ pub fn analyze_file(path: &Path, file: &mut File) -> Result<ImageReport, ImageEr
         linux_live: false,
         persistence_supported: false,
         largest_file_bytes: None,
+        fat32_blocker: None,
         windows: None,
         linux: None,
         notes: Vec::new(),
@@ -222,6 +228,13 @@ pub fn analyze_file(path: &Path, file: &mut File) -> Result<ImageReport, ImageEr
             report.label_hint = read_iso_label(file)?;
             if let Some(listing) = isofs::list(file)? {
                 apply_listing(&mut report, &listing);
+                let limits = wim_split::SplitLimits::FAT32;
+                if report
+                    .largest_file_bytes
+                    .is_some_and(|size| size > limits.max_file)
+                {
+                    report.fat32_blocker = windows::fat32_split(file, &listing, limits).err();
+                }
                 if report.windows_installer {
                     report.windows = windows::inspect(file, &listing);
                 } else {
@@ -605,6 +618,12 @@ mod tests {
         assert!(report.has_bios);
         assert_eq!(report.preferred_filesystem, Some(FileSystem::Ntfs));
         assert_eq!(report.largest_file_bytes, Some(8_155_984_950));
+        // The stand-in install.wim is zeros, not a WIM, so it cannot be split.
+        let blocker = report.fat32_blocker.expect("FAT32 is blocked");
+        assert!(
+            blocker.contains("sources/install.wim") && blocker.contains("not a WIM"),
+            "{blocker}"
+        );
 
         // A file named like Windows is not treated as Windows media.
         let report = analyze_bytes("windows-11", &iso_fixture(b"NOT_WINDOWS"));
