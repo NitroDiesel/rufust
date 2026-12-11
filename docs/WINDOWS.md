@@ -96,6 +96,16 @@ Hot-plug polls disk interfaces and volume names twice a second.
   type 0xEF afterwards.
 - **Verification.** Image writes are read back from the disk and hashed;
   copied files are read back after a dismount so the cache is not trusted.
+- **Bad-block test.** The shared test of `engine.rs` over the locked disk's
+  handle: one, two, or four passes with upstream's patterns, each written over
+  the whole disk and read back, block numbers stamped in the first pass, and
+  a stop at 256 bad blocks. A disk that passes has its first and last MiB
+  zeroed before it is partitioned.
+- **Extended label files.** When the request carries a label, `autorun.inf`
+  (UTF-16LE) and `autorun.ico` are written through the new volume's path after
+  the disk is rechecked, before its drive letter returns; Windows media adds
+  them before the copied files are read back. An image's own `autorun.inf`
+  stays.
 
 The desktop's VHD/VHDX capacity preview uses `OpenVirtualDisk` with
 get-info access, which needs no elevation.
@@ -178,9 +188,11 @@ Authenticode-signed yet, so SmartScreen may warn on first launch.
 ## Open gates
 
 - The rest of the physical-media smoke test: a USB SSD or hard disk, a drive
-  over 32 GB (large FAT32), a full bad-block pass, and unplugging during a
-  write. The flash-drive run above covers format, image write, Windows media,
-  verification, and cancellation.
+  over 32 GB (large FAT32), a full multi-pass bad-block run on a physical
+  drive, and unplugging during a write. The flash-drive run above covers
+  format, image write, Windows media, verification, and cancellation.
+- Explorer showing the extended label and icon from `autorun.inf` on a
+  physical USB drive (the VHD tests check the files, not the shell).
 - Boot tests of Windows-built media in QEMU/OVMF and on hardware.
 - Authenticode signing of release executables and the installer.
 - ext2/3/4 and ReFS creation, drive capture, and the other features blocked

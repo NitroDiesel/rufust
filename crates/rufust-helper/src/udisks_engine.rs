@@ -10,7 +10,7 @@ use fs2::FileExt as _;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-use rufust_core::plan::ImageSourceKind;
+use rufust_core::plan::{BadBlockPasses, ImageSourceKind};
 use rufust_helper_protocol::WindowsCustomization;
 
 use super::*;
@@ -465,7 +465,7 @@ fn write_disk_image(
     target: &Target<'_>,
     source: WriteSource<'_>,
     verification: VerificationLevel,
-    bad_blocks: bool,
+    bad_blocks: Option<BadBlockPasses>,
     report: &mut Reporter<'_>,
 ) -> Result<(), HelperError> {
     report.stage(ProgressStage::Authorizing, "Opening the device");
@@ -473,8 +473,14 @@ fn write_disk_image(
     device.try_lock_exclusive().map_err(|error| {
         HelperError::Operation(format!("target is busy or could not be locked: {error}"))
     })?;
-    if bad_blocks {
-        test_bad_blocks(&device, target.identity.size_bytes, target.cancel, report)?;
+    if let Some(passes) = bad_blocks {
+        test_bad_blocks(
+            passes,
+            &device,
+            target.identity.size_bytes,
+            target.cancel,
+            report,
+        )?;
     }
     report.stage(ProgressStage::WritingImage, "Writing the image");
     let receipt = write_image(
@@ -500,14 +506,17 @@ fn write_disk_image(
     Ok(())
 }
 
-/// `badblocks -w`: write each pattern over the device, then read it back.
+/// Upstream's bad-block test: each pass writes a pattern over the device, then
+/// reads it back.
 fn test_bad_blocks(
+    passes: BadBlockPasses,
     device: &File,
     size: u64,
     cancel: &CancellationToken,
     report: &mut Reporter<'_>,
 ) -> Result<(), HelperError> {
     engine::test_bad_blocks(
+        passes,
         size,
         &mut vec![0u8; BAD_BLOCK_CHUNK],
         &mut vec![0u8; BAD_BLOCK_CHUNK],
@@ -575,13 +584,19 @@ fn format_volume(
 fn format_media(
     target: &Target<'_>,
     format: &FormatSpec,
-    bad_blocks: bool,
+    bad_blocks: Option<BadBlockPasses>,
     report: &mut Reporter<'_>,
 ) -> Result<(), HelperError> {
-    if bad_blocks {
+    if let Some(passes) = bad_blocks {
         report.stage(ProgressStage::Authorizing, "Opening the device");
         let device = target.open_raw()?;
-        test_bad_blocks(&device, target.identity.size_bytes, target.cancel, report)?;
+        test_bad_blocks(
+            passes,
+            &device,
+            target.identity.size_bytes,
+            target.cancel,
+            report,
+        )?;
     }
     check_cancel(target.cancel)?;
     let volume = if format.scheme == PartitionScheme::SuperFloppy {
@@ -606,13 +621,40 @@ fn format_media(
     };
     check_cancel(target.cancel)?;
     report.stage(ProgressStage::Formatting, format.filesystem.as_str());
-    format_volume(target.udisks, &volume, format)
+    format_volume(target.udisks, &volume, format)?;
+    if let Some(label) = &format.extended_label {
+        check_cancel(target.cancel)?;
+        add_label_files(target.udisks, &volume, label, report)?;
+    }
+    Ok(())
+}
+
+/// Mount the new volume as the desktop user, add the extended label files,
+/// and release it. Only a volume that cannot be released again is an error;
+/// one that cannot be mounted, or written, is logged, as upstream does.
+fn add_label_files(
+    udisks: &Udisks,
+    volume: &ObjectPath,
+    label: &str,
+    report: &mut Reporter<'_>,
+) -> Result<(), HelperError> {
+    let mounted = match Mounted::new(udisks, volume, "") {
+        Ok(mounted) => mounted,
+        Err(error) => {
+            report.log(format!(
+                "Could not mount the new volume for the extended label files: {error}"
+            ));
+            return Ok(());
+        }
+    };
+    engine::add_extended_label(&mounted.path, label, &mut Vec::new(), report);
+    mounted.unmount()
 }
 
 struct WindowsMediaOptions<'a> {
     format: &'a FormatSpec,
     verification: VerificationLevel,
-    bad_blocks: bool,
+    bad_blocks: Option<BadBlockPasses>,
     customization: Option<&'a WindowsCustomization>,
 }
 
@@ -641,10 +683,10 @@ fn write_windows_media(
     )?;
     let (needs, layout) = (plan.needs, plan.layout);
 
-    if bad_blocks {
+    if let Some(passes) = bad_blocks {
         report.stage(ProgressStage::Authorizing, "Opening the device");
         let device = target.open_raw()?;
-        test_bad_blocks(&device, target.identity.size_bytes, cancel, report)?;
+        test_bad_blocks(passes, &device, target.identity.size_bytes, cancel, report)?;
     }
     check_cancel(cancel)?;
 
@@ -713,7 +755,10 @@ fn write_windows_media(
 
     report.stage(ProgressStage::ExtractingFiles, "Copying Windows files");
     let mounted = Mounted::new(udisks, &data, "")?;
-    let copies = copy_windows_files(&mut plan, &mounted.path, cancel, report)?;
+    let mut copies = copy_windows_files(&mut plan, &mounted.path, cancel, report)?;
+    if let Some(label) = &format.extended_label {
+        engine::add_extended_label(&mounted.path, label, &mut copies, report);
+    }
     let written_root = mounted.path.clone();
     report.stage(ProgressStage::Syncing, "Flushing the copied files");
     mounted.unmount()?;
@@ -846,6 +891,40 @@ mod tests {
         file
     }
 
+    /// A label no file system stores whole.
+    const EXTENDED_LABEL: &str = "Windows media – étiquette 日本語, over 32 characters";
+
+    /// The engine's real file I/O (positional writes, `fsync`, dropping the
+    /// page cache) under a two-pass bad-block test, on a regular file.
+    #[test]
+    fn a_two_pass_bad_block_test_runs_through_the_file_closures() {
+        let size = 5 * MIB as usize;
+        let file = tempfile_with(&vec![0x11; size]);
+        let mut sink: EventSink = Box::new(|_| {});
+        let mut report = Reporter {
+            job_id: JobId::new(1),
+            sink: &mut sink,
+            step: 0,
+            total: 1,
+        };
+        test_bad_blocks(
+            BadBlockPasses::Two,
+            &file,
+            size as u64,
+            &CancellationToken::new(),
+            &mut report,
+        )
+        .expect("healthy file");
+        let mut content = vec![0u8; size];
+        file.read_exact_at(&mut content, 0).expect("read back");
+        // The last pass is 0xaa; the first and last MiB are zeroed again.
+        assert!(content[..MIB as usize].iter().all(|byte| *byte == 0));
+        assert!(content[size - MIB as usize..].iter().all(|byte| *byte == 0));
+        assert!(content[MIB as usize..size - MIB as usize]
+            .iter()
+            .all(|byte| *byte == 0xaa));
+    }
+
     struct LoopDisk<'a> {
         udisks: &'a Udisks,
         block: ObjectPath,
@@ -971,6 +1050,7 @@ mod tests {
             cluster_size: None,
             persistence_bytes: 0,
             quick_format: true,
+            extended_label: None,
         };
         let customization = WindowsCustomization {
             bypass_requirements: true,
@@ -997,7 +1077,7 @@ mod tests {
             WindowsMediaOptions {
                 format: &format,
                 verification: VerificationLevel::FullReadback,
-                bad_blocks: false,
+                bad_blocks: None,
                 customization: Some(&customization),
             },
             &mut report,
@@ -1048,6 +1128,118 @@ mod tests {
         );
         mounted.unmount().expect("unmount data");
         drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A plain format through the real daemon, with and without the extended
+    /// label files: the volume is mounted as the user, `autorun.inf` carries
+    /// the label as typed (the file system keeps its shortened one), and the
+    /// icon is the Rufus icon set.
+    #[test]
+    #[ignore = "needs udisks2 and an active desktop session; attaches loop devices"]
+    fn loop_device_format_adds_the_extended_label_files_on_request() {
+        let udisks = Udisks::connect().expect("udisks2");
+        let dir = std::env::temp_dir().join(format!("rufust-udisks-label-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("fixture directory");
+        for (scheme, filesystem) in [
+            (PartitionScheme::Gpt, FileSystem::Fat32),
+            (PartitionScheme::Mbr, FileSystem::ExFat),
+            (PartitionScheme::Gpt, FileSystem::Ntfs),
+            (PartitionScheme::SuperFloppy, FileSystem::Fat32),
+        ] {
+            let disk_file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(dir.join("disk.img"))
+                .expect("backing file");
+            disk_file.set_len(128 * MIB).expect("size backing file");
+            let block = udisks.loop_setup(&disk_file).expect("loop setup");
+            let disk = LoopDisk {
+                udisks: &udisks,
+                block,
+            };
+            let number = udisks.device_number(&disk.block).expect("device number");
+            let identity = DeviceIdentity {
+                node: PathBuf::from("/dev/loop"),
+                sysfs_path: PathBuf::from("/sys/devices/virtual/block/loop"),
+                kernel_name: "loop".into(),
+                major: libc::major(number),
+                minor: libc::minor(number),
+                size_bytes: udisks.size(&disk.block).expect("size"),
+                logical_sector_size: 512,
+                model: String::new(),
+                vendor: String::new(),
+                serial: String::new(),
+                transport: String::new(),
+                removable: true,
+                read_only: false,
+            };
+            let cancel = CancellationToken::new();
+            let target = Target {
+                udisks: &udisks,
+                disk: &disk.block,
+                identity: &identity,
+                cancel: &cancel,
+            };
+            for wanted in [true, false] {
+                let format = FormatSpec {
+                    scheme,
+                    boot_mode: BootMode::NonBootable,
+                    filesystem,
+                    label: filesystem.volume_label(EXTENDED_LABEL),
+                    cluster_size: None,
+                    persistence_bytes: 0,
+                    quick_format: true,
+                    extended_label: wanted.then(|| EXTENDED_LABEL.to_owned()),
+                };
+                let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let collected = std::sync::Arc::clone(&events);
+                let mut sink: EventSink = Box::new(move |event| {
+                    collected.lock().expect("events").push(event);
+                });
+                let mut report = Reporter {
+                    job_id: JobId::new(1),
+                    sink: &mut sink,
+                    step: 0,
+                    total: 5,
+                };
+                format_media(&target, &format, None, &mut report)
+                    .unwrap_or_else(|error| panic!("{scheme:?} {filesystem:?}: {error}"));
+
+                let volume = if scheme == PartitionScheme::SuperFloppy {
+                    disk.block.clone()
+                } else {
+                    udisks
+                        .partitions(&disk.block)
+                        .expect("partitions")
+                        .into_iter()
+                        .next()
+                        .expect("data partition")
+                };
+                let mounted = Mounted::new(&udisks, &volume, "ro")
+                    .unwrap_or_else(|error| panic!("{scheme:?} {filesystem:?} mount: {error}"));
+                let inf = std::fs::read(mounted.path.join("autorun.inf"));
+                let ico = std::fs::read(mounted.path.join("autorun.ico"));
+                mounted.unmount().expect("unmount");
+                if wanted {
+                    assert_eq!(
+                        inf.expect("autorun.inf"),
+                        crate::autorun::inf(EXTENDED_LABEL),
+                        "{scheme:?} {filesystem:?}"
+                    );
+                    assert_eq!(ico.expect("autorun.ico"), crate::autorun::icon());
+                    let logged = events.lock().expect("events").iter().any(|event| {
+                        matches!(event, HelperEvent::Log { line, .. }
+                            if line == "Created autorun.inf and autorun.ico")
+                    });
+                    assert!(logged);
+                } else {
+                    assert!(inf.is_err() && ico.is_err(), "{scheme:?} {filesystem:?}");
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1127,6 +1319,7 @@ mod tests {
             cluster_size: None,
             persistence_bytes: 0,
             quick_format: true,
+            extended_label: None,
         };
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let collected = std::sync::Arc::clone(&events);
@@ -1147,7 +1340,7 @@ mod tests {
             WindowsMediaOptions {
                 format: &format,
                 verification: VerificationLevel::FullReadback,
-                bad_blocks: false,
+                bad_blocks: None,
                 customization: None,
             },
             &mut report,
@@ -1252,6 +1445,7 @@ mod tests {
             cluster_size: None,
             persistence_bytes: 0,
             quick_format: true,
+            extended_label: None,
         };
         let mut iso = File::open(&iso_path).expect("open ISO");
         let listing = isofs::list(&mut iso).expect("list").expect("listing");
@@ -1288,7 +1482,7 @@ mod tests {
             WindowsMediaOptions {
                 format: &format,
                 verification: VerificationLevel::None,
-                bad_blocks: false,
+                bad_blocks: None,
                 customization: Some(&customization),
             },
             &mut report,
@@ -1383,6 +1577,7 @@ mod tests {
                 cluster_size: None,
                 persistence_bytes: 0,
                 quick_format: true,
+                extended_label: Some(EXTENDED_LABEL.into()),
             };
             let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let collected = std::sync::Arc::clone(&events);
@@ -1402,7 +1597,7 @@ mod tests {
                 WindowsMediaOptions {
                     format: &format,
                     verification: VerificationLevel::FullReadback,
-                    bad_blocks: false,
+                    bad_blocks: None,
                     customization: None,
                 },
                 &mut report,
@@ -1515,6 +1710,15 @@ mod tests {
                     .unwrap_or_else(|error| panic!("{}: {error}", entry.path));
                 assert!(actual == expected, "{} differs", entry.path);
             }
+            // The extended label files were written with the rest and read back.
+            assert_eq!(
+                std::fs::read(mounted.path.join("autorun.inf")).expect("autorun.inf"),
+                crate::autorun::inf(EXTENDED_LABEL)
+            );
+            assert_eq!(
+                std::fs::read(mounted.path.join("autorun.ico")).expect("autorun.ico"),
+                crate::autorun::icon()
+            );
             mounted.unmount().expect("unmount data");
             // Optionally keep the media for a firmware boot test, with a
             // real EFI application standing in for Windows Setup.
