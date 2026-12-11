@@ -153,7 +153,24 @@ target\release\rufust.exe
 ```
 
 `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D
-warnings` run unelevated. The end-to-end tests need an elevated PowerShell;
+warnings` run unelevated. So does the accessibility regression test for
+[#40](https://github.com/NitroDiesel/rufust/issues/40), which needs a desktop
+session but writes to no disk:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\windows\accessibility-tests.ps1 target\release\rufust.exe
+```
+
+It acts as a UI Automation client, as Narrator does, so AccessKit builds its
+tree. It reads every node, then opens and closes About and Log and toggles the
+Advanced panel and the theme, checking that each dialog appears, takes focus,
+and goes away while the app keeps running. These dialogs take focus the same
+way the Start confirmation and Windows User Experience dialogs do. Slint
+1.9.2 aborted at the first one with "Focused id ... is not in the node list".
+The script sends no keystrokes and keeps its settings in a temporary
+`%APPDATA%`.
+
+The end-to-end tests need an elevated PowerShell;
 they create and attach throwaway VHDX disks and refuse every disk that is not
 file-backed virtual storage:
 

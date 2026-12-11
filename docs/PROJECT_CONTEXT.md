@@ -250,8 +250,8 @@ WS_MINIMIZEBOX` without `WS_THICKFRAME`): a fixed 560x720 logical-pixel dialog
 that can be minimized but not resized or maximized, with Drive properties,
 Format options, and Status sections. Content that does not fit, such as Expert
 options, scrolls inside the window. Tokens live in
-`apps/rufust/ui/theme.slint`. The std-widgets palette cannot be restyled
-in Slint 1.9, so selects, text fields, checkboxes, and the workbench scrollbar
+`apps/rufust/ui/theme.slint`. The std-widgets palette cannot take these
+tokens, so selects, text fields, checkboxes, and the workbench scrollbar
 are custom components in `components.slint`. Selects step through choices with
 Up/Down/Home/End and open their list with Space, Enter, or Alt+Down. Preserve
 these resolved decisions:
@@ -409,11 +409,20 @@ git diff --check
 ```
 
 On Windows, run the same `cargo fmt`, `cargo test`, `cargo clippy`, and
-`cargo build --release` gates, then the elevated end-to-end tests:
+`cargo build --release` gates, the unelevated accessibility test, then the
+elevated end-to-end tests:
 
 ```powershell
+powershell -ExecutionPolicy Bypass -File scripts/windows/accessibility-tests.ps1 target/release/rufust.exe
 powershell -ExecutionPolicy Bypass -File scripts/windows/vhd-tests.ps1
 ```
+
+The toolchain is Rust 1.88 (`rust-toolchain.toml`, workspace `rust-version`,
+the AppImage builder, the Debian recipe, and the Debian CI image), the minimum
+for the pinned Slint 1.15.1. Slint 1.9.2's AccessKit aborted the app when a
+dialog opened under a screen reader
+([#40](https://github.com/NitroDiesel/rufust/issues/40)); keep accessibility
+enabled and run the accessibility test after any Slint upgrade.
 
 Changes to desktop metadata or authorization also require:
 

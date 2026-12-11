@@ -97,6 +97,11 @@ jobs:
         run: |
           $version = & target\release\rufust.exe --version | Out-String
           if ($version.Trim() -notmatch '^rufust \d+\.\d+\.\d+$') { throw "unexpected version: $version" }
+      # Issue #40: a UI Automation client makes AccessKit build its tree, as
+      # Narrator does, while dialogs open and take focus.
+      - name: Accessibility tree with dialogs
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\accessibility-tests.ps1 target\release\rufust.exe
       # Runners are elevated, so the engine can be exercised end to end on
       # disposable VHDX disks; the tests refuse any other disk.
       - name: Virtual disk integration
@@ -111,7 +116,7 @@ jobs:
       matrix:
         include:
           - distro: Debian
-            image: rust:1.85-bookworm
+            image: rust:1.88-bookworm
             script: scripts/ci/debian.sh
           - distro: Fedora
             image: fedora:42
