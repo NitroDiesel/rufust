@@ -347,10 +347,18 @@ These are known follow-ups, not claims that the current release is broken:
   still open. Rufust does not rewrite `boot.wim`, so the hardware bypass
   always uses upstream's `RunSynchronous` fallback from the root
   `autounattend.xml`.
-- Desktop theme startup currently uses `RUFUST_THEME` or `GTK_THEME`.
-  On Windows it uses `RUFUST_THEME` or the app-mode setting.
-  Portal-backed system theme detection and persistence of a manual
-  system/light/dark preference remain unimplemented.
+- Desktop theme startup uses `RUFUST_THEME`, else the saved manual choice
+  (`theme=` in `settings.conf`: system, light, or dark), else `GTK_THEME` on
+  Linux or the app-mode setting on Windows. Portal-backed system theme
+  detection remains unimplemented.
+- Desktop conveniences (unreleased): winit window events (`window_events.rs`)
+  feed dropped files and the Rufus key chords (`shortcuts.rs`) to the main
+  loop; the Log window can save its text and, opt-in, append sessions to
+  `rufust.log` (`session_log.rs`). Winit has no Wayland drag-and-drop, so a
+  native Wayland window takes images through Select only. Settings keep only
+  what upstream remembers plus units and theme; nothing that gates a safety
+  confirmation is saved. Unbound chords and unported settings wait for their
+  feature; the list is in `PARITY.md`.
 - `rufust-i18n` contains catalog groundwork but the Slint application still has
   hard-coded English strings. Wire one catalog source before claiming
   localization.

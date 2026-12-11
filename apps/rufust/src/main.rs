@@ -10,12 +10,16 @@ mod helper_client;
 mod hotplug;
 mod image_inspection;
 mod regional;
+mod session_log;
 mod settings;
+mod shortcuts;
 mod state;
 mod units;
+mod window_events;
 mod wue;
 
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -24,11 +28,19 @@ use helper_client::{RunningHelper, WorkerMessage};
 use hotplug::BlockDeviceWatcher;
 use rufust_core::plan::BadBlockPasses;
 use rufust_helper_protocol::{HelperEvent, HelperResult};
+use shortcuts::Shortcut;
 use slint::{
     CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
 };
+use window_events::WindowAction;
 
 use state::{AppState, BootSelection, DeviceListLabel};
+
+/// An image inspection's result, tagged with the generation that asked for it.
+type InspectionResult = (
+    u64,
+    Result<rufust_image::ImageReport, rufust_image::ImageError>,
+);
 
 mod generated_ui {
     #![allow(clippy::todo, clippy::unwrap_used)]
@@ -92,7 +104,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let wue_session = Rc::new(RefCell::new(None::<WueSession>));
     let (helper_sender, helper_receiver) = mpsc::channel::<WorkerMessage>();
     let (checksum_sender, checksum_receiver) = mpsc::channel::<Result<String, String>>();
-    let (image_sender, image_receiver) = mpsc::channel();
+    let (image_sender, image_receiver) = mpsc::channel::<InspectionResult>();
     let (device_change_sender, device_change_receiver) = mpsc::sync_channel::<()>(1);
     let _device_watcher = match BlockDeviceWatcher::spawn(device_change_sender) {
         Ok(watcher) => Some(watcher),
@@ -151,11 +163,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Destructive writes run in a separate worker that Windows elevates only after you approve it. The window itself never runs as administrator.".into(),
         );
     }
-    ui.set_dark_mode(
-        std::env::var("RUFUST_THEME")
-            .map(|value| !value.eq_ignore_ascii_case("light"))
-            .unwrap_or_else(|_| desktop::prefers_dark()),
-    );
+    // A saved choice yields to RUFUST_THEME, which a launcher or test sets.
+    ui.set_dark_mode(state.borrow().settings.theme.is_dark(
+        std::env::var("RUFUST_THEME").ok().as_deref(),
+        desktop::prefers_dark(),
+    ));
+    ui.set_show_advanced(state.borrow().settings.show_advanced);
+    let (action_sender, action_receiver) = mpsc::channel::<WindowAction>();
+    window_events::install(ui.window(), action_sender);
 
     refresh_filesystems(&ui, &state.borrow());
     apply_state_to_ui(&ui, &state.borrow());
@@ -257,6 +272,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // Dropped files and cheat-mode chords, queued by the window's event filter.
+    let window_action_timer = Timer::default();
+    {
+        let ui_weak = ui.as_weak();
+        let state = Rc::clone(&state);
+        let image_sender = image_sender.clone();
+        window_action_timer.start(TimerMode::Repeated, Duration::from_millis(40), move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut dropped = Vec::new();
+            while let Ok(action) = action_receiver.try_recv() {
+                match action {
+                    WindowAction::DroppedFile(path) => dropped.push(path),
+                    WindowAction::Shortcut(shortcut) => run_shortcut(&ui, &state, shortcut),
+                }
+            }
+            // One image at a time, as upstream takes the first file of a drop.
+            if let Some(path) = dropped.first() {
+                accept_dropped_image(&ui, &state, &image_sender, path, dropped.len() - 1);
+            }
+        });
+    }
+
     let device_change_timer = Timer::default();
     {
         let ui_weak = ui.as_weak();
@@ -337,26 +376,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 match desktop::pick_image_file() {
                     Ok(Some(path)) => {
-                        let mut st = state.borrow_mut();
-                        let Some((generation, cancel)) = st.begin_image_inspection(path.clone())
-                        else {
-                            return;
-                        };
-                        apply_state_to_ui(&ui, &st);
-                        let sender = image_sender.clone();
-                        if let Err(error) = std::thread::Builder::new()
-                            .name("image-inspection".into())
-                            .spawn(move || {
-                                let result = image_inspection::inspect(&path, &cancel);
-                                let _ = sender.send((generation, result));
-                            })
-                        {
-                            st.finish_image_inspection(
-                                generation,
-                                Err(rufust_image::ImageError::Io(error)),
-                            );
-                            apply_state_to_ui(&ui, &st);
-                        }
+                        begin_inspection(&ui, &mut state.borrow_mut(), &image_sender, path);
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -462,7 +482,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 st.check_bad_blocks = ui.get_check_bad_blocks();
                 st.read_extended_label(ui.get_extended_label());
                 st.verify_write = ui.get_verify_write();
+                // Upstream reports this checkbox like its Alt+F chord.
+                let hdd_changed = st.list_usb_hdd != ui.get_list_usb_hdd();
                 st.list_usb_hdd = ui.get_list_usb_hdd();
+                if hdd_changed {
+                    let message =
+                        shortcuts::toggle_message(Shortcut::ListUsbHardDrives, st.list_usb_hdd);
+                    st.push_log(message);
+                }
                 st.list_fixed_disks = ui.get_list_fixed_disks();
                 st.volume_label = ui.get_volume_label().to_string();
                 st.recompute();
@@ -510,7 +537,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 st.windows_customization = None;
                 if st.build_confirm().is_ok() {
                     // Upstream asks before the destructive confirmation.
-                    if let Some(prompt) = st.wue_prompt(ui.get_show_advanced()) {
+                    let expert = st.expert(ui.get_show_advanced());
+                    if let Some(prompt) = st.wue_prompt(expert) {
                         open_wue(&ui, &mut wue_session.borrow_mut(), prompt);
                         return;
                     }
@@ -651,9 +679,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let ui_weak = ui.as_weak();
+        let state = state.clone();
         ui.on_toggle_log(move || {
             if let Some(ui) = ui_weak.upgrade() {
-                ui.set_show_log(!ui.get_show_log());
+                toggle_log(&ui, &state.borrow());
+            }
+        });
+    }
+    {
+        // Upstream's IDC_LOG_SAVE: write the log to a file the user chooses.
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_save_log(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let lines = state.borrow().log.clone();
+                if lines.is_empty() {
+                    return;
+                }
+                let note = match desktop::pick_log_save_path(session_log::FILE_NAME) {
+                    Ok(Some(path)) => match session_log::save(&path, &lines) {
+                        Ok(()) => format!("Saved to {}", path.display()),
+                        Err(error) => format!("Could not save the log: {error}"),
+                    },
+                    Ok(None) => return,
+                    Err(error) => error,
+                };
+                ui.set_log_note(note.into());
             }
         });
     }
@@ -667,9 +718,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let ui_weak = ui.as_weak();
+        let state = state.clone();
         ui.on_toggle_advanced(move || {
             if let Some(ui) = ui_weak.upgrade() {
-                ui.set_show_advanced(!ui.get_show_advanced());
+                let show = !ui.get_show_advanced();
+                ui.set_show_advanced(show);
+                state.borrow_mut().set_show_advanced(show);
             }
         });
     }
@@ -714,9 +768,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let ui_weak = ui.as_weak();
+        let state = state.clone();
         ui.on_toggle_theme(move || {
             if let Some(ui) = ui_weak.upgrade() {
-                ui.set_dark_mode(!ui.get_dark_mode());
+                let dark = !ui.get_dark_mode();
+                ui.set_dark_mode(dark);
+                state.borrow_mut().remember_theme(dark);
             }
         });
     }
@@ -757,8 +814,146 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    ui.run()?;
+    let result = ui.run();
+    // The window is closed; with the persistent log on, keep this session's.
+    state.borrow().persist_session_log();
+    result?;
     Ok(())
+}
+
+/// Start inspecting a chosen or dropped image on its own thread. The result
+/// comes back through `image_sender` and the image timer.
+fn begin_inspection(
+    ui: &AppWindow,
+    st: &mut AppState,
+    image_sender: &mpsc::Sender<InspectionResult>,
+    path: PathBuf,
+) {
+    let Some((generation, cancel)) = st.begin_image_inspection(path.clone()) else {
+        return;
+    };
+    apply_state_to_ui(ui, st);
+    let sender = image_sender.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("image-inspection".into())
+        .spawn(move || {
+            let result = image_inspection::inspect(&path, &cancel);
+            let _ = sender.send((generation, result));
+        })
+    {
+        st.finish_image_inspection(generation, Err(rufust_image::ImageError::Io(error)));
+        apply_state_to_ui(ui, st);
+    }
+}
+
+/// What the window is doing, for the shortcut and drop guards.
+fn window_context(ui: &AppWindow, st: &AppState) -> shortcuts::Context {
+    shortcuts::Context {
+        busy: st.is_busy,
+        inspecting: st.image_inspecting,
+        log_open: ui.get_show_log(),
+        other_modal_open: ui.get_show_confirm()
+            || ui.get_show_about()
+            || ui.get_show_wue()
+            || ui.get_show_silent_warning(),
+    }
+}
+
+/// A file dropped on the window (upstream's `WM_DROPFILES`) goes through the
+/// same inspection as one chosen with Select, and is ignored whenever Select
+/// would be unavailable.
+fn accept_dropped_image(
+    ui: &AppWindow,
+    state: &Rc<RefCell<AppState>>,
+    image_sender: &mpsc::Sender<InspectionResult>,
+    path: &Path,
+    ignored_files: usize,
+) {
+    let mut st = state.borrow_mut();
+    if !window_events::accepts_drop(window_context(ui, &st)) {
+        st.push_log("Dropped file ignored: an operation or dialog is open.".into());
+        return;
+    }
+    if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        st.push_log(format!(
+            "Dropped item ignored: '{}' is not a file.",
+            path.display()
+        ));
+        apply_state_to_ui(ui, &st);
+        return;
+    }
+    if ignored_files > 0 {
+        st.push_log(format!(
+            "Only one image can be selected: ignoring {ignored_files} more dropped file(s)."
+        ));
+    }
+    // Upstream's "Image provided" line, then the same steps as Select.
+    st.push_log(format!("Image provided: '{}'", path.display()));
+    st.prepare_for_dropped_image();
+    begin_inspection(ui, &mut st, image_sender, path.to_path_buf());
+}
+
+/// Open or close the Log window. It shows a note when the persistent log is
+/// on, so the user can see their log will be written to disk.
+fn toggle_log(ui: &AppWindow, st: &AppState) {
+    ui.set_log_note(log_note(st).into());
+    ui.set_show_log(!ui.get_show_log());
+}
+
+fn log_note(st: &AppState) -> String {
+    if st.settings.persistent_log {
+        format!(
+            "Persistent log on: appended to {} on exit",
+            session_log::FILE_NAME
+        )
+    } else {
+        String::new()
+    }
+}
+
+/// Run a cheat-mode chord (see `shortcuts`), unless the window is in a state
+/// where it must not act. Each toggle writes upstream's "<feature> enabled"
+/// or "<feature> disabled" line to the log and the status line.
+fn run_shortcut(ui: &AppWindow, state: &Rc<RefCell<AppState>>, shortcut: Shortcut) {
+    let mut st = state.borrow_mut();
+    if !shortcut.allowed(window_context(ui, &st)) {
+        return;
+    }
+    let toggled = match shortcut {
+        Shortcut::ToggleLog => {
+            toggle_log(ui, &st);
+            return;
+        }
+        Shortcut::PersistentLog => {
+            let on = st.toggle_persistent_log();
+            ui.set_log_note(log_note(&st).into());
+            on
+        }
+        Shortcut::ListUsbHardDrives => {
+            let on = !ui.get_list_usb_hdd();
+            ui.set_list_usb_hdd(on);
+            st.list_usb_hdd = on;
+            on
+        }
+        Shortcut::ExpertMode => st.toggle_expert_mode(),
+        Shortcut::DarkMode => {
+            let dark = !ui.get_dark_mode();
+            ui.set_dark_mode(dark);
+            st.remember_theme(dark);
+            dark
+        }
+    };
+    let message = shortcuts::toggle_message(shortcut, toggled);
+    st.push_log(message.clone());
+    if !st.is_busy {
+        st.status_line = message;
+    }
+    if shortcut == Shortcut::ListUsbHardDrives {
+        // Rescans, then shows the status line and log with the new list.
+        refresh_devices_ui(ui, &mut st);
+    } else {
+        apply_state_to_ui(ui, &st);
+    }
 }
 
 /// The open Windows User Experience dialog.

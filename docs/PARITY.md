@@ -60,14 +60,14 @@ remains the authority on what a release enables.
 | Upstream feature | Status | Notes |
 |---|---|---|
 | MD5/SHA-1/SHA-256/SHA-512 checksums | done | |
-| Log window | done | Persistent log planned. |
+| Log window | done | Save button (native save dialog) and the opt-in persistent log (Ctrl+P, appended to `rufust.log` beside the settings). Upstream rewrites `rufus.log` on every exit; Rufust writes nothing unless asked, per SAFETY.md. Upstream's Clear button is not ported. |
 | About dialog | done | |
-| Light/dark theme | done | Linux addition. |
+| Light/dark theme | done | Linux addition. A manual choice is remembered (system, light, or dark; upstream's `DarkMode`, which only Ctrl+Alt+D sets). |
 | Drive capture to VHD/VHDX/ISO/FFU | planned | Needs a user-opened output descriptor. |
 | Language selection (i18n) | planned | `rufust-i18n` groundwork only. |
 | Update check | planned | Native packages update through the distribution. |
-| Settings persistence and expert/cheat-mode shortcuts | partial | Display units (0.1.8) and Windows User Experience choices (1.0.0) persist; other settings and shortcuts planned. |
-| Drag-and-drop image selection | planned | |
+| Settings persistence and expert/cheat-mode shortcuts | partial | Remembered: display units, Windows User Experience choices (never the silent install), the open Advanced section, expert mode, the persistent log, and a manual theme. Upstream does not remember quick format, the label, the cluster size, the file system, USB-hard-disk listing, or the last image folder (Windows and the portal remember the folder), so Rufust does not either. Bound chords: Ctrl+L, Ctrl+P, Alt+F, Ctrl+Alt+E, Ctrl+Alt+D, each logging "<feature> enabled/disabled". The other Alt/Ctrl chords stay unbound until their feature exists: Rufus MBR (Alt+A), fake-drive detection (Alt+B), dual UEFI/BIOS mode (Alt+E), extra hashes (Alt+H), ISO/DD mode (Alt+I), Joliet and Rock Ridge (Alt+J/K), large FAT32 (Alt+L), boot marker (Alt+M), file indexing (Alt+Q), timestamps (Alt+T), VDS (Alt+V), zeroing (Alt+Z), non-USB removable drives (Ctrl+Alt+F), and the rest. |
+| Drag-and-drop image selection | done | The first dropped file is selected like Select. Works on Windows and X11; winit has no Wayland drag-and-drop, so a native Wayland window needs Select. |
 
 ## Linux additions
 

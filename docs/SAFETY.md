@@ -85,6 +85,8 @@ The silent installer retains three separate acknowledgements: other destination 
 
 Logs include the operation plan, stable device identity, tools/versions, stage transitions, byte counts, warnings, and error causes. They exclude authorization tokens, user passwords, full network credentials, and unrelated device contents. Persistent logging is opt-in.
 
+The desktop writes its log to disk in exactly two cases, both chosen by the user: the Log window's Save button, which writes the log shown to a file picked in the native save dialog, and the persistent log (Ctrl+P, off by default), which appends each session's log to `rufust.log` beside `settings.conf` when the window closes, rotating at 1 MiB. Upstream Rufus rewrites `rufus.log` on every exit; Rufust deliberately does not. Both write from the unprivileged desktop process as the desktop user. The log is the Log window's text, so it also holds what the user chose (the image path, the local account name for the Windows User Experience dialog, device identity) but never a password, token, or device contents, because none is ever logged. Settings persistence never stores a choice that gates a safety confirmation: the silent install, quick format, the verification and bad-block checks, and the USB-hard-disk and fixed-disk listing always start from their defaults. Dropping an image on the window runs the same inspection as Select and is ignored during an operation or any dialog.
+
 ## udisks2 path
 
 No code of ours runs as root. The desktop never opens a block device node
