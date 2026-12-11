@@ -124,6 +124,9 @@ pub struct AppState {
     pub settings: Settings,
     /// Accepted Windows User Experience choices for the next write.
     pub windows_customization: Option<WindowsCustomization>,
+    /// Write the selected ISOHybrid in ISO (file copy) mode rather than DD
+    /// mode, as chosen in upstream's "ISOHybrid image detected" dialog.
+    pub hybrid_iso_mode: bool,
     pub status_tone: String,
     pub status_active: bool,
     pub status_line: String,
@@ -177,6 +180,7 @@ impl AppState {
             last_sample: None,
             settings: Settings::load(),
             windows_customization: None,
+            hybrid_iso_mode: false,
             status_tone: "neutral".into(),
             status_active: false,
             status_line: "Select a device and image, then Start.".into(),
@@ -346,6 +350,7 @@ impl AppState {
         self.image_inspecting = true;
         self.image_path = Some(path);
         self.image_report = None;
+        self.hybrid_iso_mode = false;
         self.image_summary = "Inspecting image…".into();
         self.image_notes.clear();
         self.recompute();
@@ -400,6 +405,18 @@ impl AppState {
                 }
                 if report.windows_installer {
                     // Upstream's default for current Windows media.
+                    self.partition_scheme_label = "GPT".into();
+                    self.target_system_label = "UEFI (non CSM)".into();
+                } else if report.linux.is_some() && report.has_bios {
+                    // Upstream prefers MBR for images that boot from BIOS.
+                    self.partition_scheme_label = "MBR".into();
+                    self.target_system_label = if report.has_efi {
+                        "BIOS or UEFI"
+                    } else {
+                        "BIOS (CSM)"
+                    }
+                    .into();
+                } else if report.linux.is_some() {
                     self.partition_scheme_label = "GPT".into();
                     self.target_system_label = "UEFI (non CSM)".into();
                 }
@@ -582,12 +599,16 @@ impl AppState {
 
         match self.image_report.as_ref().map(|report| report.kind) {
             None => None,
-            Some(ImageSourceKind::Raw | ImageSourceKind::IsoHybrid) => None,
+            Some(ImageSourceKind::Raw) => None,
+            Some(ImageSourceKind::IsoHybrid) => self
+                .hybrid_iso_mode
+                .then(|| self.file_copy_unavailable_reason())
+                .flatten(),
             Some(ImageSourceKind::CompressedRaw) => {
                 (!self.capabilities.supports(Capability::CompressedImageWrite))
                     .then(|| "Install the matching decompressor for this image.".into())
             }
-            Some(ImageSourceKind::Iso) => self.windows_media_unavailable_reason(),
+            Some(ImageSourceKind::Iso) => self.file_copy_unavailable_reason(),
             Some(ImageSourceKind::Vhd | ImageSourceKind::Vhdx) => {
                 (!self.capabilities.supports(Capability::VirtualDiskWrite)).then(|| {
                     "Install qemu-nbd, nbdinfo, and nbdcopy to write this virtual disk. Container bytes are never copied as a disk image.".into()
@@ -606,6 +627,79 @@ impl AppState {
             }
             Some(ImageSourceKind::None) => Some("Select a supported disk image.".into()),
         }
+    }
+
+    /// Why the image cannot be written in ISO (file copy) mode with the
+    /// selected options.
+    fn file_copy_unavailable_reason(&self) -> Option<String> {
+        let report = self.image_report.as_ref()?;
+        if report.windows_installer {
+            self.windows_media_unavailable_reason()
+        } else {
+            self.linux_media_unavailable_reason()
+        }
+    }
+
+    /// Why a non-Windows ISO cannot become file-copy media, following the
+    /// helper's own checks.
+    fn linux_media_unavailable_reason(&self) -> Option<String> {
+        let report = self.image_report.as_ref()?;
+        let Some(linux) = &report.linux else {
+            return Some(
+                "The ISO file system could not be read, so this image cannot be copied file by file."
+                    .into(),
+            );
+        };
+        if !report.file_copy_capable() {
+            return Some(match (&linux.dd_only, report.isohybrid) {
+                (Some(reason), true) => reason.clone(),
+                _ => "This ISO has no UEFI boot loader, Syslinux, or GRUB that Rufust can set up."
+                    .into(),
+            });
+        }
+        if let Ok(backend) = &self.backend {
+            if !backend.supports_file_copy() {
+                return Some(
+                    "ISO file-copy media is created through the udisks2 disk service; install or start udisks2."
+                        .into(),
+                );
+            }
+        }
+        let filesystem = self.parse_filesystem().ok()?;
+        if !matches!(
+            filesystem,
+            FileSystem::Fat32 | FileSystem::Ntfs | FileSystem::ExFat
+        ) {
+            return Some("ISO file-copy media needs FAT32, NTFS, or exFAT.".into());
+        }
+        if filesystem == FileSystem::Fat32 && linux.has_4gb_file {
+            return Some(
+                "This image has a file larger than 4 GB, which FAT32 cannot store. Choose NTFS."
+                    .into(),
+            );
+        }
+        let scheme = self.parse_scheme();
+        if scheme == PartitionScheme::SuperFloppy {
+            return Some("ISO file-copy media needs the MBR or GPT partition scheme.".into());
+        }
+        let boot_mode = self.parse_boot_mode();
+        let bios = matches!(boot_mode, BootMode::Bios | BootMode::Dual);
+        let uefi = matches!(boot_mode, BootMode::Uefi | BootMode::Dual);
+        if bios && scheme != PartitionScheme::Mbr {
+            return Some("BIOS boot needs the MBR partition scheme.".into());
+        }
+        if uefi && !linux.uefi_bootable() {
+            return Some("This image has no UEFI boot loader; choose BIOS (CSM).".into());
+        }
+        if bios {
+            let sector = self
+                .selected()
+                .map_or(512, |dev| u64::from(dev.fingerprint.logical_block_size));
+            if let Some(reason) = rufust_helper::bios_boot_unavailable(linux, filesystem, sector) {
+                return Some(sentence(&reason));
+            }
+        }
+        None
     }
 
     /// Why the selected options cannot build FreeDOS media. Upstream offers
@@ -633,6 +727,23 @@ impl AppState {
         None
     }
 
+    /// Upstream's "ISOHybrid image detected" choice, asked on Start when an
+    /// ISOHybrid can also be written in ISO mode. `Err` carries why ISO
+    /// mode is unavailable with the current options.
+    pub fn hybrid_prompt(&self) -> Option<Result<(), String>> {
+        if self.boot_selection != BootSelection::DiskOrIso {
+            return None;
+        }
+        let report = self.image_report.as_ref()?;
+        if report.kind != ImageSourceKind::IsoHybrid || !report.file_copy_capable() {
+            return None;
+        }
+        Some(match self.file_copy_unavailable_reason() {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        })
+    }
+
     /// Target systems offered for the current boot selection.
     pub fn target_choices(&self) -> Vec<&'static str> {
         if self.boot_selection == BootSelection::FreeDos {
@@ -646,10 +757,7 @@ impl AppState {
     fn windows_media_unavailable_reason(&self) -> Option<String> {
         let report = self.image_report.as_ref()?;
         if !report.windows_installer {
-            return Some(
-                "This ISO is not hybrid and is not Windows installation media. File-copy boot media for Linux ISOs is not available yet; choose an ISOHybrid image."
-                    .into(),
-            );
+            return self.linux_media_unavailable_reason();
         }
         if let Ok(backend) = &self.backend {
             if !backend.supports_file_copy() {
@@ -912,7 +1020,13 @@ impl AppState {
                 filesystem,
                 FileSystem::Ext2 | FileSystem::Ext3 | FileSystem::Ext4 | FileSystem::Refs
             )
-        }) && self.write_mode() != WriteMode::DdImage
+        }) && (self.write_mode() != WriteMode::DdImage || self.iso_mode_possible())
+    }
+
+    /// Whether the image is, or may still become, ISO file-copy media: an
+    /// ISOHybrid keeps the ISO-mode options until Start asks how to write it.
+    fn iso_mode_possible(&self) -> bool {
+        self.write_mode() == WriteMode::IsoFileCopy || self.hybrid_prompt().is_some()
     }
 
     /// Take the checkbox's value from the window. While the option does not
@@ -928,7 +1042,10 @@ impl AppState {
     /// wanted: upstream writes what is in the label field, not the version
     /// shortened for the file system.
     fn extended_label_text(&self) -> Option<String> {
-        (self.extended_label && self.extended_label_applies()).then(|| {
+        let wanted = self.extended_label
+            && self.extended_label_applies()
+            && self.write_mode() != WriteMode::DdImage;
+        wanted.then(|| {
             self.volume_label
                 .chars()
                 .filter(|c| !c.is_control())
@@ -1024,14 +1141,16 @@ impl AppState {
         if self.boot_selection != BootSelection::DiskOrIso {
             return Some("Needs bootable media made from an ISO image.");
         }
-        let Some(report) = &self.image_report else {
-            return Some("Select a Windows installer ISO first.");
-        };
-        if self.write_mode() != WriteMode::IsoFileCopy || !report.windows_installer {
+        // As upstream, any image written in ISO mode that a BIOS boots:
+        // Windows installer media, or a Linux image with Syslinux or GRUB.
+        if self.image_report.is_none() {
+            return Some("Select an ISO image first.");
+        }
+        if !self.iso_mode_possible() {
             return Some("A disk image brings its own boot code and partitions.");
         }
-        if self.windows_media_unavailable_reason().is_some() {
-            return Some("These choices cannot make Windows installer media.");
+        if self.file_copy_unavailable_reason().is_some() {
+            return Some("These choices cannot make bootable media in ISO mode.");
         }
         if !BiosBootOptions::applies_to(self.parse_scheme(), self.parse_boot_mode()) {
             return Some("Needs the MBR partition scheme with a BIOS target system.");
@@ -1048,7 +1167,12 @@ impl AppState {
     /// setting (the Rufus MBR is the default).
     pub fn bios_options(&self) -> BiosBootOptions {
         BiosBootOptions {
-            old_bios_fixes: self.old_bios_fixes && self.old_bios_fixes_available(),
+            old_bios_fixes: self.old_bios_fixes
+                && self.old_bios_fixes_available()
+                && matches!(
+                    self.write_mode(),
+                    WriteMode::IsoFileCopy | WriteMode::FreeDos
+                ),
             disable_rufus_mbr: self.settings.disable_rufus_mbr,
         }
     }
@@ -1069,7 +1193,9 @@ impl AppState {
             BootSelection::WindowsToGo => WriteMode::WindowsToGo,
             BootSelection::DiskOrIso => {
                 if let Some(report) = &self.image_report {
-                    if report.isohybrid
+                    if report.isohybrid && self.hybrid_iso_mode {
+                        WriteMode::IsoFileCopy
+                    } else if report.isohybrid
                         || matches!(
                             report.kind,
                             ImageSourceKind::Raw
@@ -1363,6 +1489,19 @@ fn stage_label(stage: ProgressStage) -> &'static str {
 /// The warning shown under the device picker, naming why the selected target
 /// is unusual, or `None` for an ordinary flash drive or card. Mounted volumes
 /// are ordinary: the engine unmounts or dismounts them before writing.
+/// A helper message as a sentence: capitalized, ending in a period.
+fn sentence(message: &str) -> String {
+    let mut chars = message.chars();
+    let mut out: String = chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default();
+    if !out.ends_with('.') {
+        out.push('.');
+    }
+    out
+}
+
 pub fn device_warning(device: &BlockDevice) -> Option<String> {
     use rufust_core::device::DeviceRisk;
 
@@ -2087,15 +2226,140 @@ mod tests {
     }
 
     #[test]
-    fn non_windows_iso_still_explains_the_missing_file_copy_mode() {
+    fn iso_without_a_boot_loader_explains_why() {
         let mut st = AppState::new();
         let mut report = windows_report();
         report.windows_installer = false;
+        report.linux = Some(rufust_image::linux::LinuxBoot::default());
         inspect(&mut st, report);
         assert!(st
-            .windows_media_unavailable_reason()
-            .expect("Linux file-copy is not available")
-            .contains("ISOHybrid"));
+            .file_copy_unavailable_reason()
+            .expect("nothing to boot")
+            .contains("no UEFI boot loader, Syslinux, or GRUB"));
+    }
+
+    fn linux_report(syslinux: (u16, &str), hybrid: bool) -> ImageReport {
+        use rufust_image::linux::{LinuxBoot, Syslinux};
+        let mut report = report_with_label(Some("Live Media"));
+        report.kind = if hybrid {
+            ImageSourceKind::IsoHybrid
+        } else {
+            ImageSourceKind::Iso
+        };
+        report.isohybrid = hybrid;
+        report.has_efi = true;
+        report.has_bios = true;
+        report.preferred_filesystem = Some(FileSystem::Fat32);
+        report.linux = Some(LinuxBoot {
+            syslinux: Some(Syslinux {
+                version: syslinux.0,
+                ext: syslinux.1.into(),
+                config: "/isolinux/isolinux.cfg".into(),
+                has_ldlinux_c32: syslinux.0 >= 0x500,
+                old_c32: Vec::new(),
+                replaces_root_config: false,
+            }),
+            efi_loaders: vec!["efi/boot/bootx64.efi".into()],
+            ..LinuxBoot::default()
+        });
+        report
+    }
+
+    fn udisks_state() -> AppState {
+        let mut st = AppState::new();
+        st.backend = Ok(Backend::Udisks {
+            version: "2.11.2".into(),
+        });
+        st.devices = vec![sample_device()];
+        st.selected_device = Some(0);
+        st
+    }
+
+    #[test]
+    fn linux_iso_file_copy_follows_the_embedded_boot_loaders() {
+        let mut st = udisks_state();
+        inspect(&mut st, linux_report((0x0407, ""), false));
+        st.filesystem_label = "FAT32".into();
+        st.recompute();
+        assert_eq!(st.partition_scheme_label, "MBR");
+        assert_eq!(st.target_system_label, "BIOS or UEFI");
+        assert_eq!(st.file_copy_unavailable_reason(), None);
+        assert!(st.can_start);
+        let request = st.build_helper_request().expect("request");
+        match request.operation {
+            HelperOperation::WriteMedia {
+                write_mode, source, ..
+            } => {
+                assert_eq!(write_mode, WriteMode::IsoFileCopy);
+                assert_eq!(source.kind, ImageSourceKind::Iso);
+            }
+            other => panic!("unexpected operation {other:?}"),
+        }
+
+        // Syslinux on NTFS is not offered; UEFI only on NTFS is.
+        st.filesystem_label = "NTFS".into();
+        let reason = st.file_copy_unavailable_reason().expect("NTFS + Syslinux");
+        assert!(reason.contains("FAT32"), "{reason}");
+        st.select_partition_scheme("GPT");
+        assert_eq!(st.file_copy_unavailable_reason(), None);
+
+        // A Syslinux version Rufust does not carry: BIOS is refused with
+        // the reason, UEFI still works.
+        let mut st = udisks_state();
+        inspect(&mut st, linux_report((0x0603, "/2014-10-06"), false));
+        st.filesystem_label = "FAT32".into();
+        st.recompute();
+        let reason = st.file_copy_unavailable_reason().expect("other Syslinux");
+        assert!(
+            reason.starts_with("This image uses Syslinux 6.03/2014-10-06") && reason.ends_with('.'),
+            "{reason}"
+        );
+        assert!(!st.can_start);
+        st.select_partition_scheme("GPT");
+        assert_eq!(st.file_copy_unavailable_reason(), None);
+        assert!(st.can_start);
+    }
+
+    #[test]
+    fn isohybrid_images_ask_for_iso_or_dd_mode() {
+        let mut st = udisks_state();
+        inspect(&mut st, linux_report((0x0604, "/pre1"), true));
+        st.filesystem_label = "FAT32".into();
+        st.recompute();
+        assert_eq!(st.hybrid_prompt(), Some(Ok(())));
+        // DD until ISO mode is chosen.
+        assert_eq!(
+            st.build_plan().expect("plan").write_mode,
+            WriteMode::DdImage
+        );
+        st.hybrid_iso_mode = true;
+        st.recompute();
+        let request = st.build_helper_request().expect("request");
+        match request.operation {
+            HelperOperation::WriteMedia {
+                write_mode, source, ..
+            } => {
+                assert_eq!(write_mode, WriteMode::IsoFileCopy);
+                assert_eq!(source.kind, ImageSourceKind::IsoHybrid);
+            }
+            other => panic!("unexpected operation {other:?}"),
+        }
+
+        // ISO mode is shown disabled, with the reason, when it cannot work.
+        st.hybrid_iso_mode = false;
+        st.filesystem_label = "NTFS".into();
+        assert!(matches!(st.hybrid_prompt(), Some(Err(reason)) if reason.contains("FAT32")));
+
+        // Images upstream writes in DD mode only get no prompt.
+        let mut report = linux_report((0x0604, "/pre1"), true);
+        if let Some(linux) = report.linux.as_mut() {
+            linux.dd_only = Some("Manjaro images boot only when written in DD mode.".into());
+        }
+        let mut st = udisks_state();
+        inspect(&mut st, report);
+        assert_eq!(st.hybrid_prompt(), None);
+        // A new image starts in DD mode again.
+        assert!(!st.hybrid_iso_mode);
     }
 
     #[test]

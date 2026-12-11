@@ -61,8 +61,11 @@ mod autorun;
 mod engine;
 #[cfg(any(windows, test))]
 mod fat32;
+mod linux_media;
+pub use linux_media::bios_boot_unavailable;
 #[cfg(target_os = "linux")]
 mod source_snapshot;
+mod syslinux;
 #[cfg(target_os = "linux")]
 mod udisks;
 #[cfg(target_os = "linux")]

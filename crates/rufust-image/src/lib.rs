@@ -10,7 +10,9 @@ use sha1::Sha1;
 use sha2::{Sha256, Sha512};
 use thiserror::Error;
 
+pub mod fat;
 pub mod isofs;
+pub mod linux;
 pub mod wim;
 pub mod wim_split;
 pub mod windows;
@@ -56,10 +58,28 @@ pub struct ImageReport {
     pub fat32_blocker: Option<String>,
     /// Version, editions, and setup details of Windows installer ISOs.
     pub windows: Option<windows::WindowsImage>,
+    /// How a non-Windows ISO boots, for ISO (file copy) mode.
+    pub linux: Option<linux::LinuxBoot>,
     pub notes: Vec<String>,
 }
 
 impl ImageReport {
+    /// Whether upstream's ISO (file copy) mode can make bootable media from
+    /// this image: a listed ISO with a boot method Rufust can set up, and
+    /// for an ISOHybrid, none of the markers that force DD mode.
+    pub fn file_copy_capable(&self) -> bool {
+        if self.windows_installer {
+            return true;
+        }
+        let Some(linux) = &self.linux else {
+            return false;
+        };
+        if self.isohybrid && linux.dd_only.is_some() {
+            return false;
+        }
+        linux.uefi_bootable() || linux.bios_bootable()
+    }
+
     pub fn display_kind(&self) -> &'static str {
         match self.kind {
             ImageSourceKind::None => "None",
@@ -126,6 +146,7 @@ pub fn analyze_file(path: &Path, file: &mut File) -> Result<ImageReport, ImageEr
         largest_file_bytes: None,
         fat32_blocker: None,
         windows: None,
+        linux: None,
         notes: Vec::new(),
     };
 
@@ -216,6 +237,9 @@ pub fn analyze_file(path: &Path, file: &mut File) -> Result<ImageReport, ImageEr
                 }
                 if report.windows_installer {
                     report.windows = windows::inspect(file, &listing);
+                } else {
+                    let boot = linux::inspect(file, &listing, report.label_hint.as_deref());
+                    apply_linux(&mut report, boot);
                 }
             } else {
                 report
@@ -297,6 +321,53 @@ fn apply_listing(report: &mut ImageReport, listing: &isofs::IsoListing) {
         report.linux_live = true;
         report.persistence_supported = has_dir("casper") || has_dir("live");
     }
+}
+
+/// Record a non-Windows ISO's boot methods, as upstream's scan does, and
+/// prefer the file system upstream `SetFSFromISO` picks: FAT32 unless a file
+/// is too large for it.
+fn apply_linux(report: &mut ImageReport, boot: linux::LinuxBoot) {
+    report.has_efi = boot.uefi_bootable();
+    report.has_bios = boot.bios_bootable();
+    report.preferred_filesystem = Some(if boot.has_4gb_file {
+        FileSystem::Ntfs
+    } else {
+        FileSystem::Fat32
+    });
+    report.preferred_boot_mode = match (report.has_bios, report.has_efi) {
+        (true, true) => BootMode::Dual,
+        (true, false) => BootMode::Bios,
+        _ => BootMode::Uefi,
+    };
+    if let Some(syslinux) = &boot.syslinux {
+        report
+            .notes
+            .push(format!("Uses Syslinux/Isolinux {}.", syslinux.display()));
+    }
+    if let Some(grub) = &boot.grub2 {
+        report.notes.push(match &grub.version {
+            Some(version) => format!("Uses GRUB {version}."),
+            None => "Uses GRUB 2.".into(),
+        });
+    }
+    if let Some(image) = &boot.efi_image {
+        report.notes.push(format!(
+            "UEFI boot files are extracted from {}.",
+            image.path.as_deref().unwrap_or("the El Torito boot image")
+        ));
+    }
+    if report.isohybrid {
+        if let Some(reason) = &boot.dd_only {
+            report.notes.push(reason.clone());
+        }
+    }
+    report.linux = Some(boot);
+}
+
+/// The volume label of an ISO: the UDF logical volume identifier when
+/// present, else the ISO 9660 one (upstream `img_report.label`).
+pub fn iso_volume_label(file: &mut File) -> Result<Option<String>, ImageError> {
+    read_iso_label(file)
 }
 
 const ISO_SECTOR: u64 = 2048;

@@ -17,11 +17,12 @@ use rufust_helper_protocol::WindowsCustomization;
 
 use super::*;
 use crate::engine::{
-    self, boot_record_start, copy_windows_files, plan_windows_media, verify_windows_files, RawDisk,
-    Reporter, BAD_BLOCK_CHUNK, MIB, VERIFY_CHUNK,
+    self, boot_record_start, copy_iso_files, plan_iso_media, verify_copied_files, IsoMedia,
+    RawDisk, Reporter, BAD_BLOCK_CHUNK, MIB, VERIFY_CHUNK,
 };
+use crate::linux_media::{self, BootDisk, LinuxMediaPlan};
 use crate::udisks::{ObjectPath, Udisks};
-use crate::windows_media::{self as winmedia, Layout, Span};
+use crate::windows_media::{self as winmedia, CopiedFile, Layout, Span};
 
 const GPT_LINUX_DATA: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
 
@@ -76,13 +77,20 @@ fn validate_with(request: &HelperRequest, udisks: &Udisks) -> Result<(), HelperE
                     }
                 },
                 WriteMode::IsoFileCopy => {
-                    if source.kind != ImageSourceKind::Iso {
+                    if !matches!(
+                        source.kind,
+                        ImageSourceKind::Iso | ImageSourceKind::IsoHybrid
+                    ) {
                         return Err(HelperError::Operation(
                             "file-copy media needs an ISO image".into(),
                         ));
                     }
-                    let needs =
-                        winmedia::requirements(format.filesystem, format.scheme, format.boot_mode)?;
+                    // Windows media also refuses exFAT for BIOS once the image is listed.
+                    let needs = linux_media::requirements(
+                        format.filesystem,
+                        format.scheme,
+                        format.boot_mode,
+                    )?;
                     require_format(udisks, format.filesystem)?;
                     if needs.uefi_ntfs {
                         require_format(udisks, FileSystem::Fat32)?;
@@ -356,6 +364,7 @@ pub fn execute_with_udisks(
             )?;
         }
         HelperOperation::WriteMedia {
+            source,
             format,
             verification,
             bad_blocks,
@@ -365,10 +374,11 @@ pub fn execute_with_udisks(
             let file = source_file
                 .as_ref()
                 .ok_or_else(|| HelperError::Operation("bound source descriptor missing".into()))?;
-            write_windows_media(
+            write_iso_media(
                 &target,
                 file,
-                WindowsMediaOptions {
+                MediaOptions {
+                    source_path: &source.path,
                     format,
                     verification: *verification,
                     bad_blocks: *bad_blocks,
@@ -804,20 +814,22 @@ fn install_freedos_on(
     )
 }
 
-struct WindowsMediaOptions<'a> {
+struct MediaOptions<'a> {
+    source_path: &'a Path,
     format: &'a FormatSpec,
     verification: VerificationLevel,
     bad_blocks: Option<BadBlockPasses>,
     customization: Option<&'a WindowsCustomization>,
 }
 
-fn write_windows_media(
+fn write_iso_media(
     target: &Target<'_>,
     source: &File,
-    options: WindowsMediaOptions<'_>,
+    options: MediaOptions<'_>,
     report: &mut Reporter<'_>,
 ) -> Result<(), HelperError> {
-    let WindowsMediaOptions {
+    let MediaOptions {
+        source_path,
         format,
         verification,
         bad_blocks,
@@ -826,8 +838,9 @@ fn write_windows_media(
     let udisks = target.udisks;
     let cancel = target.cancel;
     // Everything that can be checked is checked before the first write.
-    let mut plan = plan_windows_media(
+    let mut plan = plan_iso_media(
         source,
+        source_path,
         format,
         customization,
         target.identity.size_bytes,
@@ -838,7 +851,7 @@ fn write_windows_media(
         ),
         report,
     )?;
-    let (needs, layout) = (plan.needs, plan.layout);
+    let (needs, layout) = (plan.needs(), plan.layout());
 
     if let Some(passes) = bad_blocks {
         report.stage(ProgressStage::Authorizing, "Opening the device");
@@ -881,9 +894,9 @@ fn write_windows_media(
     }
     check_cancel(cancel)?;
 
-    report.stage(ProgressStage::ExtractingFiles, "Copying Windows files");
+    report.stage(ProgressStage::ExtractingFiles, plan.copy_detail());
     let mounted = Mounted::new(udisks, &data, "")?;
-    let mut copies = copy_windows_files(&mut plan, &mounted.path, cancel, report)?;
+    let mut copies = copy_iso_files(&mut plan, &mounted.path, cancel, report)?;
     if let Some(label) = &format.extended_label {
         engine::add_extended_label(&mounted.path, label, &mut copies, report);
     }
@@ -897,17 +910,35 @@ fn write_windows_media(
             ProgressStage::InstallingBootloader,
             "Writing BIOS boot code",
         );
-        let mbr =
-            install_bios_boot_code(target, data_span.offset, format.filesystem, &format.bios)?;
-        report.log(format!(
-            "Installed the {mbr} and the partition boot record."
-        ));
+        match &plan {
+            IsoMedia::Windows(_) => {
+                let mbr = install_bios_boot_code(
+                    target,
+                    data_span.offset,
+                    format.filesystem,
+                    &format.bios,
+                )?;
+                report.log(format!(
+                    "Installed the {mbr} and the partition boot record."
+                ));
+            }
+            // Upstream `WriteMBR`: Syslinux and GRUB media get their own
+            // MBR, never the Rufus or Windows 7 one.
+            IsoMedia::Linux(linux) => {
+                unmount_all(udisks, target.disk)?;
+                let device = target.open_raw()?;
+                if let Some(ldlinux) = install_linux_bios(&device, linux, data_span.offset, report)?
+                {
+                    copies.push(CopiedFile::of(written_root.join("ldlinux.sys"), &ldlinux));
+                }
+            }
+        }
     }
 
     if verification != VerificationLevel::None {
         report.stage(ProgressStage::Verifying, "Reading the copied files back");
         let mounted = Mounted::new(udisks, &data, "ro")?;
-        verify_windows_files(&copies, &written_root, &mounted.path, cancel, report)?;
+        verify_copied_files(&copies, &written_root, &mounted.path, cancel, report)?;
         mounted.unmount()?;
     }
 
@@ -1126,6 +1157,38 @@ fn create_uefi_ntfs(
             size: geometry.size,
         },
     ))
+}
+
+/// Syslinux or GRUB 2 for a Linux image, through `device`: the raw target
+/// (or, in tests, its backing file) with every volume unmounted. Returns the
+/// patched `ldlinux.sys` contents when Syslinux was installed.
+fn install_linux_bios(
+    device: &File,
+    plan: &LinuxMediaPlan,
+    data_offset: u64,
+    report: &mut Reporter<'_>,
+) -> Result<Option<Vec<u8>>, HelperError> {
+    let mut read = |offset: u64, buf: &mut [u8]| -> Result<(), HelperError> {
+        Ok(device.read_exact_at(buf, offset)?)
+    };
+    let mut write = |offset: u64, buf: &[u8]| -> Result<(), HelperError> {
+        Ok(device.write_all_at(buf, offset)?)
+    };
+    let mut lines = Vec::new();
+    let ldlinux = plan.install_bios(
+        &mut BootDisk {
+            read: &mut read,
+            write: &mut write,
+        },
+        data_offset,
+        &mut |line| lines.push(line),
+    )?;
+    device.sync_all()?;
+    drop_cached_pages(device)?;
+    for line in lines {
+        report.log(line);
+    }
+    Ok(ldlinux)
 }
 
 /// Write the MBR (Windows 7 or Rufus) and the partition boot record, and
@@ -1394,10 +1457,11 @@ mod tests {
             total: 10,
         };
         let source = File::open(&iso_path).expect("open ISO fixture");
-        write_windows_media(
+        write_iso_media(
             &target,
             &source,
-            WindowsMediaOptions {
+            MediaOptions {
+                source_path: Path::new("windows.iso"),
                 format: &format,
                 verification: VerificationLevel::FullReadback,
                 bad_blocks: None,
@@ -1659,10 +1723,11 @@ mod tests {
         };
         let source = File::open(&iso_path).expect("open ISO fixture");
         winmedia::TEST_SPLIT_LIMITS.with(|limits| limits.set(Some(SMALL_SPLIT)));
-        let result = write_windows_media(
+        let result = write_iso_media(
             &target,
             &source,
-            WindowsMediaOptions {
+            MediaOptions {
+                source_path: &iso_path,
                 format: &format,
                 verification: VerificationLevel::FullReadback,
                 bad_blocks: None,
@@ -1802,10 +1867,11 @@ mod tests {
             step: 0,
             total: 10,
         };
-        write_windows_media(
+        write_iso_media(
             &target,
             &iso,
-            WindowsMediaOptions {
+            MediaOptions {
+                source_path: Path::new("windows.iso"),
                 format: &format,
                 verification: VerificationLevel::None,
                 bad_blocks: None,
@@ -1814,6 +1880,149 @@ mod tests {
             &mut report,
         )
         .expect("customized Windows media");
+    }
+
+    /// A non-hybrid Linux ISO in ISO (file copy) mode through the real
+    /// daemon: MBR + FAT32 for UEFI, then Syslinux applied to the backing
+    /// file (raw access needs no authorization there), mapped through the
+    /// FAT that mkfs.fat wrote, and read back through the kernel's vfat.
+    #[test]
+    #[ignore = "needs udisks2 and an active desktop session; attaches loop devices"]
+    fn loop_devices_become_linux_media() {
+        let udisks = Udisks::connect().expect("udisks2");
+        let dir = std::env::temp_dir().join(format!("rufust-udisks-linux-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("fixture directory");
+        let iso_path = dir.join("live.iso");
+        std::fs::write(
+            &iso_path,
+            crate::linux_media::fixture::live_image("4.07", "2.12"),
+        )
+        .expect("write ISO fixture");
+        let disk_path = dir.join("disk.img");
+        let disk_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&disk_path)
+            .expect("backing file");
+        disk_file.set_len(320 * MIB).expect("size backing file");
+        let block = udisks.loop_setup(&disk_file).expect("loop setup");
+        let disk = LoopDisk {
+            udisks: &udisks,
+            block,
+        };
+        let number = udisks.device_number(&disk.block).expect("device number");
+        let identity = DeviceIdentity {
+            node: PathBuf::from("/dev/loop"),
+            sysfs_path: PathBuf::from("/sys/devices/virtual/block/loop"),
+            kernel_name: "loop".into(),
+            major: libc::major(number),
+            minor: libc::minor(number),
+            size_bytes: udisks.size(&disk.block).expect("size"),
+            logical_sector_size: 512,
+            model: String::new(),
+            vendor: String::new(),
+            serial: String::new(),
+            transport: String::new(),
+            removable: true,
+            read_only: false,
+        };
+        let cancel = CancellationToken::new();
+        let target = Target {
+            udisks: &udisks,
+            disk: &disk.block,
+            identity: &identity,
+            cancel: &cancel,
+        };
+        let mut format = FormatSpec {
+            scheme: PartitionScheme::Mbr,
+            boot_mode: BootMode::Uefi,
+            filesystem: FileSystem::Fat32,
+            label: "LIVE MEDIA".into(),
+            cluster_size: None,
+            persistence_bytes: 0,
+            quick_format: true,
+            bios: rufust_core::plan::BiosBootOptions::default(),
+            extended_label: Some("Live media".into()),
+        };
+        let mut sink: EventSink = Box::new(|_| {});
+        let mut report = Reporter {
+            job_id: JobId::new(1),
+            sink: &mut sink,
+            step: 0,
+            total: 9,
+        };
+        let source = File::open(&iso_path).expect("open ISO fixture");
+        write_iso_media(
+            &target,
+            &source,
+            MediaOptions {
+                source_path: &iso_path,
+                format: &format,
+                verification: VerificationLevel::FullReadback,
+                bad_blocks: None,
+                customization: None,
+            },
+            &mut report,
+        )
+        .expect("UEFI Linux media");
+
+        // What the BIOS step adds for "BIOS or UEFI", on the backing file.
+        format.boot_mode = BootMode::Dual;
+        let plan = plan_iso_media(
+            &source,
+            &iso_path,
+            &format,
+            None,
+            identity.size_bytes,
+            Geometry::new(512, DEFAULT_SECTORS_PER_TRACK),
+            &mut report,
+        )
+        .expect("plan");
+        let IsoMedia::Linux(plan) = plan else {
+            panic!("a Linux image");
+        };
+        let data = udisks
+            .partitions(&disk.block)
+            .expect("partitions")
+            .remove(0);
+        let offset = udisks.partition_geometry(&data).expect("geometry").offset;
+        let mounted = Mounted::new(&udisks, &data, "").expect("mount data");
+        std::fs::write(
+            mounted.path.join("ldlinux.sys"),
+            crate::syslinux::Ldlinux::embedded(false).file_bytes(),
+        )
+        .expect("ldlinux.sys");
+        let isolinux = std::fs::read_to_string(mounted.path.join("isolinux/isolinux.cfg"))
+            .expect("isolinux.cfg");
+        assert!(isolinux.contains("LIVE\\x20MEDIA"), "{isolinux}");
+        // The extended label goes on Linux media too, as upstream `SetAutorun`.
+        assert!(mounted.path.join("autorun.inf").is_file());
+        assert!(mounted.path.join("autorun.ico").is_file());
+        mounted.unmount().expect("unmount data");
+        unmount_all(&udisks, &disk.block).expect("unmount");
+        let ldlinux = install_linux_bios(&disk_file, &plan, offset, &mut report)
+            .expect("Syslinux")
+            .expect("ldlinux.sys contents");
+        let mut sector = [0u8; 512];
+        disk_file.read_exact_at(&mut sector, 0).expect("read MBR");
+        assert_eq!(&sector[..440], crate::syslinux::MBR_SYSLINUX);
+        udisks.rescan(&disk.block).expect("rescan");
+        let data = (0..100)
+            .find_map(|_| {
+                std::thread::sleep(Duration::from_millis(100));
+                udisks.partitions(&disk.block).ok()?.into_iter().next()
+            })
+            .expect("data partition after rescan");
+        let mounted = Mounted::new(&udisks, &data, "ro").expect("mount data read-only");
+        assert_eq!(
+            std::fs::read(mounted.path.join("ldlinux.sys")).expect("read ldlinux.sys"),
+            ldlinux
+        );
+        mounted.unmount().expect("unmount data");
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// End to end through the real daemon on a loop device the test owns:
@@ -1918,10 +2127,11 @@ mod tests {
                 total: 9,
             };
             let source = File::open(&iso_path).expect("open ISO fixture");
-            write_windows_media(
+            write_iso_media(
                 &target,
                 &source,
-                WindowsMediaOptions {
+                MediaOptions {
+                    source_path: Path::new("windows.iso"),
                     format: &format,
                     verification: VerificationLevel::FullReadback,
                     bad_blocks: None,

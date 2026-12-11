@@ -244,7 +244,7 @@ pub(crate) fn plan_layout(
     };
     if data_end <= MIB + 64 * MIB {
         return Err(HelperError::Operation(
-            "the device is too small for Windows installer media".into(),
+            "the device is too small for this media".into(),
         ));
     }
     Ok(Layout {
@@ -351,14 +351,25 @@ pub(crate) fn plan_copy(
 }
 
 pub(crate) struct CopiedFile {
-    path: PathBuf,
-    size: u64,
-    sha256: [u8; 32],
+    pub(crate) path: PathBuf,
+    pub(crate) size: u64,
+    pub(crate) sha256: [u8; 32],
+}
+
+impl CopiedFile {
+    /// A record for bytes Rufust itself wrote to `path`.
+    pub(crate) fn of(path: PathBuf, bytes: &[u8]) -> Self {
+        Self {
+            path,
+            size: bytes.len() as u64,
+            sha256: Sha256::digest(bytes).into(),
+        }
+    }
 }
 
 /// Destination for one entry. `IsoEntry::path` is already made of safe
 /// names; refuse anything else rather than trust it.
-fn destination(root: &Path, relative: &str) -> Result<PathBuf, HelperError> {
+pub(crate) fn destination(root: &Path, relative: &str) -> Result<PathBuf, HelperError> {
     let relative = Path::new(relative);
     if relative.as_os_str().is_empty()
         || !relative
@@ -377,7 +388,7 @@ fn destination(root: &Path, relative: &str) -> Result<PathBuf, HelperError> {
     Ok(path)
 }
 
-fn create_new(path: &Path) -> io::Result<File> {
+pub(crate) fn create_new(path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -389,7 +400,7 @@ fn create_new(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-fn ensure_parent(path: &Path, root: &Path) -> Result<(), HelperError> {
+pub(crate) fn ensure_parent(path: &Path, root: &Path) -> Result<(), HelperError> {
     if let Some(parent) = path.parent() {
         if parent != root {
             std::fs::create_dir_all(parent)?;
@@ -1557,7 +1568,16 @@ pub(crate) mod tests {
 
     #[test]
     fn plans_use_the_old_bios_layout_only_when_asked() {
-        use crate::engine::{plan_windows_media, Reporter};
+        use crate::engine::{plan_iso_media, IsoMedia, Reporter, WindowsMediaPlan};
+
+        fn windows(
+            media: Result<IsoMedia<'_>, HelperError>,
+        ) -> Result<Box<WindowsMediaPlan<'_>>, HelperError> {
+            media.map(|media| match media {
+                IsoMedia::Windows(plan) => plan,
+                IsoMedia::Linux(_) => panic!("a Windows image"),
+            })
+        }
         use rufust_core::progress::JobId;
         use rufust_helper_protocol::FormatSpec;
 
@@ -1602,14 +1622,30 @@ pub(crate) mod tests {
         };
         let geometry = Geometry::new(512, 63);
         let disk = 4 * GIB / (63 * 512) * (63 * 512);
-        let plain = plan_windows_media(&source, &format, None, disk, geometry, &mut report)
-            .expect("plain plan");
+        let plain = windows(plan_iso_media(
+            &source,
+            &iso_path,
+            &format,
+            None,
+            disk,
+            geometry,
+            &mut report,
+        ))
+        .expect("plain plan");
         assert_eq!(plain.layout.data.offset, MIB);
         assert_eq!(plain.layout.compat, None);
 
         format.bios.old_bios_fixes = true;
-        let fixed = plan_windows_media(&source, &format, None, disk, geometry, &mut report)
-            .expect("old-BIOS plan");
+        let fixed = windows(plan_iso_media(
+            &source,
+            &iso_path,
+            &format,
+            None,
+            disk,
+            geometry,
+            &mut report,
+        ))
+        .expect("old-BIOS plan");
         // Upstream aligns to the cluster size the file system defaults to (4 KB
         // for FAT32 here), not to 512: two 4096-aligned tracks, 128 sectors.
         assert_eq!(fixed.layout.data.offset, 65_536);
@@ -1619,15 +1655,31 @@ pub(crate) mod tests {
 
         // A chosen cluster size is what it aligns to: 512 gives 126 sectors.
         format.cluster_size = Some(512);
-        let small = plan_windows_media(&source, &format, None, disk, geometry, &mut report)
-            .expect("512-byte cluster plan");
+        let small = windows(plan_iso_media(
+            &source,
+            &iso_path,
+            &format,
+            None,
+            disk,
+            geometry,
+            &mut report,
+        ))
+        .expect("512-byte cluster plan");
         assert_eq!(small.layout.data.offset, 126 * 512);
         format.cluster_size = None;
 
         // NTFS for BIOS or UEFI keeps UEFI:NTFS, and so drops the extra partition.
         format.filesystem = FileSystem::Ntfs;
-        let ntfs = plan_windows_media(&source, &format, None, disk, geometry, &mut report)
-            .expect("NTFS plan");
+        let ntfs = windows(plan_iso_media(
+            &source,
+            &iso_path,
+            &format,
+            None,
+            disk,
+            geometry,
+            &mut report,
+        ))
+        .expect("NTFS plan");
         assert!(ntfs.layout.uefi_ntfs.is_some());
         assert_eq!(ntfs.layout.compat, None);
         // NTFS needs the partition to start on a multiple of its 4096-byte
@@ -1638,6 +1690,15 @@ pub(crate) mod tests {
 
         // The options only make sense where a BIOS boots the disk.
         format.boot_mode = BootMode::Uefi;
-        assert!(plan_windows_media(&source, &format, None, disk, geometry, &mut report).is_err());
+        assert!(windows(plan_iso_media(
+            &source,
+            &iso_path,
+            &format,
+            None,
+            disk,
+            geometry,
+            &mut report,
+        ))
+        .is_err());
     }
 }

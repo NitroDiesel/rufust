@@ -6,7 +6,7 @@ import {
     Card, Callout, CheckRow, SelectField, LabeledComboBox, LabeledLineEdit,
     WriteTrack, HelperLabel, FieldLabel
 } from "components.slint";
-import { WueRow, WueDialog, SilentInstallDialog } from "wue.slint";
+import { WueRow, WueDialog, SilentInstallDialog, IsoModeDialog } from "wue.slint";
 export { WueRow }
 
 export component AppWindow inherits Window {
@@ -40,7 +40,7 @@ export component AppWindow inherits Window {
     in-out property <string> image-notes: "";
     in-out property <bool> image-inspecting: false;
     property <bool> modal-open: root.show-confirm || root.show-log || root.show-about
-        || root.show-wue || root.show-silent-warning;
+        || root.show-wue || root.show-silent-warning || root.show-iso-mode;
     property <bool> can-configure: !root.is-busy && !root.image-inspecting && !root.modal-open;
     property <bool> has-device: root.device-name != "No device selected";
 
@@ -99,6 +99,9 @@ export component AppWindow inherits Window {
     in-out property <[string]> wue-editions;
     in-out property <string> wue-edition: "";
     in-out property <bool> show-silent-warning: false;
+    in-out property <bool> show-iso-mode: false;
+    in-out property <bool> iso-mode-available: true;
+    in-out property <string> iso-mode-reason: "";
     in-out property <bool> show-log: false;
     in-out property <string> log-text: "";
     // One line beside the Log title: where it was saved, or that the
@@ -131,6 +134,8 @@ export component AppWindow inherits Window {
     callback wue-rejected();
     callback silent-accepted();
     callback silent-rejected();
+    callback iso-mode-accepted(bool);
+    callback iso-mode-rejected();
     callback toggle-log();
     callback save-log();
     callback toggle-about();
@@ -542,6 +547,13 @@ export component AppWindow inherits Window {
     if root.show-silent-warning: SilentInstallDialog {
         accepted => { root.silent-accepted(); }
         rejected => { root.silent-rejected(); }
+    }
+
+    if root.show-iso-mode: IsoModeDialog {
+        iso-available: root.iso-mode-available;
+        iso-reason: root.iso-mode-reason;
+        accepted(iso) => { root.iso-mode-accepted(iso); }
+        rejected => { root.iso-mode-rejected(); }
     }
 
     // Confirm overlay

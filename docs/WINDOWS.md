@@ -122,6 +122,12 @@ Hot-plug polls disk interfaces and volume names twice a second.
   partition starts two tracks in and is followed by the 0xEA partition. The
   keyboard and code page come from `GetKeyboardLayoutName`,
   `GetSystemDefaultLangID`, and `GetOEMCP`, as upstream reads them.
+- **Linux ISO media (ISO file copy).** The same layout and copy code, from
+  `linux_media.rs`. Syslinux and GRUB boot code go to the MBR and the gap
+  before the partition through the disk handle, and Syslinux's boot record
+  and patched `ldlinux.sys` through the locked, still-mounted volume, like
+  the Windows boot records; BIOS loaders need 512-byte sectors. The old-BIOS layout and the extended label files are
+  shared with Windows media; the MBR stays Syslinux's or GRUB's.
 - **Verification.** Image writes are read back from the disk and hashed;
   copied files are read back after a dismount so the cache is not trusted.
 - **Bad-block test.** The shared test of `engine.rs` over the locked disk's

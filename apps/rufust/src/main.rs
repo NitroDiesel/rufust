@@ -311,6 +311,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && !ui.get_show_confirm()
                 && !ui.get_show_wue()
                 && !ui.get_show_silent_warning()
+                && !ui.get_show_iso_mode()
             {
                 refresh_devices_ui(&ui, &mut st);
                 refresh_pending = false;
@@ -532,15 +533,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 st.verify_write = ui.get_verify_write();
                 sync_bios_options(&ui, &mut st);
                 st.windows_customization = None;
+                st.hybrid_iso_mode = false;
+                st.recompute();
                 if st.build_confirm().is_ok() {
-                    // Upstream asks before the destructive confirmation.
-                    let expert = st.expert(ui.get_show_advanced());
-                    if let Some(prompt) = st.wue_prompt(expert) {
-                        open_wue(&ui, &mut wue_session.borrow_mut(), prompt);
+                    // Upstream asks how to write an ISOHybrid first.
+                    if let Some(iso) = st.hybrid_prompt() {
+                        ui.set_iso_mode_available(iso.is_ok());
+                        ui.set_iso_mode_reason(iso.err().unwrap_or_default().into());
+                        ui.set_show_iso_mode(true);
                         return;
                     }
                 }
-                show_confirm(&ui, &mut st);
+                continue_start(&ui, &mut st, &mut wue_session.borrow_mut());
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        let wue_session = Rc::clone(&wue_session);
+        ui.on_iso_mode_accepted(move |iso| {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_show_iso_mode(false);
+                let mut st = state.borrow_mut();
+                st.hybrid_iso_mode = iso;
+                st.push_log(format!(
+                    "Writing the ISOHybrid in {} mode",
+                    if iso { "ISO Image" } else { "DD Image" }
+                ));
+                st.recompute();
+                continue_start(&ui, &mut st, &mut wue_session.borrow_mut());
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_iso_mode_rejected(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_show_iso_mode(false);
+                let mut st = state.borrow_mut();
+                st.hybrid_iso_mode = false;
+                st.recompute();
+                apply_state_to_ui(&ui, &st);
             }
         });
     }
@@ -1072,6 +1107,20 @@ fn finish_wue(ui: &AppWindow, st: &mut AppState, slot: &mut Option<WueSession>) 
             }
         }
         None => st.push_log("Note: No Windows User Experience options selected".into()),
+    }
+    show_confirm(ui, st);
+}
+
+/// After the write mode is settled: the Windows User Experience dialog
+/// where upstream shows one, then the destructive confirmation.
+fn continue_start(ui: &AppWindow, st: &mut AppState, wue_session: &mut Option<WueSession>) {
+    if st.build_confirm().is_ok() {
+        // Upstream asks before the destructive confirmation.
+        let expert = st.expert(ui.get_show_advanced());
+        if let Some(prompt) = st.wue_prompt(expert) {
+            open_wue(ui, wue_session, prompt);
+            return;
+        }
     }
     show_confirm(ui, st);
 }

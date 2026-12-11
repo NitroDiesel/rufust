@@ -1,6 +1,6 @@
 //! Code shared by the udisks2 and Windows disk engines: progress reporting,
 //! the target's blocking risks, the raw bad-block and read-back loops, and
-//! the platform-neutral steps of Windows installer media.
+//! the platform-neutral steps of ISO file-copy media (Windows and Linux).
 //!
 //! Each engine keeps its own device access, locking, mounting, and flushing.
 //! The loops here reach the device only through closures the engine supplies,
@@ -20,6 +20,7 @@ use rufust_helper_protocol::{FormatSpec, HelperEvent, WindowsCustomization};
 use rufust_image::isofs;
 use sha2::{Digest, Sha256};
 
+use crate::linux_media;
 use crate::windows_media::{self as winmedia, CopiedFile};
 use crate::{
     check_cancel, emit, progress, unattend, Cancellability, CancellationToken, EventSink,
@@ -571,13 +572,158 @@ pub(crate) struct WindowsMediaPlan<'a> {
     customization: Option<((unattend::AnswerFile, u32), &'a WindowsCustomization)>,
 }
 
+/// ISO file-copy media as planned before anything is written: Windows
+/// installer media, or a Linux (or other) image with Syslinux/GRUB.
+pub(crate) enum IsoMedia<'a> {
+    Windows(Box<WindowsMediaPlan<'a>>),
+    Linux(Box<linux_media::LinuxMediaPlan>),
+}
+
+impl IsoMedia<'_> {
+    pub(crate) fn needs(&self) -> winmedia::Requirements {
+        match self {
+            Self::Windows(plan) => plan.needs,
+            Self::Linux(plan) => plan.needs,
+        }
+    }
+
+    pub(crate) fn layout(&self) -> winmedia::Layout {
+        match self {
+            Self::Windows(plan) => plan.layout,
+            Self::Linux(plan) => plan.layout,
+        }
+    }
+
+    pub(crate) fn is_windows(&self) -> bool {
+        matches!(self, Self::Windows(_))
+    }
+
+    /// What the copy stage says it copies.
+    pub(crate) fn copy_detail(&self) -> &'static str {
+        if self.is_windows() {
+            "Copying Windows files"
+        } else {
+            "Copying ISO files"
+        }
+    }
+}
+
+/// Whether an image listing is Windows installer media, as the image scan
+/// decides it (an `install.wim`/`.esd`/`.swm` in `sources`).
+fn lists_windows(listing: &isofs::IsoListing) -> bool {
+    [
+        "sources/install.wim",
+        "sources/install.esd",
+        "sources/install.swm",
+    ]
+    .iter()
+    .any(|path| listing.has_file(path))
+}
+
 /// Check the image and the target and plan the layout, before the first
-/// write: a Windows ISO with the boot files the target system needs, a
-/// layout and file system the files fit in, and customization the image can
-/// take. `geometry` is the engine's logical sector size and sectors per track,
-/// which the layout of the old-BIOS fixes aligns to.
-pub(crate) fn plan_windows_media<'a>(
+/// write: Windows installer media or a Linux (or other) image. `geometry` is
+/// the engine's logical sector size and sectors per track, which the layout of
+/// the old-BIOS fixes aligns to, and `source_path` the image path the request
+/// named (only its file name is used, as upstream does for netinstall media).
+pub(crate) fn plan_iso_media<'a>(
     source: &File,
+    source_path: &Path,
+    format: &FormatSpec,
+    customization: Option<&'a WindowsCustomization>,
+    disk_size: u64,
+    geometry: Geometry,
+    report: &mut Reporter<'_>,
+) -> Result<IsoMedia<'a>, HelperError> {
+    let mut iso = source.try_clone()?;
+    let listing = isofs::list(&mut iso)?
+        .ok_or_else(|| HelperError::Operation("the ISO file system could not be read".into()))?;
+    if lists_windows(&listing) {
+        return plan_windows_media(
+            iso,
+            listing,
+            format,
+            customization,
+            disk_size,
+            geometry,
+            report,
+        )
+        .map(|plan| IsoMedia::Windows(Box::new(plan)));
+    }
+    if customization.is_some() {
+        return Err(HelperError::Operation(
+            "Windows User Experience options need Windows installer media".into(),
+        ));
+    }
+    let name = source_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let plan = linux_media::plan(
+        iso,
+        listing,
+        format,
+        disk_size,
+        geometry,
+        &name,
+        &mut |line| report.log(line),
+    )?;
+    Ok(IsoMedia::Linux(Box::new(plan)))
+}
+
+/// The partitions of ISO file-copy media, Windows or Linux alike: upstream's
+/// default layout, or with "Add fixes for old BIOSes" (which upstream offers
+/// for any image a BIOS boots from MBR) its track- and cluster-aligned one
+/// with the extra partition at the end.
+pub(crate) fn plan_iso_layout(
+    format: &FormatSpec,
+    needs: winmedia::Requirements,
+    disk_size: u64,
+    geometry: Geometry,
+    log: &mut dyn FnMut(String),
+) -> Result<winmedia::Layout, HelperError> {
+    if !format.bios.old_bios_fixes {
+        return winmedia::plan_layout(
+            disk_size,
+            u64::from(geometry.sector_size),
+            format.scheme,
+            needs.uefi_ntfs,
+        );
+    }
+    if !needs.bios_boot {
+        return Err(HelperError::Operation(
+            "the old-BIOS fixes need a target system that a BIOS boots".into(),
+        ));
+    }
+    // `CreatePartition` aligns to the cluster size the drive properties show,
+    // which is the file system's default unless another one was chosen. NTFS
+    // refuses a partition that does not start on a multiple of its clusters.
+    let cluster = bios::effective_cluster_size(
+        format.filesystem,
+        format.cluster_size,
+        disk_size,
+        geometry.sector_size,
+    );
+    let layout =
+        winmedia::plan_old_bios_layout(disk_size, geometry, Some(cluster), needs.uefi_ntfs)?;
+    log(format!(
+        "Old BIOS fixes: data partition at sector {} (aligned to {cluster}-byte clusters){}",
+        layout.data.offset / u64::from(geometry.sector_size),
+        match layout.compat {
+            Some(span) => format!(
+                ", BIOS Compatibility partition at sector {}",
+                span.offset / u64::from(geometry.sector_size)
+            ),
+            None => String::new(),
+        }
+    ));
+    Ok(layout)
+}
+
+/// Windows media: the boot files the target system needs, a layout and file
+/// system the files fit in, and customization the image can take.
+fn plan_windows_media<'a>(
+    mut iso: File,
+    listing: isofs::IsoListing,
     format: &FormatSpec,
     customization: Option<&'a WindowsCustomization>,
     disk_size: u64,
@@ -585,20 +731,7 @@ pub(crate) fn plan_windows_media<'a>(
     report: &mut Reporter<'_>,
 ) -> Result<WindowsMediaPlan<'a>, HelperError> {
     let needs = winmedia::requirements(format.filesystem, format.scheme, format.boot_mode)?;
-    if format.bios.old_bios_fixes && !needs.bios_boot {
-        return Err(HelperError::Operation(
-            "the old-BIOS fixes need a target system that a BIOS boots".into(),
-        ));
-    }
-    let mut iso = source.try_clone()?;
-    let listing = isofs::list(&mut iso)?
-        .ok_or_else(|| HelperError::Operation("the ISO file system could not be read".into()))?;
     let has = |path: &str| listing.has_file(path);
-    if !(has("sources/install.wim") || has("sources/install.esd") || has("sources/install.swm")) {
-        return Err(HelperError::Operation(
-            "this ISO is not Windows installation media".into(),
-        ));
-    }
     if needs.bios_boot && !has("bootmgr") {
         return Err(HelperError::Operation(
             "this image has no BIOS boot manager; choose UEFI".into(),
@@ -617,25 +750,9 @@ pub(crate) fn plan_windows_media<'a>(
             "this image has no UEFI boot loader; choose BIOS".into(),
         ));
     }
-    // `CreatePartition` aligns to the cluster size the drive properties show,
-    // which is the file system's default unless another one was chosen. NTFS
-    // refuses a partition that does not start on a multiple of its clusters.
-    let cluster = bios::effective_cluster_size(
-        format.filesystem,
-        format.cluster_size,
-        disk_size,
-        geometry.sector_size,
-    );
-    let layout = if format.bios.old_bios_fixes {
-        winmedia::plan_old_bios_layout(disk_size, geometry, Some(cluster), needs.uefi_ntfs)?
-    } else {
-        winmedia::plan_layout(
-            disk_size,
-            u64::from(geometry.sector_size),
-            format.scheme,
-            needs.uefi_ntfs,
-        )?
-    };
+    let layout = plan_iso_layout(format, needs, disk_size, geometry, &mut |line| {
+        report.log(line)
+    })?;
     let copy = winmedia::plan_copy(&mut iso, &listing, format.filesystem, layout.data.size)?;
     let customization = match customization {
         Some(options) => Some((customization_plan(&mut iso, &listing, options)?, options)),
@@ -648,19 +765,6 @@ pub(crate) fn plan_windows_media<'a>(
         format.filesystem.as_str(),
         if needs.uefi_ntfs { " + UEFI:NTFS" } else { "" }
     ));
-    if format.bios.old_bios_fixes {
-        report.log(format!(
-            "Old BIOS fixes: data partition at sector {} (aligned to {cluster}-byte clusters){}",
-            layout.data.offset / u64::from(geometry.sector_size),
-            match layout.compat {
-                Some(span) => format!(
-                    ", BIOS Compatibility partition at sector {}",
-                    span.offset / u64::from(geometry.sector_size)
-                ),
-                None => String::new(),
-            }
-        ));
-    }
     if let Some(split) = &copy.split {
         report.log(format!(
             "{} is too large for {}; it will be split into {}",
@@ -683,9 +787,34 @@ pub(crate) fn plan_windows_media<'a>(
 }
 
 /// Copy the image's files into the mounted data volume at `root`, then
-/// apply the customization, if any. The caller has already reported the
-/// copy stage and mounted the volume.
-pub(crate) fn copy_windows_files(
+/// apply the Windows customization or add what the Linux boot loaders need.
+/// The caller has already reported the copy stage and mounted the volume.
+pub(crate) fn copy_iso_files(
+    plan: &mut IsoMedia<'_>,
+    root: &Path,
+    cancel: &CancellationToken,
+    report: &mut Reporter<'_>,
+) -> Result<Vec<CopiedFile>, HelperError> {
+    match plan {
+        IsoMedia::Windows(plan) => copy_windows_files(plan, root, cancel, report),
+        IsoMedia::Linux(plan) => {
+            let mut meter = Meter::new(plan.total_file_bytes());
+            let mut lines = Vec::new();
+            let copies = {
+                let mut on_progress = |done: u64, detail: &str| {
+                    report.bytes(ProgressStage::ExtractingFiles, &mut meter, done, detail)
+                };
+                plan.copy_files(root, cancel, &mut on_progress, &mut |line| lines.push(line))
+            };
+            for line in lines {
+                report.log(line);
+            }
+            copies
+        }
+    }
+}
+
+fn copy_windows_files(
     plan: &mut WindowsMediaPlan<'_>,
     root: &Path,
     cancel: &CancellationToken,
@@ -747,7 +876,7 @@ pub(crate) fn add_extended_label(
 /// Read the copied files back from the volume, now mounted at `read_root`,
 /// and compare them with what was written under `written_root`. The caller
 /// has already reported the stage and remounted the volume.
-pub(crate) fn verify_windows_files(
+pub(crate) fn verify_copied_files(
     copies: &[CopiedFile],
     written_root: &Path,
     read_root: &Path,
