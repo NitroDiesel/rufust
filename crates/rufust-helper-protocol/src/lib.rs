@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use rufust_boot::dos_locale::DosLocale;
 use rufust_core::device::{DeviceFingerprint, DeviceNumber};
 use rufust_core::plan::{
     BadBlockPasses, BootMode, FileSystem, ImageSourceKind, PartitionScheme, VerificationLevel,
@@ -192,6 +193,33 @@ impl WindowsCustomization {
     }
 }
 
+/// The DOS keyboard layout and code page for FreeDOS media, chosen by the
+/// desktop from the system locale (upstream `SetDOSLocale`). The helper
+/// renders `AUTOEXEC.BAT` and `CONFIG.SYS` from these typed values.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FreeDosOptions {
+    /// A FreeDOS keyboard layout code such as `gr`.
+    pub keyboard: String,
+    /// A code page FreeDOS has a font for, such as 858.
+    pub codepage: u16,
+}
+
+impl FreeDosOptions {
+    pub fn from_locale(locale: &DosLocale) -> Self {
+        Self {
+            keyboard: locale.keyboard().to_owned(),
+            codepage: locale.codepage(),
+        }
+    }
+
+    /// The validated locale; only layouts and code pages the bundled
+    /// FreeDOS files can load are accepted.
+    pub fn locale(&self) -> Result<DosLocale, ProtocolError> {
+        DosLocale::new(&self.keyboard, self.codepage)
+            .map_err(|error| ProtocolError::InvalidRequest(error.to_string()))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum HelperOperation {
     /// Write an image (DD or ISO file-copy) after partitioning/formatting.
@@ -212,6 +240,9 @@ pub enum HelperOperation {
         format: FormatSpec,
         /// Test the whole device first, with these passes and patterns.
         bad_blocks: Option<BadBlockPasses>,
+        /// Make the volume boot FreeDOS with this keyboard and code page.
+        #[serde(default)]
+        freedos: Option<FreeDosOptions>,
     },
     /// Capture the device to a raw image file (user-owned path via fd in future).
     CaptureImage {
@@ -277,7 +308,22 @@ impl HelperRequest {
                     ));
                 }
             }
-            HelperOperation::FormatMedia { format, .. } => format.validate()?,
+            HelperOperation::FormatMedia {
+                format, freedos, ..
+            } => {
+                format.validate()?;
+                if let Some(options) = freedos {
+                    options.locale()?;
+                    if format.scheme != PartitionScheme::Mbr
+                        || format.boot_mode != BootMode::Bios
+                        || !matches!(format.filesystem, FileSystem::Fat | FileSystem::Fat32)
+                    {
+                        return Err(ProtocolError::InvalidRequest(
+                            "FreeDOS media needs MBR, BIOS, and FAT16 or FAT32".into(),
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -506,6 +552,79 @@ mod tests {
     }
 
     #[test]
+    fn freedos_requests_carry_only_loadable_locales_and_bios_fat_layouts() {
+        let mut req = sample_request();
+        let format = FormatSpec {
+            scheme: PartitionScheme::Mbr,
+            boot_mode: BootMode::Bios,
+            filesystem: FileSystem::Fat32,
+            label: "FREEDOS".into(),
+            cluster_size: None,
+            persistence_bytes: 0,
+            quick_format: true,
+            extended_label: None,
+        };
+        req.operation = HelperOperation::FormatMedia {
+            format: format.clone(),
+            bad_blocks: None,
+            freedos: Some(FreeDosOptions {
+                keyboard: "gr".into(),
+                codepage: 858,
+            }),
+        };
+        let decoded: HelperRequest =
+            decode_line(&encode_line(&req).expect("encode")).expect("decode");
+        assert_eq!(decoded, req);
+        assert!(decoded.validate().is_ok());
+
+        let with = |keyboard: &str, codepage: u16, format: FormatSpec| {
+            let mut req = req.clone();
+            req.operation = HelperOperation::FormatMedia {
+                format,
+                bad_blocks: None,
+                freedos: Some(FreeDosOptions {
+                    keyboard: keyboard.into(),
+                    codepage,
+                }),
+            };
+            req.validate()
+        };
+        assert!(with("gr\r\n", 858, format.clone()).is_err());
+        assert!(with("gr", 65001, format.clone()).is_err());
+        for bad in [
+            FormatSpec {
+                scheme: PartitionScheme::Gpt,
+                ..format.clone()
+            },
+            FormatSpec {
+                boot_mode: BootMode::Dual,
+                ..format.clone()
+            },
+            FormatSpec {
+                filesystem: FileSystem::Ntfs,
+                ..format.clone()
+            },
+        ] {
+            assert!(with("us", 437, bad).is_err());
+        }
+
+        // Plain format requests from older desktops still decode.
+        req.operation = HelperOperation::FormatMedia {
+            format,
+            bad_blocks: None,
+            freedos: None,
+        };
+        let json = String::from_utf8(encode_line(&req).expect("encode"))
+            .expect("UTF-8")
+            .replace(",\"freedos\":null", "");
+        assert!(!json.contains("freedos"));
+        assert_eq!(
+            decode_line::<HelperRequest>(json.as_bytes()).expect("decode"),
+            req
+        );
+    }
+
+    #[test]
     fn bad_block_passes_and_extended_label_round_trip() {
         let mut req = sample_request();
         if let HelperOperation::WriteMedia {
@@ -579,6 +698,7 @@ mod tests {
         let format_only = |format: FormatSpec| HelperOperation::FormatMedia {
             format,
             bad_blocks: None,
+            freedos: None,
         };
         req.operation = format_only(FormatSpec {
             extended_label: Some("a\nb".into()),
@@ -626,6 +746,7 @@ mod tests {
                     ..format.clone()
                 },
                 bad_blocks: None,
+                freedos: None,
             };
             assert!(req.validate().is_err(), "{filesystem:?}");
         }
@@ -642,6 +763,7 @@ mod tests {
                     ..format.clone()
                 },
                 bad_blocks: None,
+                freedos: None,
             };
             assert!(req.validate().is_ok(), "{filesystem:?}");
         }

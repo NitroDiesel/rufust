@@ -115,6 +115,13 @@ The request carries the bad-block choice as a closed enum, so no free text
 reaches the `badblocks` arguments, which are fixed apart from its pattern
 number.
 
+FreeDOS media adds no privileged surface: the request carries only a
+keyboard code and code page, checked against the bundled FreeDOS tables, and
+every engine writes the boot record and files with its existing raw access
+to the target (`OpenDevice` on udisks2, the locked whole-disk descriptor in
+the native helper, the locked and dismounted volume on Windows). Nothing is
+mounted by root and no file path crosses the boundary.
+
 ## Polkit policy
 
 The packaged policy in `packaging/polkit/` authorizes a single helper entry point. Authorization is expected for each destructive operation (`auth_admin`), is never granted to inactive sessions, and is not replaced by permissive udev rules such as `MODE="0666"`.

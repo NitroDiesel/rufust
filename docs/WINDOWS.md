@@ -94,6 +94,12 @@ Hot-plug polls disk interfaces and volume names twice a second.
   customization, boot-record, and FAT32 `install.wim` split code. On MBR,
   the UEFI:NTFS partition is created as FAT12 for its files and switched to
   type 0xEF afterwards.
+- **FreeDOS media.** One active FAT16/FAT32 partition on MBR, formatted by
+  Windows; the shared `rufust-boot` code writes the FreeDOS boot record and
+  files through the locked, dismounted volume (so Windows rereads the file
+  system afterwards), reads them back, and installs the Rufus MBR. The
+  keyboard and code page come from `GetKeyboardLayoutName`,
+  `GetSystemDefaultLangID`, and `GetOEMCP`, as upstream reads them.
 - **Verification.** Image writes are read back from the disk and hashed;
   copied files are read back after a dismount so the cache is not trusted.
 - **Bad-block test.** The shared test of `engine.rs` over the locked disk's
@@ -158,7 +164,8 @@ powershell -ExecutionPolicy Bypass -File scripts\windows\vhd-tests.ps1
 They format with every provider and scheme, write raw, gzip, and VHDX images
 with read-back verification, build Windows installer media (MBR BIOS+UEFI with
 UEFI:NTFS, GPT UEFI, FAT32, and FAT32 with a synthetic `install.wim` split
-into `.swm` parts under a lowered size limit) from a synthetic ISO, run large
+into `.swm` parts under a lowered size limit) from a synthetic ISO, build FreeDOS
+media on FAT16 and FAT32 and read it back through Windows' FAT driver, run large
 FAT32 on a sparse 40 GiB disk, and drive the window's pipe launcher through a format and a
 cancellation. CI runs them on every push.
 

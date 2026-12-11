@@ -409,6 +409,7 @@ mod tests {
                     extended_label: None,
                 },
                 bad_blocks,
+                freedos: None,
             },
             action_name: "test".into(),
         })

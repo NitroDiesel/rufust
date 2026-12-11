@@ -186,6 +186,7 @@ fn formats_with_each_windows_provider() {
             HelperOperation::FormatMedia {
                 format: format(scheme, filesystem, &filesystem.volume_label(label)),
                 bad_blocks: None,
+                freedos: None,
             },
         );
         let (name, volume_label, root) = describe(&identity, MIB);
@@ -463,6 +464,7 @@ fn formats_large_fat32_itself() {
         HelperOperation::FormatMedia {
             format: format(PartitionScheme::Mbr, FileSystem::Fat32, "big fat"),
             bad_blocks: None,
+            freedos: None,
         },
     );
     let (name, label, root) = describe(&identity, MIB);
@@ -510,6 +512,75 @@ fn writes_a_virtual_disk_image() {
     );
 }
 
+/// FreeDOS media on FAT16 and FAT32, read back through Windows' own FAT
+/// driver: the files, their attributes, the boot record, and the Rufus MBR.
+#[test]
+#[ignore = "needs an elevated shell and an attached VHD in RUFUST_TEST_DISK"]
+fn freedos_media_boots_from_its_own_files() {
+    use std::os::windows::fs::MetadataExt;
+
+    use rufust_boot::dos_locale::DosLocale;
+    use rufust_boot::freedos::{LOCALE_FILES, MBR_RUFUS, SYSTEM_FILES};
+    use rufust_helper_protocol::FreeDosOptions;
+
+    let Some(identity) = target("RUFUST_TEST_DISK") else {
+        return;
+    };
+    let locale = DosLocale::new("gr", 858).expect("locale");
+    for (filesystem, expected, mbr_type) in [
+        (FileSystem::Fat, "FAT", 0x0e),
+        (FileSystem::Fat32, "FAT32", 0x0c),
+    ] {
+        run(
+            &identity,
+            HelperOperation::FormatMedia {
+                format: FormatSpec {
+                    boot_mode: BootMode::Bios,
+                    ..format(PartitionScheme::Mbr, filesystem, "FREEDOS")
+                },
+                bad_blocks: None,
+                freedos: Some(FreeDosOptions::from_locale(&locale)),
+            },
+        );
+        let (name, label, root) = describe(&identity, MIB);
+        assert_eq!(name, expected);
+        assert_eq!(label, "FREEDOS");
+        for (file, data) in SYSTEM_FILES {
+            let path = root.join(file);
+            assert_eq!(std::fs::read(&path).expect("system file"), data, "{file}");
+            let attributes = std::fs::metadata(&path)
+                .expect("metadata")
+                .file_attributes();
+            // FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM
+            assert_eq!(attributes & 0x6, 0x6, "{file} attributes");
+        }
+        for (file, data) in LOCALE_FILES {
+            assert_eq!(
+                std::fs::read(root.join("LOCALE").join(file)).expect("locale file"),
+                data,
+                "{file}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(root.join("AUTOEXEC.BAT")).expect("AUTOEXEC.BAT"),
+            locale.autoexec_bat()
+        );
+        assert_eq!(
+            Some(std::fs::read(root.join("CONFIG.SYS")).expect("CONFIG.SYS")),
+            locale.config_sys()
+        );
+
+        let mbr = read_disk(&identity, 0, 512);
+        assert_eq!(&mbr[..MBR_RUFUS.len()], MBR_RUFUS);
+        assert_eq!(mbr[0x1be], 0x80, "active partition");
+        assert_eq!(mbr[0x1c2], mbr_type);
+        assert_eq!(&mbr[0x1fe..], &[0x55, 0xaa]);
+        let boot = read_disk(&identity, MIB, 512);
+        assert!(boot.windows(11).any(|name| name == b"KERNEL  SYS"));
+        assert_eq!(&boot[0x1c..0x20], &((MIB / 512) as u32).to_le_bytes());
+    }
+}
+
 /// A label that no file system stores whole: more than 11 characters,
 /// accents, and CJK.
 const EXTENDED_LABEL: &str = "Rufust – étiquette 日本語, long";
@@ -535,6 +606,7 @@ fn writes_the_extended_label_files_only_on_request() {
                 HelperOperation::FormatMedia {
                     format: spec,
                     bad_blocks: None,
+                    freedos: None,
                 },
             );
             let (_, label, root) = describe(&identity, MIB);
@@ -653,6 +725,7 @@ fn runs_a_two_pass_bad_block_test_before_formatting() {
         HelperOperation::FormatMedia {
             format: spec,
             bad_blocks: Some(BadBlockPasses::Two),
+            freedos: None,
         },
     );
     let logged: Vec<&str> = events

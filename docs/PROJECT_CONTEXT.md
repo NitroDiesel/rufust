@@ -49,6 +49,10 @@ Completed product work includes:
   `appraiserres.dll` and signed Setup wrapper bypasses. The request carries
   only typed, validated choices; the helper library renders the XML;
 
+- FreeDOS boot media in upstream's layout on every engine: Rufus MBR, one
+  active FAT16/FAT32 partition with the ms-sys FreeDOS boot record, upstream's
+  FreeDOS 1.4 files, and `AUTOEXEC.BAT`/`CONFIG.SYS` for the locale's
+  keyboard and code page, written through raw access and read back;
 - a native Slint desktop application with aligned compact controls, light and
   dark themes, keyboard-operable custom buttons, true blocking modals, and a
   continuous Windows-style progress bar;
@@ -82,7 +86,7 @@ Completed product work includes:
 The authoritative feature truth is
 [`CAPABILITIES.md`](CAPABILITIES.md). Recognized but blocked flows include
 non-hybrid Linux ISO file-copy media, FAT32 Windows media with a file over
-4 GB other than a splittable `install.wim`, Windows To Go, parent-dependent/4Kn/journal-replay VHD/VHDX, FreeDOS, persistence,
+4 GB other than a splittable `install.wim`, Windows To Go, parent-dependent/4Kn/journal-replay VHD/VHDX, persistence,
 bootloader installation, Windows CA 2023 bootloaders, Secure Boot revocation
 checks, and drive capture. Keep these disabled with a reason until an
 end-to-end implementation and its fixtures, integration tests, and boot tests
@@ -362,8 +366,11 @@ These are known follow-ups, not claims that the current release is broken:
 - `rufust-i18n` contains catalog groundwork but the Slint application still has
   hard-coded English strings. Wire one catalog source before claiming
   localization.
-- FreeDOS and Windows To Go remain visible roadmap choices that resolve to a
-  blocking explanation. If this interaction changes, decide deliberately
+- FreeDOS works on every engine (`crates/rufust-boot`: `fat.rs` adds files
+  to the new FAT volume through raw access, `freedos.rs` holds the boot
+  records and files, `dos_locale.rs` the keyboard/code-page choice). It has
+  not been boot-tested in QEMU/SeaBIOS or on hardware yet. Windows To Go
+  remains a visible roadmap choice that resolves to a blocking explanation. If this interaction changes, decide deliberately
   between visible-disabled roadmap items and hiding unavailable modes, then
   test the chosen behavior.
 - Filesystem choices are provider-driven. NTFS appears only when a supported

@@ -87,6 +87,19 @@ dialog, and UAC. The Windows zip ships `LICENSE.txt` and this file.
   Setup wrapper (`res/setup/setup_x64.exe`, `setup_arm64.exe`) and its source
   `setup.c` (GPL-3.0-or-later), unchanged. Digests are in `PROVENANCE.md`
   there; a unit test pins them.
+- `crates/rufust-boot/assets/freedos/`: the unchanged contents of upstream
+  Rufus `res/freedos/`, which upstream took from FreeDOS 1.4
+  (`FD14-FullUSB.zip`): `KERNEL.SYS` (kernel, with upstream's FORCELBA
+  byte), `COMMAND.COM` (FreeCOM), `DISPLAY.EXE`, `KEYB.EXE`, the
+  `KEYBOARD.SYS`/`KEYBRD2-4.SYS` layouts, `MODE.COM`, and the CPIDOS
+  `EGA*.CPX` fonts, all GPL-2.0-or-later. Sources: the same FreeDOS 1.4
+  distribution and <https://gitlab.com/FreeDOS>. The license text is
+  `COPYING.GPL-2.0` there; packages and digests are in `PROVENANCE.md`, and a
+  unit test pins them.
+- `crates/rufust-boot/assets/ms-sys/`: upstream Rufus's MBR (`mbr_rufus.h`,
+  from `res/mbr/mbr.S`, GPL-3.0-or-later) and the ms-sys FreeDOS FAT16/FAT32
+  boot records (GPL-2.0-or-later), converted unchanged to binary; digests in
+  `PROVENANCE.md` there, pinned by a unit test.
 - `apps/rufust/assets/windows-zones.txt`: IANA to Windows time zone
   names from Unicode CLDR `windowsZones.xml` (Unicode License v3), with
   aliases from the IANA tz database's links (public domain).

@@ -123,11 +123,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "FreeDOS",
         "Windows To Go",
     ]));
-    ui.set_target_choices(string_model(&[
-        "BIOS or UEFI",
-        "UEFI (non CSM)",
-        "BIOS (CSM)",
-    ]));
     ui.set_cluster_choices(string_model(&[
         "Default",
         "512 bytes",
@@ -1141,6 +1136,7 @@ fn refresh_devices_ui(ui: &AppWindow, state: &mut AppState) {
 fn apply_state_to_ui(ui: &AppWindow, state: &AppState) {
     refresh_filesystems(ui, state);
     ui.set_partition_choices(string_model(&state.partition_choices()));
+    ui.set_target_choices(string_model(&state.target_choices()));
     if let Some(dev) = state.selected() {
         ui.set_device_name(dev.display_name.clone().into());
         ui.set_device_path(dev.node.display().to_string().into());
