@@ -18,7 +18,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use rufust_core::plan::{
-    BootMode, FileSystem, ImageSourceKind, PartitionScheme, VerificationLevel, WriteMode,
+    BadBlockPasses, BootMode, FileSystem, ImageSourceKind, PartitionScheme, VerificationLevel,
+    WriteMode,
 };
 use rufust_core::progress::{CancellationToken, JobId};
 use rufust_helper_protocol::{
@@ -108,6 +109,8 @@ fn format(scheme: PartitionScheme, filesystem: FileSystem, label: &str) -> Forma
         cluster_size: None,
         persistence_bytes: 0,
         quick_format: true,
+        bios: rufust_core::plan::BiosBootOptions::default(),
+        extended_label: None,
     }
 }
 
@@ -183,7 +186,8 @@ fn formats_with_each_windows_provider() {
             &identity,
             HelperOperation::FormatMedia {
                 format: format(scheme, filesystem, &filesystem.volume_label(label)),
-                bad_blocks: false,
+                bad_blocks: None,
+                freedos: None,
             },
         );
         let (name, volume_label, root) = describe(&identity, MIB);
@@ -236,7 +240,7 @@ fn writes_and_verifies_raw_and_compressed_images() {
                 },
                 format: format(PartitionScheme::Mbr, FileSystem::Fat32, ""),
                 verification: VerificationLevel::FullReadback,
-                bad_blocks: false,
+                bad_blocks: None,
                 install_bootloader: None,
                 windows_customization: None,
             },
@@ -298,7 +302,7 @@ fn builds_windows_installer_media() {
                 },
                 format: spec,
                 verification: VerificationLevel::FullReadback,
-                bad_blocks: false,
+                bad_blocks: None,
                 install_bootloader: None,
                 windows_customization: None,
             },
@@ -330,8 +334,9 @@ fn builds_windows_installer_media() {
         let mbr = read_disk(&identity, 0, 512);
         let uefi_ntfs = filesystem == FileSystem::Ntfs;
         if scheme == PartitionScheme::Mbr {
-            // Windows 7 boot code, an active data partition, and 0xEF.
-            assert_eq!(&mbr[..440], &winmedia_mbr()[..440]);
+            // Upstream's default Rufus MBR (BIOS drive 0x80), an active data
+            // partition, and 0xEF.
+            assert_eq!(&mbr[..440], rufust_boot::bios::MBR_RUFUS);
             assert_eq!(mbr[446], 0x80);
             assert_eq!(mbr[446 + 16 + 4], if uefi_ntfs { 0xef } else { 0 });
             let boot = read_disk(&identity, MIB, 512);
@@ -352,6 +357,222 @@ fn builds_windows_installer_media() {
             let (name, label, root) = describe(&identity, span.offset);
             assert_eq!(name, "FAT");
             assert_eq!(label, winmedia::UEFI_NTFS_LABEL);
+            assert!(root.join("EFI").join("Boot").join("bootx64.efi").is_file());
+        }
+    }
+}
+
+/// FAT32 media from an image whose `install.wim` exceeds the (lowered)
+/// FAT32 limit: the worker splits it into `.swm` parts, reads them back, and
+/// the parts on the volume rebuild the original WIM.
+/// Every other file stays under the lowered limit, so only install.wim is split.
+#[test]
+#[ignore = "needs an elevated shell and an attached VHD in RUFUST_TEST_DISK"]
+fn splits_install_wim_for_fat32_media() {
+    use winmedia::tests::{assert_parts_rebuild, split_fixture_wim, SMALL_SPLIT};
+
+    let Some(identity) = target("RUFUST_TEST_DISK") else {
+        return;
+    };
+    let wim = split_fixture_wim();
+    let iso = scratch("windows-split.iso");
+    std::fs::write(
+        &iso,
+        fixture::udf(vec![
+            Node::File("bootmgr", 4096),
+            Node::Dir(
+                "sources",
+                vec![
+                    Node::File("boot.wim", 7000),
+                    Node::Bytes("install.wim", wim.bytes.clone()),
+                ],
+            ),
+            Node::Dir(
+                "efi",
+                vec![Node::Dir("boot", vec![Node::File("bootx64.efi", 9000)])],
+            ),
+        ]),
+    )
+    .expect("ISO fixture");
+    let size = std::fs::metadata(&iso).expect("size").len();
+    let mut spec = format(PartitionScheme::Mbr, FileSystem::Fat32, "CCCOMA_X64F");
+    spec.boot_mode = BootMode::Dual;
+    // The worker runs the job on this thread, so the lowered limit applies.
+    winmedia::TEST_SPLIT_LIMITS.with(|limits| limits.set(Some(SMALL_SPLIT)));
+    let result = std::panic::catch_unwind(|| {
+        run(
+            &identity,
+            HelperOperation::WriteMedia {
+                write_mode: WriteMode::IsoFileCopy,
+                source: SourceSpec {
+                    path: iso.clone(),
+                    kind: ImageSourceKind::Iso,
+                    size_bytes: size,
+                    decompressed_size_bytes: None,
+                    expected_sha256: None,
+                },
+                format: spec,
+                verification: VerificationLevel::FullReadback,
+                bad_blocks: None,
+                install_bootloader: None,
+                windows_customization: None,
+            },
+        )
+    });
+    winmedia::TEST_SPLIT_LIMITS.with(|limits| limits.set(None));
+    let events = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        HelperEvent::Log { line, .. } if line.contains("will be split into sources/install.swm")
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        HelperEvent::Progress {
+            stage: ProgressStage::Verifying,
+            ..
+        }
+    )));
+    let (name, _, root) = describe(&identity, MIB);
+    assert_eq!(name, "FAT32");
+    let sources = root.join("sources");
+    assert!(!sources.join("install.wim").exists());
+    let mut parts = Vec::new();
+    for number in 1.. {
+        let name = rufust_image::wim_split::part_name("install", number);
+        match std::fs::read(sources.join(&name)) {
+            Ok(bytes) => parts.push(bytes),
+            Err(_) => break,
+        }
+    }
+    assert!(parts.len() >= 4, "{} parts", parts.len());
+    assert_parts_rebuild(&parts, &wim);
+}
+
+/// A non-hybrid Linux ISO in ISO (file copy) mode: Syslinux 4 for BIOS on
+/// FAT32 with config files pointed at the USB label, and UEFI on NTFS with
+/// the UEFI:NTFS partition. The MBR run also takes the old-BIOS fixes and the
+/// extended label, and keeps the Syslinux MBR although the Rufus MBR is the
+/// default for Windows media.
+#[test]
+#[ignore = "needs an elevated shell and an attached VHD in RUFUST_TEST_DISK"]
+fn builds_linux_iso_file_copy_media() {
+    let Some(identity) = target("RUFUST_TEST_DISK") else {
+        return;
+    };
+    let iso = scratch("live.iso");
+    std::fs::write(
+        &iso,
+        crate::linux_media::fixture::live_image("4.07", "2.12"),
+    )
+    .expect("ISO fixture");
+    let size = std::fs::metadata(&iso).expect("size").len();
+    for (scheme, boot_mode, filesystem, label) in [
+        (
+            PartitionScheme::Mbr,
+            BootMode::Dual,
+            FileSystem::Fat32,
+            "LIVE MEDIA",
+        ),
+        (
+            PartitionScheme::Gpt,
+            BootMode::Uefi,
+            FileSystem::Ntfs,
+            "Live Media",
+        ),
+    ] {
+        let mut spec = format(scheme, filesystem, label);
+        spec.boot_mode = boot_mode;
+        let mbr_media = scheme == PartitionScheme::Mbr;
+        spec.bios.old_bios_fixes = mbr_media;
+        spec.extended_label = mbr_media.then(|| "Live media".to_string());
+        let events = run(
+            &identity,
+            HelperOperation::WriteMedia {
+                write_mode: WriteMode::IsoFileCopy,
+                source: SourceSpec {
+                    path: iso.clone(),
+                    kind: ImageSourceKind::Iso,
+                    size_bytes: size,
+                    decompressed_size_bytes: None,
+                    expected_sha256: None,
+                },
+                format: spec,
+                verification: VerificationLevel::FullReadback,
+                bad_blocks: None,
+                install_bootloader: None,
+                windows_customization: None,
+            },
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            HelperEvent::Progress {
+                stage: ProgressStage::Verifying,
+                ..
+            }
+        )));
+        let mbr = read_disk(&identity, 0, 512);
+        // The old-BIOS layout starts the data partition two tracks in,
+        // rounded up to the cluster size, not at 1 MiB.
+        let data_offset = if mbr_media {
+            u64::from(u32::from_le_bytes(mbr[454..458].try_into().expect("LBA"))) * 512
+        } else {
+            MIB
+        };
+        let (name, volume_label, root) = describe(&identity, data_offset);
+        assert_eq!(name, filesystem.as_str());
+        assert_eq!(volume_label, label);
+        let vmlinuz = std::fs::read(root.join("live").join("vmlinuz")).expect("vmlinuz");
+        assert_eq!(vmlinuz.len(), 70_000);
+        assert!(root.join("efi").join("boot").join("bootx64.efi").is_file());
+        let isolinux = std::fs::read_to_string(root.join("isolinux").join("isolinux.cfg"))
+            .expect("isolinux.cfg");
+        let patched = if filesystem == FileSystem::Fat32 {
+            "LIVE\\x20MEDIA"
+        } else {
+            "Live\\x20Media"
+        };
+        assert!(isolinux.contains(patched), "{isolinux}");
+
+        if mbr_media {
+            // Syslinux: its MBR, an active partition, its boot sector, and
+            // a patched ldlinux.sys (verified with the other files).
+            assert_eq!(&mbr[..440], crate::syslinux::MBR_SYSLINUX);
+            assert_eq!(mbr[446], 0x80);
+            let ld = crate::syslinux::Ldlinux::embedded(false);
+            let vbr = read_disk(&identity, data_offset, 512);
+            assert_eq!(&vbr[3..11], &ld.bss[3..11]);
+            assert_eq!(&vbr[0x52..0x5a], b"FAT32   ");
+            let written = std::fs::read(root.join("ldlinux.sys")).expect("ldlinux.sys");
+            assert_eq!(written.len(), ld.file_bytes().len());
+            assert_ne!(written, ld.file_bytes(), "ldlinux.sys was patched");
+            let cfg = std::fs::read_to_string(root.join("syslinux.cfg")).expect("syslinux.cfg");
+            assert!(cfg.contains("CONFIG /isolinux/isolinux.cfg"), "{cfg}");
+            // The old-BIOS fixes: data partition off the 1 MiB mark, and the
+            // one-track 0xEA compatibility partition last.
+            assert!(data_offset < MIB, "{data_offset}");
+            assert_eq!(mbr[446 + 16 + 4], 0xea);
+            let autorun = std::fs::read(root.join("autorun.inf")).expect("autorun.inf");
+            let units: Vec<u16> = autorun[2..]
+                .chunks_exact(2)
+                .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+                .collect();
+            let autorun = String::from_utf16(&units).expect("UTF-16");
+            assert!(autorun.contains("label = Live media"), "{autorun}");
+            assert!(root.join("autorun.ico").is_file());
+        } else {
+            assert_eq!(mbr[446 + 4], 0xee, "protective MBR");
+            assert!(!root.join("ldlinux.sys").exists());
+            let span = winmedia::plan_layout(
+                identity.size_bytes,
+                u64::from(identity.logical_sector_size),
+                scheme,
+                true,
+            )
+            .expect("layout")
+            .uefi_ntfs
+            .expect("UEFI:NTFS");
+            let (name, _, root) = describe(&identity, span.offset);
+            assert_eq!(name, "FAT");
             assert!(root.join("EFI").join("Boot").join("bootx64.efi").is_file());
         }
     }
@@ -431,7 +652,7 @@ fn builds_windows_media_with_ca2023_bootloaders() {
                 },
                 format: spec,
                 verification: VerificationLevel::FullReadback,
-                bad_blocks: false,
+                bad_blocks: None,
                 install_bootloader: None,
                 windows_customization: Some(Box::new(
                     rufust_helper_protocol::WindowsCustomization {
@@ -496,7 +717,8 @@ fn formats_large_fat32_itself() {
         &identity,
         HelperOperation::FormatMedia {
             format: format(PartitionScheme::Mbr, FileSystem::Fat32, "big fat"),
-            bad_blocks: false,
+            bad_blocks: None,
+            freedos: None,
         },
     );
     let (name, label, root) = describe(&identity, MIB);
@@ -537,9 +759,597 @@ fn writes_a_virtual_disk_image() {
             },
             format: format(PartitionScheme::Mbr, FileSystem::Fat32, ""),
             verification: VerificationLevel::FullReadback,
-            bad_blocks: false,
+            bad_blocks: None,
             install_bootloader: None,
             windows_customization: None,
         },
     );
+}
+
+/// FreeDOS media on FAT16 and FAT32, read back through Windows' own FAT
+/// driver: the files, their attributes, the boot record, and the Rufus MBR.
+#[test]
+#[ignore = "needs an elevated shell and an attached VHD in RUFUST_TEST_DISK"]
+fn freedos_media_boots_from_its_own_files() {
+    use std::os::windows::fs::MetadataExt;
+
+    use rufust_boot::dos_locale::DosLocale;
+    use rufust_boot::freedos::{LOCALE_FILES, MBR_RUFUS, SYSTEM_FILES};
+    use rufust_helper_protocol::FreeDosOptions;
+
+    let Some(identity) = target("RUFUST_TEST_DISK") else {
+        return;
+    };
+    let locale = DosLocale::new("gr", 858).expect("locale");
+    for (filesystem, expected, mbr_type) in [
+        (FileSystem::Fat, "FAT", 0x0e),
+        (FileSystem::Fat32, "FAT32", 0x0c),
+    ] {
+        run(
+            &identity,
+            HelperOperation::FormatMedia {
+                format: FormatSpec {
+                    boot_mode: BootMode::Bios,
+                    ..format(PartitionScheme::Mbr, filesystem, "FREEDOS")
+                },
+                bad_blocks: None,
+                freedos: Some(FreeDosOptions::from_locale(&locale)),
+            },
+        );
+        let (name, label, root) = describe(&identity, MIB);
+        assert_eq!(name, expected);
+        assert_eq!(label, "FREEDOS");
+        for (file, data) in SYSTEM_FILES {
+            let path = root.join(file);
+            assert_eq!(std::fs::read(&path).expect("system file"), data, "{file}");
+            let attributes = std::fs::metadata(&path)
+                .expect("metadata")
+                .file_attributes();
+            // FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM
+            assert_eq!(attributes & 0x6, 0x6, "{file} attributes");
+        }
+        for (file, data) in LOCALE_FILES {
+            assert_eq!(
+                std::fs::read(root.join("LOCALE").join(file)).expect("locale file"),
+                data,
+                "{file}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(root.join("AUTOEXEC.BAT")).expect("AUTOEXEC.BAT"),
+            locale.autoexec_bat()
+        );
+        assert_eq!(
+            Some(std::fs::read(root.join("CONFIG.SYS")).expect("CONFIG.SYS")),
+            locale.config_sys()
+        );
+
+        let mbr = read_disk(&identity, 0, 512);
+        assert_eq!(&mbr[..MBR_RUFUS.len()], MBR_RUFUS);
+        assert_eq!(mbr[0x1be], 0x80, "active partition");
+        assert_eq!(mbr[0x1c2], mbr_type);
+        assert_eq!(&mbr[0x1fe..], &[0x55, 0xaa]);
+        let boot = read_disk(&identity, MIB, 512);
+        assert!(boot.windows(11).any(|name| name == b"KERNEL  SYS"));
+        assert_eq!(&boot[0x1c..0x20], &((MIB / 512) as u32).to_le_bytes());
+    }
+}
+
+/// A label that no file system stores whole: more than 11 characters,
+/// accents, and CJK.
+const EXTENDED_LABEL: &str = "Rufust – étiquette 日本語, long";
+
+#[test]
+#[ignore = "needs an elevated shell and an attached VHD in RUFUST_TEST_DISK"]
+fn writes_the_extended_label_files_only_on_request() {
+    let Some(identity) = target("RUFUST_TEST_DISK") else {
+        return;
+    };
+    for (scheme, filesystem) in [
+        (PartitionScheme::Gpt, FileSystem::Ntfs),
+        (PartitionScheme::Mbr, FileSystem::Fat32),
+        (PartitionScheme::Mbr, FileSystem::ExFat),
+        (PartitionScheme::Gpt, FileSystem::Udf),
+    ] {
+        for wanted in [true, false] {
+            let stored = filesystem.volume_label("Rufust label");
+            let mut spec = format(scheme, filesystem, &stored);
+            spec.extended_label = wanted.then(|| EXTENDED_LABEL.to_owned());
+            let events = run(
+                &identity,
+                HelperOperation::FormatMedia {
+                    format: spec,
+                    bad_blocks: None,
+                    freedos: None,
+                },
+            );
+            let (_, label, root) = describe(&identity, MIB);
+            // The file system keeps its own, shortened label either way.
+            assert_eq!(label, stored);
+            let inf = std::fs::read(root.join("autorun.inf"));
+            let ico = std::fs::read(root.join("autorun.ico"));
+            let logged = events.iter().any(|event| {
+                matches!(event, HelperEvent::Log { line, .. }
+                    if line == "Created autorun.inf and autorun.ico")
+            });
+            if wanted {
+                // The label as typed, in UTF-16LE, and the Rufus icon set.
+                assert_eq!(
+                    inf.expect("autorun.inf"),
+                    crate::autorun::inf(EXTENDED_LABEL),
+                    "{scheme:?} {filesystem:?}"
+                );
+                assert_eq!(ico.expect("autorun.ico"), crate::autorun::icon());
+                assert!(logged);
+            } else {
+                assert!(inf.is_err() && ico.is_err(), "{scheme:?} {filesystem:?}");
+                assert!(!logged);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs an elevated shell and an attached VHD in RUFUST_TEST_DISK"]
+fn windows_media_keeps_an_images_autorun_inf_and_adds_one_otherwise() {
+    let Some(identity) = target("RUFUST_TEST_DISK") else {
+        return;
+    };
+    let iso = |name: &str, autorun: bool| {
+        let mut files = vec![
+            Node::File("bootmgr", 50_000),
+            Node::Dir("sources", vec![Node::File("install.wim", 2_000_000)]),
+            Node::Dir(
+                "efi",
+                vec![Node::Dir("boot", vec![Node::File("bootx64.efi", 100_000)])],
+            ),
+        ];
+        if autorun {
+            files.push(Node::File("autorun.inf", 120));
+        }
+        let path = scratch(name);
+        std::fs::write(&path, fixture::udf(files)).expect("ISO fixture");
+        path
+    };
+    for own_autorun in [true, false] {
+        let path = iso(&format!("autorun-{own_autorun}.iso"), own_autorun);
+        let size = std::fs::metadata(&path).expect("size").len();
+        let mut spec = format(PartitionScheme::Gpt, FileSystem::Ntfs, "CCCOMA_X64FRE");
+        spec.boot_mode = BootMode::Uefi;
+        spec.extended_label = Some(EXTENDED_LABEL.into());
+        let events = run(
+            &identity,
+            HelperOperation::WriteMedia {
+                write_mode: WriteMode::IsoFileCopy,
+                source: SourceSpec {
+                    path,
+                    kind: ImageSourceKind::Iso,
+                    size_bytes: size,
+                    decompressed_size_bytes: None,
+                    expected_sha256: None,
+                },
+                format: spec,
+                verification: VerificationLevel::FullReadback,
+                bad_blocks: None,
+                install_bootloader: None,
+                windows_customization: None,
+            },
+        );
+        let (_, _, root) = describe(&identity, MIB);
+        let inf = std::fs::read(root.join("autorun.inf")).expect("autorun.inf");
+        let logged = |wanted: &str| {
+            events.iter().any(
+                |event| matches!(event, HelperEvent::Log { line, .. } if line.starts_with(wanted)),
+            )
+        };
+        if own_autorun {
+            // The image's own file stays, and no icon is added for it.
+            assert_eq!(inf, (0..120).map(fixture::pattern).collect::<Vec<_>>());
+            assert!(!root.join("autorun.ico").exists());
+            assert!(logged("autorun.inf already exists - keeping it"));
+        } else {
+            assert_eq!(inf, crate::autorun::inf(EXTENDED_LABEL));
+            assert_eq!(
+                std::fs::read(root.join("autorun.ico")).expect("autorun.ico"),
+                crate::autorun::icon()
+            );
+            assert!(logged("Created autorun.inf and autorun.ico"));
+        }
+        // Verification read the added files back with the copied ones.
+        assert!(events.iter().any(|event| matches!(
+            event,
+            HelperEvent::Progress {
+                stage: ProgressStage::Verifying,
+                ..
+            }
+        )));
+    }
+}
+
+#[test]
+#[ignore = "needs an elevated shell and an attached VHD in RUFUST_TEST_DISK"]
+fn runs_a_two_pass_bad_block_test_before_formatting() {
+    let Some(identity) = target("RUFUST_TEST_DISK") else {
+        return;
+    };
+    let mut spec = format(PartitionScheme::Gpt, FileSystem::Ntfs, "TWO PASSES");
+    spec.extended_label = Some(EXTENDED_LABEL.into());
+    let events = run(
+        &identity,
+        HelperOperation::FormatMedia {
+            format: spec,
+            bad_blocks: Some(BadBlockPasses::Two),
+            freedos: None,
+        },
+    );
+    let logged: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            HelperEvent::Log { line, .. } if line.starts_with("Bad-block test") => {
+                Some(line.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        logged,
+        [
+            "Bad-block test: 2 passes",
+            "Bad-block test: pass 1 of 2, pattern 0x55",
+            "Bad-block test: pass 2 of 2, pattern 0xAA",
+            "Bad-block test passed.",
+        ]
+    );
+    // Progress ran across both passes and ended at the total: two passes
+    // each write and read the whole device.
+    let progress: Vec<(u64, u64, &str)> = events
+        .iter()
+        .filter_map(|event| match event {
+            HelperEvent::Progress {
+                stage: ProgressStage::TestingMedia,
+                unit: rufust_core::progress::ProgressUnit::Bytes,
+                completed,
+                total: Some(total),
+                detail: Some(detail),
+                ..
+            } => Some((*completed, *total, detail.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert!(progress
+        .iter()
+        .any(|(_, _, detail)| detail.contains("pass 2 of 2")));
+    let (done, total, _) = *progress.last().expect("progress");
+    assert_eq!(done, total);
+    assert_eq!(total, identity.size_bytes * 4);
+    // The device is then formatted as asked, with the label files.
+    let (name, label, root) = describe(&identity, MIB);
+    assert_eq!((name.as_str(), label.as_str()), ("NTFS", "TWO PASSES"));
+    assert_eq!(
+        std::fs::read(root.join("autorun.inf")).expect("autorun.inf"),
+        crate::autorun::inf(EXTENDED_LABEL)
+    );
+}
+
+/// One MBR entry as it sits in sector 0.
+struct Entry {
+    flag: u8,
+    kind: u8,
+    first: u32,
+    sectors: u32,
+}
+
+fn entries(mbr: &[u8]) -> Vec<Entry> {
+    (0..4)
+        .map(|index| {
+            let at = 446 + 16 * index;
+            let word = |offset: usize| {
+                u32::from_le_bytes([
+                    mbr[at + offset],
+                    mbr[at + offset + 1],
+                    mbr[at + offset + 2],
+                    mbr[at + offset + 3],
+                ])
+            };
+            Entry {
+                flag: mbr[at],
+                kind: mbr[at + 4],
+                first: word(8),
+                sectors: word(12),
+            }
+        })
+        .filter(|entry| entry.kind != 0)
+        .collect()
+}
+
+/// "Add fixes for old BIOSes" and the Rufus MBR default, read back from the
+/// disk: the partition starts, the extra partition, the boot code (Rufus MBR
+/// unless disabled, then Windows 7), and the boot flag that is BIOS drive 0x80.
+#[test]
+#[ignore = "needs an elevated shell and an attached VHD in RUFUST_TEST_DISK"]
+fn builds_old_bios_and_rufus_mbr_media() {
+    use rufust_boot::bios::{self, Geometry};
+    use rufust_core::plan::BiosBootOptions;
+
+    let Some(identity) = target("RUFUST_TEST_DISK") else {
+        return;
+    };
+    let iso = scratch("windows-bios.iso");
+    std::fs::write(
+        &iso,
+        fixture::udf(vec![
+            Node::File("bootmgr", 50_000),
+            Node::Dir(
+                "sources",
+                vec![
+                    Node::File("boot.wim", 5_000_000),
+                    Node::File("install.wim", 20_000_000),
+                ],
+            ),
+            Node::Dir(
+                "efi",
+                vec![Node::Dir(
+                    "boot",
+                    vec![Node::File("bootx64.efi", 1_500_000)],
+                )],
+            ),
+        ]),
+    )
+    .expect("ISO fixture");
+    let size = std::fs::metadata(&iso).expect("size").len();
+    let sector = u64::from(identity.logical_sector_size);
+    let tracks = platform::sectors_per_track(&identity.sysfs_path).expect("geometry");
+    let geometry = Geometry::new(identity.logical_sector_size, tracks);
+
+    // (file system, old-BIOS fixes, Rufus MBR disabled).
+    let cases = [
+        (FileSystem::Fat32, true, false),
+        (FileSystem::Ntfs, true, false),
+        (FileSystem::Fat32, false, false),
+        (FileSystem::Fat32, true, true),
+        (FileSystem::Ntfs, false, true),
+    ];
+    for (filesystem, old_bios_fixes, disable_rufus_mbr) in cases {
+        let what =
+            format!("{filesystem:?} fixes={old_bios_fixes} rufus disabled={disable_rufus_mbr}");
+        let mut spec = format(PartitionScheme::Mbr, filesystem, "CCCOMA_X64FRE");
+        spec.boot_mode = BootMode::Dual;
+        spec.bios = BiosBootOptions {
+            old_bios_fixes,
+            disable_rufus_mbr,
+        };
+        let events = run(
+            &identity,
+            HelperOperation::WriteMedia {
+                write_mode: WriteMode::IsoFileCopy,
+                source: SourceSpec {
+                    path: iso.clone(),
+                    kind: ImageSourceKind::Iso,
+                    size_bytes: size,
+                    decompressed_size_bytes: None,
+                    expected_sha256: None,
+                },
+                format: spec,
+                verification: VerificationLevel::FullReadback,
+                bad_blocks: None,
+                install_bootloader: None,
+                windows_customization: None,
+            },
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                HelperEvent::Progress {
+                    stage: ProgressStage::Verifying,
+                    ..
+                }
+            )),
+            "{what}"
+        );
+
+        let mbr = read_disk(&identity, 0, 512);
+        assert_eq!(&mbr[510..], &[0x55, 0xaa], "{what}");
+        let found = entries(&mbr);
+        let uefi_ntfs = filesystem == FileSystem::Ntfs;
+        assert_eq!(
+            found.len(),
+            2 - usize::from(!uefi_ntfs && !old_bios_fixes),
+            "{what}"
+        );
+
+        // The data partition: one MiB in, or two tracks in with the fixes.
+        // upstream aligns to the cluster size the file system will have; NTFS
+        // refuses a partition that starts elsewhere (FCC_ALIGNMENT_VIOLATION).
+        let cluster = bios::effective_cluster_size(
+            filesystem,
+            None,
+            identity.size_bytes,
+            identity.logical_sector_size,
+        );
+        let expected =
+            bios::old_bios_layout(identity.size_bytes, geometry, Some(cluster), uefi_ntfs)
+                .expect("expected layout");
+        let data_start = if old_bios_fixes {
+            expected.main.offset
+        } else {
+            MIB
+        };
+        assert_eq!(u64::from(found[0].first) * sector, data_start, "{what}");
+        if old_bios_fixes {
+            assert_eq!(
+                data_start,
+                geometry.bytes_per_track().div_ceil(u64::from(cluster)) * u64::from(cluster) * 2,
+                "{what}"
+            );
+            assert_eq!(
+                data_start % u64::from(cluster),
+                0,
+                "{what}: cluster-aligned"
+            );
+            assert_eq!(
+                u64::from(found[0].sectors) * sector,
+                expected.main.size,
+                "{what}"
+            );
+            let extra = expected
+                .uefi_ntfs
+                .or(expected.compat)
+                .expect("extra partition");
+            assert_eq!(u64::from(found[1].first) * sector, extra.offset, "{what}");
+            assert_eq!(u64::from(found[1].sectors) * sector, extra.size, "{what}");
+            // Upstream's type for each: 0xEF with UEFI:NTFS, else 0xEA.
+            assert_eq!(found[1].kind, if uefi_ntfs { 0xef } else { 0xea }, "{what}");
+            assert_eq!(found[1].flag, 0, "{what}");
+        } else if uefi_ntfs {
+            assert_eq!(found[1].kind, 0xef, "{what}");
+        }
+        // Windows' formatter may switch FAT32 between its LBA and CHS types.
+        let kinds: &[u8] = if uefi_ntfs { &[0x07] } else { &[0x0b, 0x0c] };
+        assert!(
+            kinds.contains(&found[0].kind),
+            "{what}: type {:#04x}",
+            found[0].kind
+        );
+
+        // The boot code: upstream's default Rufus MBR, or Windows 7's once it is
+        // disabled. Either way the first partition is BIOS drive 0x80.
+        if disable_rufus_mbr {
+            assert_eq!(&mbr[..440], &winmedia_mbr()[..440], "{what}");
+        } else {
+            assert_eq!(&mbr[..440], bios::MBR_RUFUS, "{what}");
+        }
+        assert_eq!(found[0].flag, 0x80, "{what}");
+        let boot = read_disk(&identity, u64::from(found[0].first) * sector, 512);
+        assert_eq!(&boot[510..], &[0x55, 0xaa], "{what}");
+        if filesystem == FileSystem::Ntfs {
+            // Our boot record patch writes where the partition starts.
+            let hidden = u32::from_le_bytes([boot[0x1c], boot[0x1d], boot[0x1e], boot[0x1f]]);
+            assert_eq!(hidden, found[0].first, "{what}: NTFS hidden sectors");
+        }
+
+        let (name, _, root) = describe(&identity, data_start);
+        assert_eq!(name, filesystem.as_str(), "{what}");
+        let bootmgr = std::fs::read(root.join("bootmgr")).expect("bootmgr");
+        assert_eq!(bootmgr.len(), 50_000, "{what}");
+        if uefi_ntfs {
+            let (name, label, _) = describe(&identity, u64::from(found[1].first) * sector);
+            assert_eq!(
+                (name.as_str(), label.as_str()),
+                ("FAT", winmedia::UEFI_NTFS_LABEL)
+            );
+        }
+    }
+}
+
+/// FreeDOS media with upstream's "Add fixes for old BIOSes" and the Rufus MBR
+/// setting: `CreatePartition` and `WriteMBR` treat it like any bootable MBR
+/// media, so the layout, the extra 0xEA partition, and the boot code follow
+/// the same choices, and the files still read back through Windows.
+#[test]
+#[ignore = "needs an elevated shell and an attached VHD in RUFUST_TEST_DISK"]
+fn freedos_media_takes_the_old_bios_fixes_and_the_mbr_setting() {
+    use rufust_boot::bios::{self, Geometry};
+    use rufust_boot::dos_locale::DosLocale;
+    use rufust_boot::freedos::SYSTEM_FILES;
+    use rufust_core::plan::BiosBootOptions;
+    use rufust_helper_protocol::FreeDosOptions;
+
+    let Some(identity) = target("RUFUST_TEST_DISK") else {
+        return;
+    };
+    let sector = u64::from(identity.logical_sector_size);
+    let tracks = platform::sectors_per_track(&identity.sysfs_path).expect("geometry");
+    let geometry = Geometry::new(identity.logical_sector_size, tracks);
+    let locale = DosLocale::new("gr", 858).expect("locale");
+    // (file system, old-BIOS fixes, Rufus MBR disabled)
+    for (filesystem, old_bios_fixes, disable_rufus_mbr) in [
+        (FileSystem::Fat32, true, false),
+        (FileSystem::Fat, true, true),
+        (FileSystem::Fat32, false, true),
+    ] {
+        let what =
+            format!("{filesystem:?} fixes={old_bios_fixes} rufus disabled={disable_rufus_mbr}");
+        run(
+            &identity,
+            HelperOperation::FormatMedia {
+                format: FormatSpec {
+                    boot_mode: BootMode::Bios,
+                    bios: BiosBootOptions {
+                        old_bios_fixes,
+                        disable_rufus_mbr,
+                    },
+                    ..format(PartitionScheme::Mbr, filesystem, "FREEDOS")
+                },
+                bad_blocks: None,
+                freedos: Some(FreeDosOptions::from_locale(&locale)),
+            },
+        );
+        let mbr = read_disk(&identity, 0, 512);
+        let found = entries(&mbr);
+        assert_eq!(found.len(), 1 + usize::from(old_bios_fixes), "{what}");
+        let data_start = if old_bios_fixes {
+            let cluster = bios::effective_cluster_size(
+                filesystem,
+                None,
+                identity.size_bytes,
+                identity.logical_sector_size,
+            );
+            let layout = bios::old_bios_layout_for(
+                identity.size_bytes,
+                geometry,
+                Some(cluster),
+                false,
+                2 * MIB,
+            )
+            .expect("layout");
+            assert_eq!(layout.main.offset % u64::from(cluster), 0, "{what}");
+            let compat = layout.compat.expect("BIOS Compatibility partition");
+            assert_eq!(u64::from(found[1].first) * sector, compat.offset, "{what}");
+            assert_eq!(found[1].kind, 0xea, "{what}");
+            assert_eq!(found[1].flag, 0, "{what}");
+            assert_eq!(
+                u64::from(found[0].sectors) * sector,
+                layout.main.size,
+                "{what}"
+            );
+            layout.main.offset
+        } else {
+            MIB
+        };
+        assert_eq!(u64::from(found[0].first) * sector, data_start, "{what}");
+        // Active, FAT LBA, and the boot code the setting selects.
+        assert_eq!(found[0].flag, 0x80, "{what}");
+        let lba = if filesystem == FileSystem::Fat32 {
+            0x0c
+        } else {
+            0x0e
+        };
+        assert_eq!(found[0].kind, lba, "{what}");
+        if disable_rufus_mbr {
+            assert_eq!(&mbr[..440], &winmedia_mbr()[..440], "{what}");
+        } else {
+            assert_eq!(&mbr[..440], bios::MBR_RUFUS, "{what}");
+        }
+        let (name, _, root) = describe(&identity, data_start);
+        assert_eq!(
+            name,
+            if filesystem == FileSystem::Fat32 {
+                "FAT32"
+            } else {
+                "FAT"
+            }
+        );
+        for (file, data) in SYSTEM_FILES {
+            assert_eq!(
+                std::fs::read(root.join(file)).expect("system file"),
+                data,
+                "{what}: {file}"
+            );
+        }
+        let boot = read_disk(&identity, data_start, 512);
+        assert!(
+            boot.windows(11).any(|name| name == b"KERNEL  SYS"),
+            "{what}"
+        );
+    }
 }

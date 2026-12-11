@@ -22,13 +22,15 @@ const FCC_VOLUME_IN_USE: u32 = 0x08;
 const FCC_CANT_QUICK_FORMAT: u32 = 0x09;
 const FCC_DONE: u32 = 0x0B;
 const FCC_BAD_LABEL: u32 = 0x0C;
+const FCC_OUTPUT: u32 = 0x0E;
 const FCC_CLUSTER_SIZE_TOO_SMALL: u32 = 0x10;
 const FCC_CLUSTER_SIZE_TOO_BIG: u32 = 0x11;
 const FCC_VOLUME_TOO_SMALL: u32 = 0x12;
 const FCC_VOLUME_TOO_BIG: u32 = 0x13;
 const FCC_NO_MEDIA_IN_DRIVE: u32 = 0x14;
 const FCC_DEVICE_NOT_READY: u32 = 0x18;
-const FCC_ALIGNMENT_VIOLATION: u32 = 0x24;
+/// Upstream `format.h`: after `FCC_UNKNOWN24`, so 0x25.
+const FCC_ALIGNMENT_VIOLATION: u32 = 0x25;
 
 /// `MEDIA_TYPE` values FormatEx accepts.
 const REMOVABLE_MEDIA: u32 = 11;
@@ -51,6 +53,10 @@ static CANCELLED: AtomicBool = AtomicBool::new(false);
 static SUCCEEDED: AtomicBool = AtomicBool::new(false);
 static FAILURE: AtomicU32 = AtomicU32::new(0);
 static PERCENT: AtomicU32 = AtomicU32::new(0);
+/// What the provider printed (`FCC_OUTPUT`), kept for the error message.
+static OUTPUT: Mutex<String> = Mutex::new(String::new());
+/// The most output kept; providers print a handful of short lines.
+const OUTPUT_LIMIT: usize = 1024;
 static CANCEL_TOKEN: Mutex<Option<CancellationToken>> = Mutex::new(None);
 
 unsafe extern "system" fn callback(command: u32, _action: u32, data: *mut u8) -> u8 {
@@ -71,6 +77,17 @@ unsafe extern "system" fn callback(command: u32, _action: u32, data: *mut u8) ->
             // SAFETY: FormatEx passes a pointer to a BOOLEAN result.
             SUCCEEDED.store(unsafe { *data } != 0, Ordering::Relaxed);
         }
+        FCC_OUTPUT if !data.is_null() => {
+            // SAFETY: FormatEx passes a `TEXTOUTPUT { DWORD Lines; PCHAR Output; }`.
+            if let Some(text) = unsafe { provider_text(data) } {
+                if let Ok(mut output) = OUTPUT.lock() {
+                    if output.len() < OUTPUT_LIMIT {
+                        output.push_str(text.trim_end());
+                        output.push('\n');
+                    }
+                }
+            }
+        }
         FCC_INCOMPATIBLE_FILE_SYSTEM
         | FCC_ACCESS_DENIED
         | FCC_MEDIA_WRITE_PROTECTED
@@ -85,6 +102,8 @@ unsafe extern "system" fn callback(command: u32, _action: u32, data: *mut u8) ->
         | FCC_DEVICE_NOT_READY
         | FCC_ALIGNMENT_VIOLATION => {
             FAILURE.store(command, Ordering::Relaxed);
+            // Upstream's callback returns `!IS_ERROR(ErrorStatus)`: stop here.
+            return 0;
         }
         _ => {}
     }
@@ -93,6 +112,35 @@ unsafe extern "system" fn callback(command: u32, _action: u32, data: *mut u8) ->
         return 0;
     }
     1
+}
+
+/// The text of an `FCC_OUTPUT` callback.
+///
+/// # Safety
+/// `data` must point to the provider's `TEXTOUTPUT`, which holds a `DWORD`
+/// line count, padding to pointer alignment, and a `PCHAR` to a NUL-terminated
+/// string.
+unsafe fn provider_text(data: *mut u8) -> Option<String> {
+    // SAFETY: per the contract, the pointer sits at the next 8-byte boundary.
+    let text = unsafe {
+        data.add(std::mem::size_of::<usize>())
+            .cast::<*const u8>()
+            .read_unaligned()
+    };
+    if text.is_null() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    for offset in 0..OUTPUT_LIMIT {
+        // SAFETY: the string is NUL-terminated; reading stops at the NUL or
+        // after the limit, whichever comes first.
+        let byte = unsafe { *text.add(offset) };
+        if byte == 0 {
+            break;
+        }
+        bytes.push(byte);
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn failure_reason(command: u32) -> &'static str {
@@ -109,7 +157,7 @@ fn failure_reason(command: u32) -> &'static str {
         FCC_VOLUME_TOO_BIG => "the volume is too large for this file system",
         FCC_NO_MEDIA_IN_DRIVE => "there is no media in the drive",
         FCC_DEVICE_NOT_READY => "the device is not ready",
-        FCC_ALIGNMENT_VIOLATION => "the partition is misaligned",
+        FCC_ALIGNMENT_VIOLATION => "the partition start offset is not aligned to the cluster size",
         _ => "the format provider reported an error",
     }
 }
@@ -180,6 +228,9 @@ pub(crate) fn format_volume(
     SUCCEEDED.store(false, Ordering::Relaxed);
     FAILURE.store(0, Ordering::Relaxed);
     PERCENT.store(0, Ordering::Relaxed);
+    if let Ok(mut output) = OUTPUT.lock() {
+        output.clear();
+    }
     if let Ok(mut token) = CANCEL_TOKEN.lock() {
         *token = Some(cancel.clone());
     }
@@ -228,11 +279,74 @@ pub(crate) fn format_volume(
         return Err(HelperError::Cancelled);
     }
     if !SUCCEEDED.load(Ordering::Relaxed) {
+        let printed = OUTPUT
+            .lock()
+            .map(|output| output.trim().replace('\n', "; "))
+            .unwrap_or_default();
         return Err(HelperError::Operation(format!(
-            "{name} formatting failed: {}",
-            failure_reason(FAILURE.load(Ordering::Relaxed))
+            "{name} formatting failed: {}{}",
+            failure_reason(FAILURE.load(Ordering::Relaxed)),
+            if printed.is_empty() {
+                String::new()
+            } else {
+                format!(" ({printed})")
+            }
         )));
     }
     progress(100);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_alignment_violation_is_upstreams_0x25_and_stops_the_format() {
+        // `FILE_SYSTEM_CALLBACK_COMMAND` in upstream `format.h`: OUTPUT is the
+        // 15th entry, and ALIGNMENT_VIOLATION follows FCC_UNKNOWN24.
+        assert_eq!(FCC_OUTPUT, 0x0e);
+        assert_eq!(FCC_ALIGNMENT_VIOLATION, 0x25);
+        assert_eq!(FCC_DEVICE_NOT_READY, 0x18);
+
+        FAILURE.store(0, Ordering::Relaxed);
+        // SAFETY: the alignment command carries no data pointer.
+        let answer = unsafe { callback(FCC_ALIGNMENT_VIOLATION, 0, std::ptr::null_mut()) };
+        assert_eq!(answer, 0, "an error stops FormatEx, as upstream's callback");
+        assert_eq!(FAILURE.load(Ordering::Relaxed), FCC_ALIGNMENT_VIOLATION);
+        assert!(failure_reason(FCC_ALIGNMENT_VIOLATION).contains("not aligned"));
+        // Progress and unknown commands carry on.
+        assert_eq!(
+            unsafe { callback(0x24, 0, std::ptr::null_mut()) },
+            1,
+            "FCC_UNKNOWN24 is not the alignment violation"
+        );
+        FAILURE.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn provider_output_is_read_from_its_textoutput() {
+        #[repr(C)]
+        struct TextOutput {
+            lines: u32,
+            output: *const u8,
+        }
+        let message = b"The specified partition is not aligned.\0";
+        let mut text = TextOutput {
+            lines: 1,
+            output: message.as_ptr(),
+        };
+        // SAFETY: `text` has the layout of `TEXTOUTPUT` and the string ends in NUL.
+        let read = unsafe { provider_text((&mut text as *mut TextOutput).cast()) };
+        assert_eq!(
+            read.as_deref(),
+            Some("The specified partition is not aligned.")
+        );
+        text.output = std::ptr::null();
+        // SAFETY: as above, with no string.
+        assert_eq!(
+            unsafe { provider_text((&mut text as *mut TextOutput).cast()) },
+            None
+        );
+    }
 }

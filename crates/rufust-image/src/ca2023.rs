@@ -24,7 +24,7 @@ use std::fs::File;
 use std::io;
 
 use crate::isofs::IsoListing;
-use crate::wim_read::{Image, IsoFile, Wim};
+use crate::wim_read::{Image, IsoFileReader, Wim};
 
 /// Upstream offers the option from this build (25H2) on.
 pub const MIN_BUILD: u32 = 26200;
@@ -130,7 +130,7 @@ pub fn extract(file: &mut File, listing: &IsoListing) -> io::Result<Bootloaders>
             io::Error::new(io::ErrorKind::NotFound, "the image has no sources/boot.wim")
         })?;
     let size = entry.size;
-    let mut wim = Wim::open(IsoFile { file, entry }, size)?;
+    let mut wim = Wim::open(IsoFileReader { file, entry }, size)?;
     Ok(extract_from(&mut wim, listing))
 }
 

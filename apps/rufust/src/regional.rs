@@ -7,6 +7,7 @@
 
 use std::path::Path;
 
+use rufust_boot::dos_locale::{DosLocale, LocaleInputs};
 use rufust_helper_protocol::RegionalSettings;
 
 const WINDOWS_ZONES: &str = include_str!("../assets/windows-zones.txt");
@@ -164,6 +165,84 @@ pub fn current(image_languages: &[String]) -> RegionalSettings {
         system_locale,
         time_zone: time_zone_name().and_then(|zone| windows_zone(&zone)),
     }
+}
+
+/// The DOS keyboard and code page for FreeDOS media, chosen as upstream's
+/// `SetDOSLocale` does from the keyboard layout, the system language, and
+/// the OEM code page, all read from Windows.
+#[cfg(windows)]
+pub fn dos_locale() -> DosLocale {
+    use windows_sys::Win32::Globalization::{
+        GetLocaleInfoW, GetOEMCP, GetSystemDefaultLangID, GetUserDefaultUILanguage,
+        LOCALE_IDEFAULTCODEPAGE, LOCALE_RETURN_NUMBER,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutNameW;
+
+    let mut layout = [0u16; 9];
+    // SAFETY: KL_NAMELENGTH is nine characters including the terminator.
+    let keyboard_layout = (unsafe { GetKeyboardLayoutNameW(layout.as_mut_ptr()) } != 0)
+        .then(|| String::from_utf16_lossy(&layout[..8]))
+        .and_then(|klid| u32::from_str_radix(&klid, 16).ok());
+    // SAFETY: plain queries without arguments.
+    let system_language = Some(unsafe { GetSystemDefaultLangID() });
+    // SAFETY: as above.
+    let mut oem_codepage = unsafe { GetOEMCP() };
+    if oem_codepage == 65001 {
+        // A UTF-8 system reports no OEM code page; use the display
+        // language's own, as upstream does.
+        let mut value = 0u32;
+        // SAFETY: LOCALE_RETURN_NUMBER writes one DWORD (two UTF-16 units).
+        let written = unsafe {
+            GetLocaleInfoW(
+                u32::from(GetUserDefaultUILanguage()),
+                LOCALE_IDEFAULTCODEPAGE | LOCALE_RETURN_NUMBER,
+                (&mut value as *mut u32).cast(),
+                2,
+            )
+        };
+        if written != 0 {
+            oem_codepage = value;
+        }
+    }
+    DosLocale::detect(LocaleInputs {
+        keyboard_layout,
+        system_language,
+        oem_codepage: Some(oem_codepage),
+    })
+}
+
+/// The DOS keyboard and code page for FreeDOS media: the configured XKB
+/// layout in Windows' notation and the session locale, read as upstream's
+/// `SetDOSLocale` reads the Windows equivalents.
+#[cfg(not(windows))]
+pub fn dos_locale() -> DosLocale {
+    let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let locale = env("LC_ALL")
+        .or_else(|| env("LC_CTYPE"))
+        .or_else(|| env("LANG"))
+        .and_then(|value| windows_locale(&value));
+    let keyboard_layout = keyboard_layout()
+        .and_then(|(layout, variant)| input_locale(&layout, variant.as_deref()))
+        .and_then(|input| klid(&input));
+    DosLocale::detect(LocaleInputs {
+        keyboard_layout,
+        system_language: locale
+            .as_deref()
+            .and_then(rufust_boot::dos_locale::primary_language),
+        oem_codepage: Some(
+            locale
+                .as_deref()
+                .and_then(rufust_boot::dos_locale::oem_codepage)
+                .unwrap_or(437),
+        ),
+    })
+}
+
+/// The keyboard layout identifier in an input locale such as
+/// `0407:00000407`.
+fn klid(input_locale: &str) -> Option<u32> {
+    let (_, layout) = input_locale.split_once(':')?;
+    u32::from_str_radix(layout, 16).ok()
 }
 
 /// `en_PH.UTF-8@euro` becomes `en-PH`; `C` and `POSIX` give nothing.
@@ -355,6 +434,25 @@ mod tests {
         assert_eq!(
             zone_from_path(Path::new("../usr/share/zoneinfo/posix/Europe/Paris")).as_deref(),
             Some("Europe/Paris")
+        );
+    }
+
+    #[test]
+    fn this_session_yields_a_loadable_dos_locale() {
+        let locale = dos_locale();
+        DosLocale::new(locale.keyboard(), locale.codepage()).expect("valid DOS locale");
+        assert_eq!(klid("0407:00000407"), Some(0x0407));
+        assert_eq!(klid("0409:00010409"), Some(0x0001_0409));
+        assert_eq!(klid("en-US"), None);
+        // An XKB German layout gives the German DOS keyboard.
+        let german = input_locale("de", None).and_then(|input| klid(&input));
+        assert_eq!(
+            DosLocale::detect(LocaleInputs {
+                keyboard_layout: german,
+                system_language: rufust_boot::dos_locale::primary_language("de-DE"),
+                oem_codepage: rufust_boot::dos_locale::oem_codepage("de-DE"),
+            }),
+            DosLocale::new("gr", 858).expect("valid")
         );
     }
 

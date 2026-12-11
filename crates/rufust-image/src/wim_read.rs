@@ -19,37 +19,32 @@
 //! `metadata_resource.c`, `security.c`, and `dentry.c`).
 
 use std::collections::HashMap;
-use std::fs::File;
 use std::io;
 
 use sha1::{Digest, Sha1};
 
-use crate::isofs::{self, IsoEntry};
 use crate::lzx::{self, Lzx};
+use crate::wim_split::{
+    read_blob_table, read_header, ResHdr, HDR_FLAG_COMPRESSION, HEADER_BYTES, RES_FLAG_COMPRESSED,
+    RES_FLAG_METADATA,
+};
+pub use crate::wim_split::{IsoFileReader, ReadAt};
 use crate::xpress::{self, Xpress};
 
-pub const HEADER_BYTES: usize = 208;
-const MAGIC: &[u8; 8] = b"MSWIM\0\0\0";
 const PIPABLE_MAGIC: &[u8; 8] = b"WLPWM\0\0\0";
 /// `WIM_VERSION_DEFAULT`.
 const VERSION_DEFAULT: u32 = 0x10d00;
 /// `WIM_VERSION_SOLID`, used by ESD and LZMS WIMs.
 const VERSION_SOLID: u32 = 0xe00;
 
-const HDR_FLAG_COMPRESSION: u32 = 0x0000_0002;
 const HDR_FLAG_COMPRESS_XPRESS: u32 = 0x0002_0000;
 const HDR_FLAG_COMPRESS_LZX: u32 = 0x0004_0000;
 const HDR_FLAG_COMPRESS_LZMS: u32 = 0x0008_0000;
 const HDR_FLAG_COMPRESS_XPRESS_2: u32 = 0x0020_0000;
 
-const RES_FLAG_METADATA: u8 = 0x02;
-const RES_FLAG_COMPRESSED: u8 = 0x04;
 const RES_FLAG_SOLID: u8 = 0x10;
 
-const BLOB_ENTRY_BYTES: usize = 50;
 const MIB: u64 = 1024 * 1024;
-/// Real blob tables are a few megabytes.
-const MAX_BLOB_TABLE_BYTES: u64 = 64 * MIB;
 /// Boot images have metadata of a few megabytes; install images tens.
 const MAX_METADATA_BYTES: u64 = 256 * MIB;
 const MAX_IMAGES: u32 = 65535;
@@ -62,48 +57,6 @@ const DENTRY_BYTES: usize = 102;
 /// `struct wim_extra_stream_entry_on_disk`.
 const EXTRA_STREAM_BYTES: usize = 38;
 const ZERO_HASH: [u8; 20] = [0; 20];
-
-/// Positional reads from a WIM file.
-pub trait ReadAt {
-    /// Fill `buf` from `offset`; reading past the end is an error.
-    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
-}
-
-impl ReadAt for [u8] {
-    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let start = usize::try_from(offset).map_err(|_| eof())?;
-        let end = start.checked_add(buf.len()).ok_or_else(eof)?;
-        buf.copy_from_slice(self.get(start..end).ok_or_else(eof)?);
-        Ok(())
-    }
-}
-
-impl ReadAt for Vec<u8> {
-    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.as_mut_slice().read_exact_at(offset, buf)
-    }
-}
-
-/// A WIM stored in an ISO, read through the extents of its listing entry.
-pub struct IsoFile<'a> {
-    pub file: &'a mut File,
-    pub entry: &'a IsoEntry,
-}
-
-impl ReadAt for IsoFile<'_> {
-    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let bytes = isofs::read_range(self.file, self.entry, offset, buf.len())?;
-        if bytes.len() != buf.len() {
-            return Err(eof());
-        }
-        buf.copy_from_slice(&bytes);
-        Ok(())
-    }
-}
-
-fn eof() -> io::Error {
-    io::Error::new(io::ErrorKind::UnexpectedEof, "read past the end of the WIM")
-}
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -123,28 +76,6 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 
 fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
-}
-
-/// `struct wim_reshdr`: where a resource is stored and how.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ResHdr {
-    size_in_wim: u64,
-    flags: u8,
-    offset: u64,
-    original_size: u64,
-}
-
-impl ResHdr {
-    fn parse(bytes: &[u8]) -> Self {
-        let mut size = [0u8; 8];
-        size[..7].copy_from_slice(&bytes[..7]);
-        Self {
-            size_in_wim: u64::from_le_bytes(size),
-            flags: bytes[7],
-            offset: u64_at(bytes, 8),
-            original_size: u64_at(bytes, 16),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,17 +105,14 @@ pub struct Wim<R: ReadAt> {
 
 impl<R: ReadAt> Wim<R> {
     /// Read and check the header and the blob table of a `size`-byte WIM.
+    /// The header and the table are parsed by [`crate::wim_split`]; this
+    /// adds the checks a reader needs.
     pub fn open(mut source: R, size: u64) -> io::Result<Self> {
-        let mut header = [0u8; HEADER_BYTES];
-        source.read_exact_at(0, &mut header)?;
-        let magic = &header[..8];
-        if magic == PIPABLE_MAGIC {
+        let header = read_header(&mut source)?;
+        if &header.magic == PIPABLE_MAGIC {
             return Err(unsupported("pipable WIMs are not supported"));
         }
-        if magic != MAGIC || u32_at(&header, 8) as usize != HEADER_BYTES {
-            return Err(invalid("not a WIM file"));
-        }
-        match u32_at(&header, 12) {
+        match header.version {
             VERSION_DEFAULT => {}
             VERSION_SOLID => {
                 return Err(unsupported(
@@ -193,7 +121,7 @@ impl<R: ReadAt> Wim<R> {
             }
             other => return Err(unsupported(format!("unknown WIM version {other:#x}"))),
         }
-        let flags = u32_at(&header, 16);
+        let flags = header.flags;
         let compression = if flags & HDR_FLAG_COMPRESSION == 0 {
             Compression::None
         } else if flags & HDR_FLAG_COMPRESS_LZX != 0 {
@@ -207,7 +135,7 @@ impl<R: ReadAt> Wim<R> {
         } else {
             return Err(invalid("the WIM compression type is unknown"));
         };
-        let chunk_size = u32_at(&header, 20);
+        let chunk_size = header.chunk_size;
         let chunk_ok = chunk_size.is_power_of_two()
             && match compression {
                 Compression::None => true,
@@ -219,42 +147,23 @@ impl<R: ReadAt> Wim<R> {
         if compression != Compression::None && !chunk_ok {
             return Err(invalid(format!("invalid WIM chunk size {chunk_size}")));
         }
-        if u16_at(&header, 40) != 1 || u16_at(&header, 42) != 1 {
+        if header.part_number != 1 || header.total_parts != 1 {
             return Err(unsupported("split WIMs are not supported"));
         }
-        let image_count = u32_at(&header, 44);
+        let image_count = header.image_count;
         if image_count > MAX_IMAGES {
             return Err(invalid("the WIM has an implausible image count"));
         }
 
-        let table = ResHdr::parse(&header[48..72]);
-        if table.flags & RES_FLAG_COMPRESSED != 0 {
-            return Err(unsupported("compressed blob tables are not supported"));
-        }
-        if table.size_in_wim != table.original_size
-            || table.size_in_wim % BLOB_ENTRY_BYTES as u64 != 0
-            || table.size_in_wim > MAX_BLOB_TABLE_BYTES
-        {
-            return Err(invalid("the WIM blob table has an implausible size"));
-        }
-        if table
-            .offset
-            .checked_add(table.size_in_wim)
-            .is_none_or(|end| end > size)
-        {
-            return Err(invalid("the WIM blob table lies outside the file"));
-        }
-        let mut bytes = vec![0u8; table.size_in_wim as usize];
-        source.read_exact_at(table.offset, &mut bytes)?;
         let mut metadata = Vec::new();
         let mut blobs = HashMap::new();
-        for entry in bytes.chunks_exact(BLOB_ENTRY_BYTES) {
-            let mut res = ResHdr::parse(&entry[..24]);
+        for entry in read_blob_table(&mut source, &header, size)? {
+            let mut res = entry.res;
             // A non-solid WIM ignores the flag, as wimlib does.
             res.flags &= !RES_FLAG_SOLID;
             let blob = Blob {
                 res,
-                hash: entry[30..50].try_into().expect("20 bytes"),
+                hash: entry.hash,
             };
             if res.flags & RES_FLAG_METADATA != 0 {
                 if metadata.len() < image_count as usize {
@@ -348,7 +257,7 @@ impl<R: ReadAt> Wim<R> {
             .offset
             .checked_add(res.size_in_wim)
             .is_none_or(|end| end > self.size)
-            || res.offset < HEADER_BYTES as u64
+            || res.offset < HEADER_BYTES
         {
             return Err(invalid("a WIM resource lies outside the file"));
         }
@@ -834,7 +743,9 @@ mod tests {
     }
 
     fn blob_table(bytes: &[u8]) -> (usize, usize) {
-        let table = ResHdr::parse(&bytes[48..72]);
+        let table = crate::wim_split::WimHeader::parse(bytes)
+            .expect("header")
+            .blob_table;
         (table.offset as usize, table.size_in_wim as usize)
     }
 
@@ -859,7 +770,15 @@ mod tests {
     fn corrupt_file_data_is_refused() {
         let content = fixture::code(2, 70_000);
         let entry = entry_for(fixture::BOOT_LZX, &content);
-        let res = ResHdr::parse(&fixture::BOOT_LZX[entry..entry + 24]);
+        let mut wim = fixture::BOOT_LZX.to_vec();
+        let header = read_header(&mut wim).expect("header");
+        let wim_size = wim.len() as u64;
+        let res = read_blob_table(&mut wim, &header, wim_size)
+            .expect("blob table")
+            .into_iter()
+            .find(|blob| blob.hash == <[u8; 20]>::from(Sha1::digest(&content)))
+            .expect("blob")
+            .res;
         assert_ne!(res.flags & RES_FLAG_COMPRESSED, 0, "a compressed resource");
         assert_eq!(
             read_bootmgfw(fixture::BOOT_LZX.to_vec()).expect("intact"),
@@ -895,7 +814,7 @@ mod tests {
         // The metadata of image 2 is the second metadata entry.
         let (offset, size) = blob_table(&bytes);
         let metadata: Vec<usize> = (offset..offset + size)
-            .step_by(BLOB_ENTRY_BYTES)
+            .step_by(crate::wim_split::BLOB_ENTRY_BYTES as usize)
             .filter(|at| bytes[at + 7] & RES_FLAG_METADATA != 0)
             .collect();
         assert_eq!(metadata.len(), 2);
@@ -935,7 +854,7 @@ mod tests {
             Some(io::ErrorKind::UnexpectedEof)
         );
         assert_eq!(
-            kind(vec![0u8; HEADER_BYTES]),
+            kind(vec![0u8; HEADER_BYTES as usize]),
             Some(io::ErrorKind::InvalidData)
         );
         // Cut inside the blob table.

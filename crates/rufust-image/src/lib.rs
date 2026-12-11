@@ -12,10 +12,13 @@ use thiserror::Error;
 
 pub mod ca2023;
 mod decompress;
+pub mod fat;
 pub mod isofs;
+pub mod linux;
 mod lzx;
 pub mod wim;
 pub mod wim_read;
+pub mod wim_split;
 pub mod windows;
 mod xpress;
 
@@ -54,12 +57,34 @@ pub struct ImageReport {
     pub linux_live: bool,
     pub persistence_supported: bool,
     pub largest_file_bytes: Option<u64>,
+    /// Why FAT32 media cannot hold this image's files, when it cannot. A
+    /// `sources/install.wim` over 4 GB alone does not block FAT32; it is
+    /// split into `install.swm` parts as upstream does.
+    pub fat32_blocker: Option<String>,
     /// Version, editions, and setup details of Windows installer ISOs.
     pub windows: Option<windows::WindowsImage>,
+    /// How a non-Windows ISO boots, for ISO (file copy) mode.
+    pub linux: Option<linux::LinuxBoot>,
     pub notes: Vec<String>,
 }
 
 impl ImageReport {
+    /// Whether upstream's ISO (file copy) mode can make bootable media from
+    /// this image: a listed ISO with a boot method Rufust can set up, and
+    /// for an ISOHybrid, none of the markers that force DD mode.
+    pub fn file_copy_capable(&self) -> bool {
+        if self.windows_installer {
+            return true;
+        }
+        let Some(linux) = &self.linux else {
+            return false;
+        };
+        if self.isohybrid && linux.dd_only.is_some() {
+            return false;
+        }
+        linux.uefi_bootable() || linux.bios_bootable()
+    }
+
     pub fn display_kind(&self) -> &'static str {
         match self.kind {
             ImageSourceKind::None => "None",
@@ -124,7 +149,9 @@ pub fn analyze_file(path: &Path, file: &mut File) -> Result<ImageReport, ImageEr
         linux_live: false,
         persistence_supported: false,
         largest_file_bytes: None,
+        fat32_blocker: None,
         windows: None,
+        linux: None,
         notes: Vec::new(),
     };
 
@@ -206,8 +233,18 @@ pub fn analyze_file(path: &Path, file: &mut File) -> Result<ImageReport, ImageEr
             report.label_hint = read_iso_label(file)?;
             if let Some(listing) = isofs::list(file)? {
                 apply_listing(&mut report, &listing);
+                let limits = wim_split::SplitLimits::FAT32;
+                if report
+                    .largest_file_bytes
+                    .is_some_and(|size| size > limits.max_file)
+                {
+                    report.fat32_blocker = windows::fat32_split(file, &listing, limits).err();
+                }
                 if report.windows_installer {
                     report.windows = windows::inspect(file, &listing);
+                } else {
+                    let boot = linux::inspect(file, &listing, report.label_hint.as_deref());
+                    apply_linux(&mut report, boot);
                 }
             } else {
                 report
@@ -289,6 +326,53 @@ fn apply_listing(report: &mut ImageReport, listing: &isofs::IsoListing) {
         report.linux_live = true;
         report.persistence_supported = has_dir("casper") || has_dir("live");
     }
+}
+
+/// Record a non-Windows ISO's boot methods, as upstream's scan does, and
+/// prefer the file system upstream `SetFSFromISO` picks: FAT32 unless a file
+/// is too large for it.
+fn apply_linux(report: &mut ImageReport, boot: linux::LinuxBoot) {
+    report.has_efi = boot.uefi_bootable();
+    report.has_bios = boot.bios_bootable();
+    report.preferred_filesystem = Some(if boot.has_4gb_file {
+        FileSystem::Ntfs
+    } else {
+        FileSystem::Fat32
+    });
+    report.preferred_boot_mode = match (report.has_bios, report.has_efi) {
+        (true, true) => BootMode::Dual,
+        (true, false) => BootMode::Bios,
+        _ => BootMode::Uefi,
+    };
+    if let Some(syslinux) = &boot.syslinux {
+        report
+            .notes
+            .push(format!("Uses Syslinux/Isolinux {}.", syslinux.display()));
+    }
+    if let Some(grub) = &boot.grub2 {
+        report.notes.push(match &grub.version {
+            Some(version) => format!("Uses GRUB {version}."),
+            None => "Uses GRUB 2.".into(),
+        });
+    }
+    if let Some(image) = &boot.efi_image {
+        report.notes.push(format!(
+            "UEFI boot files are extracted from {}.",
+            image.path.as_deref().unwrap_or("the El Torito boot image")
+        ));
+    }
+    if report.isohybrid {
+        if let Some(reason) = &boot.dd_only {
+            report.notes.push(reason.clone());
+        }
+    }
+    report.linux = Some(boot);
+}
+
+/// The volume label of an ISO: the UDF logical volume identifier when
+/// present, else the ISO 9660 one (upstream `img_report.label`).
+pub fn iso_volume_label(file: &mut File) -> Result<Option<String>, ImageError> {
+    read_iso_label(file)
 }
 
 const ISO_SECTOR: u64 = 2048;
@@ -539,6 +623,12 @@ mod tests {
         assert!(report.has_bios);
         assert_eq!(report.preferred_filesystem, Some(FileSystem::Ntfs));
         assert_eq!(report.largest_file_bytes, Some(8_155_984_950));
+        // The stand-in install.wim is zeros, not a WIM, so it cannot be split.
+        let blocker = report.fat32_blocker.expect("FAT32 is blocked");
+        assert!(
+            blocker.contains("sources/install.wim") && blocker.contains("not a WIM"),
+            "{blocker}"
+        );
 
         // A file named like Windows is not treated as Windows media.
         let report = analyze_bytes("windows-11", &iso_fixture(b"NOT_WINDOWS"));

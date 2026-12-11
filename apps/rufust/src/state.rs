@@ -5,14 +5,15 @@ use std::path::PathBuf;
 use rufust_core::capability::Capability;
 use rufust_core::device::{BlockDevice, DeviceClass};
 use rufust_core::plan::{
-    build_steps, BootMode, FileSystem, ImageSource, ImageSourceKind, OperationPlan, PartitionPlan,
-    PartitionScheme, PlanError, VerificationLevel, WriteMode,
+    build_steps, BadBlockPasses, BiosBootOptions, BootMode, FileSystem, ImageSource,
+    ImageSourceKind, OperationPlan, PartitionPlan, PartitionScheme, PlanError, VerificationLevel,
+    WriteMode,
 };
 use rufust_core::progress::{CancellationToken, JobId, ProgressStage};
 use rufust_core::safety::{confirmation_message, SafetyPolicy, SafetySnapshot};
 use rufust_helper_protocol::{
-    FormatSpec, HelperEvent, HelperOperation, HelperRequest, HelperResult, SourceSpec,
-    TargetIdentity, WindowsCustomization, PROTOCOL_VERSION,
+    FormatSpec, FreeDosOptions, HelperEvent, HelperOperation, HelperRequest, HelperResult,
+    SourceSpec, TargetIdentity, WindowsCustomization, MAX_EXTENDED_LABEL_CHARS, PROTOCOL_VERSION,
 };
 use rufust_image::ImageReport;
 use rufust_platform::{list_block_devices, probe_capabilities};
@@ -23,10 +24,14 @@ use crate::units::{SizeUnit, SpeedUnit};
 use crate::wue::{self, WueOption};
 
 pub const DEFAULT_VOLUME_LABEL: &str = "RUFUST";
+/// The label proposed for FreeDOS media.
+pub const FREEDOS_LABEL: &str = rufust_boot::freedos::DEFAULT_LABEL;
+/// The only target system FreeDOS boots on.
+const BIOS_TARGET: &str = "BIOS (CSM)";
+/// The Log window keeps this many of the newest lines.
+const MAX_LOG_LINES: usize = 500;
 /// Upstream's name for a whole-device filesystem without a partition table.
 pub const SUPER_FLOPPY_LABEL: &str = "Super Floppy Disk";
-/// Largest file FAT32 can store.
-const FAT32_MAX_FILE: u64 = 4 * 1024 * 1024 * 1024 - 1;
 const REFS_UNAVAILABLE: &str = if cfg!(windows) {
     "ReFS creation is not available on Windows."
 } else {
@@ -57,6 +62,11 @@ impl BootSelection {
             "Windows To Go" => Self::WindowsToGo,
             _ => Self::DiskOrIso,
         }
+    }
+
+    /// Whether this choice writes an image, so the Select button is shown.
+    pub fn uses_image(self) -> bool {
+        matches!(self, Self::DiskOrIso | Self::WindowsToGo)
     }
 }
 
@@ -91,9 +101,16 @@ pub struct AppState {
     pub volume_label_edited: bool,
     pub quick_format: bool,
     pub check_bad_blocks: bool,
+    /// Passes and patterns of the bad-block test, as upstream's list.
+    pub bad_block_passes: BadBlockPasses,
+    /// "Create extended label and icon files", on at startup as upstream.
+    pub extended_label: bool,
     pub verify_write: bool,
     pub list_usb_hdd: bool,
     pub list_fixed_disks: bool,
+    /// "Add fixes for old BIOSes", as the user last set it. It only takes
+    /// effect where [`AppState::old_bios_fixes_available`] holds.
+    pub old_bios_fixes: bool,
     pub persistence_enabled: bool,
     pub persistence_gb: f64,
     pub persistence_max_gb: f64,
@@ -107,10 +124,15 @@ pub struct AppState {
     pub settings: Settings,
     /// Accepted Windows User Experience choices for the next write.
     pub windows_customization: Option<WindowsCustomization>,
+    /// Write the selected ISOHybrid in ISO (file copy) mode rather than DD
+    /// mode, as chosen in upstream's "ISOHybrid image detected" dialog.
+    pub hybrid_iso_mode: bool,
     pub status_tone: String,
     pub status_active: bool,
     pub status_line: String,
     pub log: Vec<String>,
+    /// Oldest log lines `push_log` has discarded to keep the log bounded.
+    log_dropped: usize,
     pub capability_hint: String,
     capabilities: rufust_core::capability::CapabilityReport,
     /// How writes run here, or why they cannot.
@@ -140,9 +162,12 @@ impl AppState {
             volume_label_edited: false,
             quick_format: true,
             check_bad_blocks: false,
+            bad_block_passes: BadBlockPasses::default(),
+            extended_label: true,
             verify_write: true,
             list_usb_hdd: false,
             list_fixed_disks: false,
+            old_bios_fixes: false,
             persistence_enabled: false,
             persistence_gb: 0.0,
             persistence_max_gb: 0.0,
@@ -155,10 +180,12 @@ impl AppState {
             last_sample: None,
             settings: Settings::load(),
             windows_customization: None,
+            hybrid_iso_mode: false,
             status_tone: "neutral".into(),
             status_active: false,
             status_line: "Select a device and image, then Start.".into(),
             log: vec![format!("Rufust {} ready.", env!("CARGO_PKG_VERSION"))],
+            log_dropped: 0,
             capability_hint: String::new(),
             capabilities,
             backend: detect_backend(),
@@ -174,8 +201,80 @@ impl AppState {
 
     pub fn push_log(&mut self, line: String) {
         self.log.push(line);
-        if self.log.len() > 500 {
-            self.log.drain(0..self.log.len() - 500);
+        if self.log.len() > MAX_LOG_LINES {
+            let excess = self.log.len() - MAX_LOG_LINES;
+            self.log.drain(0..excess);
+            self.log_dropped += excess;
+        }
+    }
+
+    /// Whether the Windows User Experience dialog offers the expert-only
+    /// choices: while Advanced is open, or after Ctrl+Alt+E, as upstream's
+    /// `ExpertMode`.
+    pub fn expert(&self, advanced_open: bool) -> bool {
+        advanced_open || self.settings.expert_mode
+    }
+
+    pub fn set_show_advanced(&mut self, show: bool) {
+        self.settings.show_advanced = show;
+        self.settings.save();
+    }
+
+    pub fn toggle_expert_mode(&mut self) -> bool {
+        let on = self.settings.toggle_expert_mode();
+        self.settings.save();
+        on
+    }
+
+    /// Alt+A. Returns whether the Rufus MBR is used from now on.
+    pub fn toggle_rufus_mbr(&mut self) -> bool {
+        let on = self.settings.toggle_rufus_mbr();
+        self.settings.save();
+        on
+    }
+
+    pub fn toggle_persistent_log(&mut self) -> bool {
+        let on = self.settings.toggle_persistent_log();
+        self.settings.save();
+        on
+    }
+
+    /// The window switched to `dark` by hand.
+    pub fn remember_theme(&mut self, dark: bool) {
+        self.settings
+            .remember_theme(dark, crate::desktop::prefers_dark());
+        self.settings.save();
+    }
+
+    /// A dropped image is meant to be written, so the boot selection moves to
+    /// an image choice if it is not on one, as picking it with Select would
+    /// have required.
+    pub fn prepare_for_dropped_image(&mut self) {
+        if !self.boot_selection.uses_image() {
+            self.select_boot(BootSelection::DiskOrIso);
+            self.push_log(format!(
+                "Boot selection changed to {} for the dropped image.",
+                BootSelection::DiskOrIso.label()
+            ));
+        }
+    }
+
+    /// With the persistent log on, append this session's log to `rufust.log`
+    /// beside the settings. Failing to write only loses the log.
+    pub fn persist_session_log(&self) {
+        if !self.settings.persistent_log {
+            return;
+        }
+        let Some(dir) = crate::settings::directory() else {
+            return;
+        };
+        if let Err(error) = crate::session_log::append_session(
+            &dir,
+            std::time::SystemTime::now(),
+            self.log_dropped,
+            &self.log,
+        ) {
+            eprintln!("Could not append to the persistent log: {error}");
         }
     }
 
@@ -251,6 +350,7 @@ impl AppState {
         self.image_inspecting = true;
         self.image_path = Some(path);
         self.image_report = None;
+        self.hybrid_iso_mode = false;
         self.image_summary = "Inspecting image…".into();
         self.image_notes.clear();
         self.recompute();
@@ -305,6 +405,18 @@ impl AppState {
                 }
                 if report.windows_installer {
                     // Upstream's default for current Windows media.
+                    self.partition_scheme_label = "GPT".into();
+                    self.target_system_label = "UEFI (non CSM)".into();
+                } else if report.linux.is_some() && report.has_bios {
+                    // Upstream prefers MBR for images that boot from BIOS.
+                    self.partition_scheme_label = "MBR".into();
+                    self.target_system_label = if report.has_efi {
+                        "BIOS or UEFI"
+                    } else {
+                        "BIOS (CSM)"
+                    }
+                    .into();
+                } else if report.linux.is_some() {
                     self.partition_scheme_label = "GPT".into();
                     self.target_system_label = "UEFI (non CSM)".into();
                 }
@@ -362,6 +474,8 @@ impl AppState {
     }
 
     pub fn available_filesystems(&self) -> Vec<String> {
+        // Upstream allows FAT16 ("FAT") and FAT32 for DOS media.
+        let dos = self.boot_selection == BootSelection::FreeDos;
         let candidates = [
             (Capability::FormatFat, "FAT"),
             (Capability::FormatFat32, "FAT32"),
@@ -375,6 +489,7 @@ impl AppState {
         ];
         candidates
             .into_iter()
+            .filter(|(_, label)| !dos || matches!(*label, "FAT" | "FAT32"))
             .map(|(cap, label)| {
                 if self.capabilities.supports(cap) {
                     label.to_owned()
@@ -394,11 +509,6 @@ impl AppState {
         if self.filesystem_label.starts_with("ReFS") {
             hints.push(REFS_UNAVAILABLE.to_owned());
         }
-        if self.boot_selection == BootSelection::FreeDos
-            && !self.capabilities.supports(Capability::FreeDos)
-        {
-            hints.push("FreeDOS assets are not packaged yet.".to_owned());
-        }
         if self.boot_selection == BootSelection::WindowsToGo {
             hints.push(
                 "Windows To Go is not available yet; raw-copying WIM/ESD files is not valid."
@@ -414,10 +524,7 @@ impl AppState {
         self.capability_hint = hints.join(" ");
 
         let has_device = self.selected().is_some();
-        let needs_image = matches!(
-            self.boot_selection,
-            BootSelection::DiskOrIso | BootSelection::WindowsToGo
-        );
+        let needs_image = self.boot_selection.uses_image();
         let has_image = self.image_path.is_some();
         self.can_start = has_device
             && !self.is_busy
@@ -451,8 +558,10 @@ impl AppState {
             "ext4" => Capability::FormatExt4,
             _ => Capability::FormatRefs,
         };
-        if self.boot_selection == BootSelection::NonBootable
-            && !self.capabilities.supports(filesystem_capability)
+        if matches!(
+            self.boot_selection,
+            BootSelection::NonBootable | BootSelection::FreeDos
+        ) && !self.capabilities.supports(filesystem_capability)
         {
             if filesystem_name == "ReFS" {
                 return Some(REFS_UNAVAILABLE.into());
@@ -477,12 +586,7 @@ impl AppState {
             return Some("Install badblocks from e2fsprogs to test the complete device.".into());
         }
         match self.boot_selection {
-            BootSelection::FreeDos => {
-                return Some(
-                    "FreeDOS creation is unavailable until verified redistributable boot files are packaged."
-                        .into(),
-                );
-            }
+            BootSelection::FreeDos => return self.freedos_unavailable_reason(),
             BootSelection::WindowsToGo => {
                 return Some(
                     "Windows To Go needs a tested wimlib, partition, BCD, and registry workflow."
@@ -495,12 +599,16 @@ impl AppState {
 
         match self.image_report.as_ref().map(|report| report.kind) {
             None => None,
-            Some(ImageSourceKind::Raw | ImageSourceKind::IsoHybrid) => None,
+            Some(ImageSourceKind::Raw) => None,
+            Some(ImageSourceKind::IsoHybrid) => self
+                .hybrid_iso_mode
+                .then(|| self.file_copy_unavailable_reason())
+                .flatten(),
             Some(ImageSourceKind::CompressedRaw) => {
                 (!self.capabilities.supports(Capability::CompressedImageWrite))
                     .then(|| "Install the matching decompressor for this image.".into())
             }
-            Some(ImageSourceKind::Iso) => self.windows_media_unavailable_reason(),
+            Some(ImageSourceKind::Iso) => self.file_copy_unavailable_reason(),
             Some(ImageSourceKind::Vhd | ImageSourceKind::Vhdx) => {
                 (!self.capabilities.supports(Capability::VirtualDiskWrite)).then(|| {
                     "Install qemu-nbd, nbdinfo, and nbdcopy to write this virtual disk. Container bytes are never copied as a disk image.".into()
@@ -521,14 +629,135 @@ impl AppState {
         }
     }
 
+    /// Why the image cannot be written in ISO (file copy) mode with the
+    /// selected options.
+    fn file_copy_unavailable_reason(&self) -> Option<String> {
+        let report = self.image_report.as_ref()?;
+        if report.windows_installer {
+            self.windows_media_unavailable_reason()
+        } else {
+            self.linux_media_unavailable_reason()
+        }
+    }
+
+    /// Why a non-Windows ISO cannot become file-copy media, following the
+    /// helper's own checks.
+    fn linux_media_unavailable_reason(&self) -> Option<String> {
+        let report = self.image_report.as_ref()?;
+        let Some(linux) = &report.linux else {
+            return Some(
+                "The ISO file system could not be read, so this image cannot be copied file by file."
+                    .into(),
+            );
+        };
+        if !report.file_copy_capable() {
+            return Some(match (&linux.dd_only, report.isohybrid) {
+                (Some(reason), true) => reason.clone(),
+                _ => "This ISO has no UEFI boot loader, Syslinux, or GRUB that Rufust can set up."
+                    .into(),
+            });
+        }
+        if let Ok(backend) = &self.backend {
+            if !backend.supports_file_copy() {
+                return Some(
+                    "ISO file-copy media is created through the udisks2 disk service; install or start udisks2."
+                        .into(),
+                );
+            }
+        }
+        let filesystem = self.parse_filesystem().ok()?;
+        if !matches!(
+            filesystem,
+            FileSystem::Fat32 | FileSystem::Ntfs | FileSystem::ExFat
+        ) {
+            return Some("ISO file-copy media needs FAT32, NTFS, or exFAT.".into());
+        }
+        if filesystem == FileSystem::Fat32 && linux.has_4gb_file {
+            return Some(
+                "This image has a file larger than 4 GB, which FAT32 cannot store. Choose NTFS."
+                    .into(),
+            );
+        }
+        let scheme = self.parse_scheme();
+        if scheme == PartitionScheme::SuperFloppy {
+            return Some("ISO file-copy media needs the MBR or GPT partition scheme.".into());
+        }
+        let boot_mode = self.parse_boot_mode();
+        let bios = matches!(boot_mode, BootMode::Bios | BootMode::Dual);
+        let uefi = matches!(boot_mode, BootMode::Uefi | BootMode::Dual);
+        if bios && scheme != PartitionScheme::Mbr {
+            return Some("BIOS boot needs the MBR partition scheme.".into());
+        }
+        if uefi && !linux.uefi_bootable() {
+            return Some("This image has no UEFI boot loader; choose BIOS (CSM).".into());
+        }
+        if bios {
+            let sector = self
+                .selected()
+                .map_or(512, |dev| u64::from(dev.fingerprint.logical_block_size));
+            if let Some(reason) = rufust_helper::bios_boot_unavailable(linux, filesystem, sector) {
+                return Some(sentence(&reason));
+            }
+        }
+        None
+    }
+
+    /// Why the selected options cannot build FreeDOS media. Upstream offers
+    /// FreeDOS on MBR for BIOS with FAT16 or FAT32 only.
+    fn freedos_unavailable_reason(&self) -> Option<String> {
+        if !self.capabilities.supports(Capability::FreeDos) {
+            return Some("Install dosfstools (mkfs.fat) to create FreeDOS media.".into());
+        }
+        if !matches!(
+            self.parse_filesystem().ok(),
+            Some(FileSystem::Fat | FileSystem::Fat32)
+        ) {
+            return Some("FreeDOS media needs FAT or FAT32.".into());
+        }
+        if self.parse_scheme() != PartitionScheme::Mbr || self.parse_boot_mode() != BootMode::Bios {
+            return Some("FreeDOS boots from MBR through BIOS (CSM) only.".into());
+        }
+        let device = self.selected()?;
+        if device.fingerprint.logical_block_size != 512 {
+            return Some("FreeDOS needs a drive with 512-byte sectors.".into());
+        }
+        if device.fingerprint.size_bytes / 512 > u64::from(u32::MAX) {
+            return Some("MBR cannot address a drive this large, and FreeDOS needs MBR.".into());
+        }
+        None
+    }
+
+    /// Upstream's "ISOHybrid image detected" choice, asked on Start when an
+    /// ISOHybrid can also be written in ISO mode. `Err` carries why ISO
+    /// mode is unavailable with the current options.
+    pub fn hybrid_prompt(&self) -> Option<Result<(), String>> {
+        if self.boot_selection != BootSelection::DiskOrIso {
+            return None;
+        }
+        let report = self.image_report.as_ref()?;
+        if report.kind != ImageSourceKind::IsoHybrid || !report.file_copy_capable() {
+            return None;
+        }
+        Some(match self.file_copy_unavailable_reason() {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        })
+    }
+
+    /// Target systems offered for the current boot selection.
+    pub fn target_choices(&self) -> Vec<&'static str> {
+        if self.boot_selection == BootSelection::FreeDos {
+            vec![BIOS_TARGET]
+        } else {
+            vec!["BIOS or UEFI", "UEFI (non CSM)", BIOS_TARGET]
+        }
+    }
+
     /// Why the selected options cannot build Windows installer media.
     fn windows_media_unavailable_reason(&self) -> Option<String> {
         let report = self.image_report.as_ref()?;
         if !report.windows_installer {
-            return Some(
-                "This ISO is not hybrid and is not Windows installation media. File-copy boot media for Linux ISOs is not available yet; choose an ISOHybrid image."
-                    .into(),
-            );
+            return self.linux_media_unavailable_reason();
         }
         if let Ok(backend) = &self.backend {
             if !backend.supports_file_copy() {
@@ -545,15 +774,12 @@ impl AppState {
         ) {
             return Some("Windows installer media needs NTFS, exFAT, or FAT32.".into());
         }
-        if filesystem == FileSystem::Fat32
-            && report
-                .largest_file_bytes
-                .is_some_and(|size| size > FAT32_MAX_FILE)
-        {
-            return Some(
-                "This image has a file larger than 4 GB, which FAT32 cannot store. Choose NTFS."
-                    .into(),
-            );
+        // A lone install.wim over 4 GB is split into .swm parts; anything
+        // else FAT32 cannot hold blocks it, with the reason.
+        if filesystem == FileSystem::Fat32 {
+            if let Some(reason) = &report.fat32_blocker {
+                return Some(reason.clone());
+            }
         }
         let scheme = self.parse_scheme();
         if scheme == PartitionScheme::SuperFloppy {
@@ -583,6 +809,9 @@ impl AppState {
     /// a super floppy disk is a plain format only: bootable media needs a
     /// partition table.
     pub fn partition_choices(&self) -> Vec<&'static str> {
+        if self.boot_selection == BootSelection::FreeDos {
+            return vec!["MBR"];
+        }
         let mut choices = vec!["MBR", "GPT"];
         if self.boot_selection == BootSelection::NonBootable {
             choices.push(SUPER_FLOPPY_LABEL);
@@ -591,7 +820,34 @@ impl AppState {
     }
 
     pub fn select_boot(&mut self, selection: BootSelection) {
+        let leaving_dos =
+            self.boot_selection == BootSelection::FreeDos && selection != BootSelection::FreeDos;
         self.boot_selection = selection;
+        if selection == BootSelection::FreeDos {
+            // Upstream: MBR for BIOS, FAT16 or FAT32 (FAT32 unless FAT is chosen).
+            if !matches!(self.filesystem_label.as_str(), "FAT" | "FAT32") {
+                self.filesystem_label = "FAT32".into();
+            }
+            if !self.volume_label_edited {
+                self.volume_label = FREEDOS_LABEL.into();
+            }
+            self.partition_scheme_label = "MBR".into();
+            self.target_system_label = BIOS_TARGET.into();
+            self.recompute();
+            return;
+        }
+        if leaving_dos {
+            if !self.volume_label_edited {
+                self.volume_label = self
+                    .image_report
+                    .as_ref()
+                    .and_then(|report| report.label_hint.clone())
+                    .unwrap_or_else(|| DEFAULT_VOLUME_LABEL.into());
+            }
+            // Back to the scheme's own target system.
+            self.select_partition_scheme(&self.partition_scheme_label.clone());
+            return;
+        }
         if !self
             .partition_choices()
             .contains(&self.partition_scheme_label.as_str())
@@ -623,7 +879,7 @@ impl AppState {
 
     pub fn action_name(&self) -> &'static str {
         match self.boot_selection {
-            BootSelection::NonBootable => "Format device",
+            BootSelection::NonBootable | BootSelection::FreeDos => "Format device",
             _ => "Write image",
         }
     }
@@ -727,15 +983,75 @@ impl AppState {
                 body.push_str(&crate::confirmation::source_details(source));
             }
         }
+        if plan.write_mode == WriteMode::FreeDos {
+            body.push_str(&format!(
+                "\n\nFreeDOS will be installed with a {}.",
+                crate::regional::dos_locale().describe()
+            ));
+        }
         if let Some(customization) = self.request_customization(plan.write_mode) {
             body.push_str("\n\n");
             body.push_str(&wue::summary(customization));
+        }
+        if plan.partition.bios.old_bios_fixes {
+            body.push_str(
+                "\n\nFixes for old BIOSes: an extra hidden partition and an aligned layout.",
+            );
         }
         for extra in policy.extra_confirmations(dev, &snapshot, 1) {
             body.push_str("\n\n");
             body.push_str(extra);
         }
+        if self.check_bad_blocks {
+            body.push_str(&format!(
+                "\nBad-block test: {}.",
+                self.bad_block_passes.label()
+            ));
+        }
         Ok(body)
+    }
+
+    /// Whether "Create extended label and icon files" can apply: as upstream,
+    /// not to ext2/3/4 (Windows cannot read them) and not to a disk image,
+    /// which brings its own partitions and files. ReFS is never formatted.
+    pub fn extended_label_applies(&self) -> bool {
+        self.parse_filesystem().is_ok_and(|filesystem| {
+            !matches!(
+                filesystem,
+                FileSystem::Ext2 | FileSystem::Ext3 | FileSystem::Ext4 | FileSystem::Refs
+            )
+        }) && (self.write_mode() != WriteMode::DdImage || self.iso_mode_possible())
+    }
+
+    /// Whether the image is, or may still become, ISO file-copy media: an
+    /// ISOHybrid keeps the ISO-mode options until Start asks how to write it.
+    fn iso_mode_possible(&self) -> bool {
+        self.write_mode() == WriteMode::IsoFileCopy || self.hybrid_prompt().is_some()
+    }
+
+    /// Take the checkbox's value from the window. While the option does not
+    /// apply the box shows unchecked and disabled, as upstream does, and the
+    /// earlier choice is kept for when it applies again.
+    pub fn read_extended_label(&mut self, checked: bool) {
+        if self.extended_label_applies() {
+            self.extended_label = checked;
+        }
+    }
+
+    /// The label as typed, for the extended label files, when they are
+    /// wanted: upstream writes what is in the label field, not the version
+    /// shortened for the file system.
+    fn extended_label_text(&self) -> Option<String> {
+        let wanted = self.extended_label
+            && self.extended_label_applies()
+            && self.write_mode() != WriteMode::DdImage;
+        wanted.then(|| {
+            self.volume_label
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_EXTENDED_LABEL_CHARS)
+                .collect()
+        })
     }
 
     fn request_customization(&self, write_mode: WriteMode) -> Option<&WindowsCustomization> {
@@ -812,6 +1128,64 @@ impl AppState {
         }
     }
 
+    /// Why "Add fixes for old BIOSes" is disabled now, or `None` where upstream
+    /// enables it (`EnableOldBiosFixes`): bootable media on an MBR disk that a
+    /// BIOS boots, never a disk image with its own boot code. Rufust makes two
+    /// kinds of such media: FreeDOS (always MBR and BIOS) and Windows installers.
+    pub fn old_bios_fixes_reason(&self) -> Option<&'static str> {
+        if self.boot_selection == BootSelection::FreeDos {
+            return self
+                .freedos_unavailable_reason()
+                .map(|_| "FreeDOS media cannot be made with these choices.");
+        }
+        if self.boot_selection != BootSelection::DiskOrIso {
+            return Some("Needs bootable media made from an ISO image.");
+        }
+        // As upstream, any image written in ISO mode that a BIOS boots:
+        // Windows installer media, or a Linux image with Syslinux or GRUB.
+        if self.image_report.is_none() {
+            return Some("Select an ISO image first.");
+        }
+        if !self.iso_mode_possible() {
+            return Some("A disk image brings its own boot code and partitions.");
+        }
+        if self.file_copy_unavailable_reason().is_some() {
+            return Some("These choices cannot make bootable media in ISO mode.");
+        }
+        if !BiosBootOptions::applies_to(self.parse_scheme(), self.parse_boot_mode()) {
+            return Some("Needs the MBR partition scheme with a BIOS target system.");
+        }
+        None
+    }
+
+    pub fn old_bios_fixes_available(&self) -> bool {
+        self.old_bios_fixes_reason().is_none()
+    }
+
+    /// The BIOS options as the request carries them: the old-BIOS fixes where
+    /// they apply and the user chose them, and upstream's "disable Rufus MBR"
+    /// setting (the Rufus MBR is the default).
+    pub fn bios_options(&self) -> BiosBootOptions {
+        BiosBootOptions {
+            old_bios_fixes: self.old_bios_fixes
+                && self.old_bios_fixes_available()
+                && matches!(
+                    self.write_mode(),
+                    WriteMode::IsoFileCopy | WriteMode::FreeDos
+                ),
+            disable_rufus_mbr: self.settings.disable_rufus_mbr,
+        }
+    }
+
+    /// The line under the option: upstream's tooltip (`MSG_169`), or why it
+    /// is disabled.
+    pub fn old_bios_fixes_note(&self) -> String {
+        match self.old_bios_fixes_reason() {
+            Some(reason) => reason.into(),
+            None => "Create an extra hidden partition and try to align partitions boundaries. This can improve boot detection for older BIOSes.".into(),
+        }
+    }
+
     fn write_mode(&self) -> WriteMode {
         match self.boot_selection {
             BootSelection::NonBootable => WriteMode::FormatOnly,
@@ -819,7 +1193,9 @@ impl AppState {
             BootSelection::WindowsToGo => WriteMode::WindowsToGo,
             BootSelection::DiskOrIso => {
                 if let Some(report) = &self.image_report {
-                    if report.isohybrid
+                    if report.isohybrid && self.hybrid_iso_mode {
+                        WriteMode::IsoFileCopy
+                    } else if report.isohybrid
                         || matches!(
                             report.kind,
                             ImageSourceKind::Raw
@@ -864,6 +1240,7 @@ impl AppState {
                 0
             },
             quick_format: self.quick_format,
+            bios: self.bios_options(),
         };
         let verification = if self.verify_write {
             VerificationLevel::FullReadback
@@ -871,7 +1248,7 @@ impl AppState {
             VerificationLevel::None
         };
         let source = match (&self.image_path, &self.image_report, write_mode) {
-            (_, _, WriteMode::FormatOnly) => None,
+            (_, _, WriteMode::FormatOnly | WriteMode::FreeDos) => None,
             (Some(path), Some(report), _) => Some(ImageSource {
                 path: path.clone(),
                 kind: report.kind,
@@ -929,11 +1306,20 @@ impl AppState {
             cluster_size: plan.partition.cluster_size,
             persistence_bytes: plan.partition.persistence_bytes,
             quick_format: plan.partition.quick_format,
+            bios: plan.partition.bios,
+            extended_label: self.extended_label_text(),
         };
+        let bad_blocks = self.check_bad_blocks.then_some(self.bad_block_passes);
         let operation = match plan.write_mode {
             WriteMode::FormatOnly => HelperOperation::FormatMedia {
                 format,
-                bad_blocks: self.check_bad_blocks,
+                bad_blocks,
+                freedos: None,
+            },
+            WriteMode::FreeDos => HelperOperation::FormatMedia {
+                format,
+                bad_blocks,
+                freedos: Some(FreeDosOptions::from_locale(&crate::regional::dos_locale())),
             },
             other => {
                 let source = plan.source.ok_or("Image required")?;
@@ -948,7 +1334,7 @@ impl AppState {
                     },
                     format,
                     verification: plan.verification,
-                    bad_blocks: self.check_bad_blocks,
+                    bad_blocks,
                     install_bootloader: None,
                     windows_customization: customization.map(Box::new),
                 }
@@ -1103,6 +1489,19 @@ fn stage_label(stage: ProgressStage) -> &'static str {
 /// The warning shown under the device picker, naming why the selected target
 /// is unusual, or `None` for an ordinary flash drive or card. Mounted volumes
 /// are ordinary: the engine unmounts or dismounts them before writing.
+/// A helper message as a sentence: capitalized, ending in a period.
+fn sentence(message: &str) -> String {
+    let mut chars = message.chars();
+    let mut out: String = chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default();
+    if !out.ends_with('.') {
+        out.push('.');
+    }
+    out
+}
+
 pub fn device_warning(device: &BlockDevice) -> Option<String> {
     use rufust_core::device::DeviceRisk;
 
@@ -1401,6 +1800,107 @@ mod tests {
     }
 
     #[test]
+    fn the_extended_label_follows_upstreams_rules_and_keeps_the_typed_label() {
+        let mut st = AppState::new();
+        st.devices = vec![sample_device()];
+        st.selected_device = Some(0);
+        st.boot_selection = BootSelection::NonBootable;
+        let typed = "Ünï étiquette longer than eleven characters";
+        st.edit_volume_label(typed);
+
+        // On at startup, and it carries the label, not the file system's.
+        st.filesystem_label = "FAT32".into();
+        assert!(st.extended_label && st.extended_label_applies());
+        assert_eq!(st.extended_label_text().as_deref(), Some(typed));
+        assert_eq!(
+            st.build_plan().expect("plan").partition.label,
+            "_N_ _TIQUET"
+        );
+
+        // ext2/3/4 and ReFS: not offered; the choice returns with FAT or NTFS.
+        for filesystem in ["ext2", "ext3", "ext4", "ReFS"] {
+            st.filesystem_label = filesystem.into();
+            assert!(!st.extended_label_applies(), "{filesystem}");
+            st.read_extended_label(false);
+            assert!(st.extended_label, "{filesystem}: the choice is kept");
+            assert_eq!(st.extended_label_text(), None);
+        }
+        st.filesystem_label = "NTFS".into();
+        assert!(st.extended_label_applies());
+        st.read_extended_label(false);
+        assert!(!st.extended_label);
+        assert_eq!(st.extended_label_text(), None);
+        st.read_extended_label(true);
+
+        // Whatever the keyboard produced, no control character reaches the INF.
+        st.edit_volume_label("a\u{7}b\nc");
+        assert_eq!(st.extended_label_text().as_deref(), Some("abc"));
+        st.edit_volume_label(&"x".repeat(300));
+        assert_eq!(
+            st.extended_label_text().expect("label").chars().count(),
+            127
+        );
+
+        // A disk image brings its own partitions and files.
+        let image = std::env::temp_dir().join(format!("rufust-raw-{}.img", std::process::id()));
+        std::fs::write(&image, vec![0u8; 4096]).expect("raw image fixture");
+        st.boot_selection = BootSelection::DiskOrIso;
+        st.set_image(image.clone());
+        std::fs::remove_file(image).expect("remove image fixture");
+        assert_eq!(st.write_mode(), WriteMode::DdImage);
+        assert!(!st.extended_label_applies());
+        assert_eq!(st.extended_label_text(), None);
+    }
+
+    #[test]
+    fn the_request_carries_the_passes_and_label_when_the_options_are_on() {
+        let mut st = AppState::new();
+        st.devices = vec![sample_device()];
+        st.selected_device = Some(0);
+        st.boot_selection = BootSelection::NonBootable;
+        st.filesystem_label = "FAT32".into();
+        st.edit_volume_label("My stick");
+        st.recompute();
+        if st.operation_unavailable_reason().is_some() {
+            return;
+        }
+        let request = |st: &AppState| match st.build_helper_request().expect("request").operation {
+            HelperOperation::FormatMedia {
+                format, bad_blocks, ..
+            } => (format, bad_blocks),
+            other => panic!("unexpected {other:?}"),
+        };
+        let (format, bad_blocks) = request(&st);
+        assert_eq!(bad_blocks, None);
+        assert_eq!(format.extended_label.as_deref(), Some("My stick"));
+        assert_eq!(format.label, "MY STICK");
+
+        // The pass choice is only sent with the test itself. Where neither the
+        // backend nor this host has a bad-block tester (Fedora CI has no
+        // badblocks), treat the tool as installed so the request is built.
+        st.capabilities.set(
+            Capability::BadBlocksCheck,
+            rufust_core::capability::CapabilityState::Available,
+        );
+        st.bad_block_passes = BadBlockPasses::FourSlc;
+        assert_eq!(request(&st).1, None);
+        st.check_bad_blocks = true;
+        assert_eq!(request(&st).1, Some(BadBlockPasses::FourSlc));
+        for passes in BadBlockPasses::ALL {
+            st.bad_block_passes = passes;
+            assert_eq!(request(&st).1, Some(passes));
+            assert!(st
+                .build_confirm()
+                .expect("confirmation")
+                .contains(&format!("Bad-block test: {}.", passes.label())));
+        }
+
+        st.extended_label = false;
+        assert_eq!(request(&st).0.extended_label, None);
+        assert!(!st.build_confirm().expect("confirmation").is_empty());
+    }
+
+    #[test]
     fn image_inspection_respects_active_operations_and_shutdown() {
         let mut st = AppState::new();
         st.is_busy = true;
@@ -1501,11 +2001,20 @@ mod tests {
             WriteMode::IsoFileCopy
         );
 
+        // An 8 GB install.wim that can be split does not block FAT32.
         st.filesystem_label = "FAT32".into();
+        assert_eq!(st.windows_media_unavailable_reason(), None);
+        st.image_report.as_mut().expect("report").fat32_blocker = Some(
+            "sources/install.esd is larger than 4 GB, which FAT32 cannot store. Choose NTFS."
+                .into(),
+        );
         let reason = st
             .windows_media_unavailable_reason()
-            .expect("FAT32 too small");
+            .expect("FAT32 cannot hold the image");
         assert!(reason.contains("larger than 4 GB"), "{reason}");
+        st.filesystem_label = "NTFS".into();
+        assert_eq!(st.windows_media_unavailable_reason(), None);
+        st.image_report.as_mut().expect("report").fat32_blocker = None;
 
         st.filesystem_label = "exFAT".into();
         assert_eq!(st.windows_media_unavailable_reason(), None);
@@ -1556,6 +2065,62 @@ mod tests {
             ..Default::default()
         });
         report
+    }
+
+    #[test]
+    fn expert_mode_offers_s_mode_without_opening_advanced() {
+        let mut st = AppState::new();
+        st.settings = Settings::default();
+        st.devices = vec![sample_device()];
+        st.selected_device = Some(0);
+        inspect(&mut st, windows_11_report());
+        st.filesystem_label = "NTFS".into();
+        st.recompute();
+
+        assert!(!st.expert(false));
+        assert!(st.expert(true));
+        let offered = |st: &AppState, advanced: bool| {
+            st.wue_prompt(st.expert(advanced))
+                .expect("prompt")
+                .options
+                .contains(&WueOption::ForceSMode)
+        };
+        assert!(!offered(&st, false));
+        assert!(offered(&st, true));
+        st.settings.expert_mode = true;
+        assert!(offered(&st, false));
+    }
+
+    #[test]
+    fn a_dropped_image_moves_the_boot_selection_to_an_image_choice() {
+        let mut st = AppState::new();
+        st.select_boot(BootSelection::NonBootable);
+        st.prepare_for_dropped_image();
+        assert_eq!(st.boot_selection, BootSelection::DiskOrIso);
+        assert!(st
+            .log
+            .last()
+            .is_some_and(|line| line.contains("Disk or ISO image")));
+        // Windows To Go also takes an image, so it is left alone.
+        st.select_boot(BootSelection::WindowsToGo);
+        let lines = st.log.len();
+        st.prepare_for_dropped_image();
+        assert_eq!(st.boot_selection, BootSelection::WindowsToGo);
+        assert_eq!(st.log.len(), lines);
+        assert!(!BootSelection::NonBootable.uses_image());
+        assert!(!BootSelection::FreeDos.uses_image());
+    }
+
+    #[test]
+    fn the_bounded_log_counts_what_it_drops() {
+        let mut st = AppState::new();
+        let kept = st.log.len();
+        for index in 0..(MAX_LOG_LINES + 10) {
+            st.push_log(format!("line {index}"));
+        }
+        assert_eq!(st.log.len(), MAX_LOG_LINES);
+        assert_eq!(st.log_dropped, kept + 10);
+        assert_eq!(st.log.last().map(String::as_str), Some("line 509"));
     }
 
     #[test]
@@ -1661,15 +2226,229 @@ mod tests {
     }
 
     #[test]
-    fn non_windows_iso_still_explains_the_missing_file_copy_mode() {
+    fn iso_without_a_boot_loader_explains_why() {
         let mut st = AppState::new();
         let mut report = windows_report();
         report.windows_installer = false;
+        report.linux = Some(rufust_image::linux::LinuxBoot::default());
         inspect(&mut st, report);
         assert!(st
-            .windows_media_unavailable_reason()
-            .expect("Linux file-copy is not available")
-            .contains("ISOHybrid"));
+            .file_copy_unavailable_reason()
+            .expect("nothing to boot")
+            .contains("no UEFI boot loader, Syslinux, or GRUB"));
+    }
+
+    fn linux_report(syslinux: (u16, &str), hybrid: bool) -> ImageReport {
+        use rufust_image::linux::{LinuxBoot, Syslinux};
+        let mut report = report_with_label(Some("Live Media"));
+        report.kind = if hybrid {
+            ImageSourceKind::IsoHybrid
+        } else {
+            ImageSourceKind::Iso
+        };
+        report.isohybrid = hybrid;
+        report.has_efi = true;
+        report.has_bios = true;
+        report.preferred_filesystem = Some(FileSystem::Fat32);
+        report.linux = Some(LinuxBoot {
+            syslinux: Some(Syslinux {
+                version: syslinux.0,
+                ext: syslinux.1.into(),
+                config: "/isolinux/isolinux.cfg".into(),
+                has_ldlinux_c32: syslinux.0 >= 0x500,
+                old_c32: Vec::new(),
+                replaces_root_config: false,
+            }),
+            efi_loaders: vec!["efi/boot/bootx64.efi".into()],
+            ..LinuxBoot::default()
+        });
+        report
+    }
+
+    fn udisks_state() -> AppState {
+        let mut st = AppState::new();
+        st.backend = Ok(Backend::Udisks {
+            version: "2.11.2".into(),
+        });
+        st.devices = vec![sample_device()];
+        st.selected_device = Some(0);
+        st
+    }
+
+    #[test]
+    fn linux_iso_file_copy_follows_the_embedded_boot_loaders() {
+        let mut st = udisks_state();
+        inspect(&mut st, linux_report((0x0407, ""), false));
+        st.filesystem_label = "FAT32".into();
+        st.recompute();
+        assert_eq!(st.partition_scheme_label, "MBR");
+        assert_eq!(st.target_system_label, "BIOS or UEFI");
+        assert_eq!(st.file_copy_unavailable_reason(), None);
+        assert!(st.can_start);
+        let request = st.build_helper_request().expect("request");
+        match request.operation {
+            HelperOperation::WriteMedia {
+                write_mode, source, ..
+            } => {
+                assert_eq!(write_mode, WriteMode::IsoFileCopy);
+                assert_eq!(source.kind, ImageSourceKind::Iso);
+            }
+            other => panic!("unexpected operation {other:?}"),
+        }
+
+        // Syslinux on NTFS is not offered; UEFI only on NTFS is.
+        st.filesystem_label = "NTFS".into();
+        let reason = st.file_copy_unavailable_reason().expect("NTFS + Syslinux");
+        assert!(reason.contains("FAT32"), "{reason}");
+        st.select_partition_scheme("GPT");
+        assert_eq!(st.file_copy_unavailable_reason(), None);
+
+        // A Syslinux version Rufust does not carry: BIOS is refused with
+        // the reason, UEFI still works.
+        let mut st = udisks_state();
+        inspect(&mut st, linux_report((0x0603, "/2014-10-06"), false));
+        st.filesystem_label = "FAT32".into();
+        st.recompute();
+        let reason = st.file_copy_unavailable_reason().expect("other Syslinux");
+        assert!(
+            reason.starts_with("This image uses Syslinux 6.03/2014-10-06") && reason.ends_with('.'),
+            "{reason}"
+        );
+        assert!(!st.can_start);
+        st.select_partition_scheme("GPT");
+        assert_eq!(st.file_copy_unavailable_reason(), None);
+        assert!(st.can_start);
+    }
+
+    #[test]
+    fn isohybrid_images_ask_for_iso_or_dd_mode() {
+        let mut st = udisks_state();
+        inspect(&mut st, linux_report((0x0604, "/pre1"), true));
+        st.filesystem_label = "FAT32".into();
+        st.recompute();
+        assert_eq!(st.hybrid_prompt(), Some(Ok(())));
+        // DD until ISO mode is chosen.
+        assert_eq!(
+            st.build_plan().expect("plan").write_mode,
+            WriteMode::DdImage
+        );
+        st.hybrid_iso_mode = true;
+        st.recompute();
+        let request = st.build_helper_request().expect("request");
+        match request.operation {
+            HelperOperation::WriteMedia {
+                write_mode, source, ..
+            } => {
+                assert_eq!(write_mode, WriteMode::IsoFileCopy);
+                assert_eq!(source.kind, ImageSourceKind::IsoHybrid);
+            }
+            other => panic!("unexpected operation {other:?}"),
+        }
+
+        // ISO mode is shown disabled, with the reason, when it cannot work.
+        st.hybrid_iso_mode = false;
+        st.filesystem_label = "NTFS".into();
+        assert!(matches!(st.hybrid_prompt(), Some(Err(reason)) if reason.contains("FAT32")));
+
+        // Images upstream writes in DD mode only get no prompt.
+        let mut report = linux_report((0x0604, "/pre1"), true);
+        if let Some(linux) = report.linux.as_mut() {
+            linux.dd_only = Some("Manjaro images boot only when written in DD mode.".into());
+        }
+        let mut st = udisks_state();
+        inspect(&mut st, report);
+        assert_eq!(st.hybrid_prompt(), None);
+        // A new image starts in DD mode again.
+        assert!(!st.hybrid_iso_mode);
+    }
+
+    #[test]
+    fn freedos_follows_upstreams_choices_and_builds_a_typed_request() {
+        let mut st = AppState::new();
+        st.devices = vec![sample_device()];
+        st.selected_device = Some(0);
+        st.filesystem_label = "NTFS".into();
+        st.select_boot(BootSelection::FreeDos);
+        assert_eq!(st.partition_choices(), ["MBR"]);
+        assert_eq!(st.target_choices(), ["BIOS (CSM)"]);
+        assert_eq!(st.partition_scheme_label, "MBR");
+        assert_eq!(st.target_system_label, "BIOS (CSM)");
+        assert_eq!(st.filesystem_label, "FAT32");
+        assert_eq!(st.volume_label, "FREEDOS");
+        let names: Vec<String> = st
+            .available_filesystems()
+            .into_iter()
+            .map(|name| name.replace(" (unavailable)", ""))
+            .collect();
+        assert_eq!(names, ["FAT", "FAT32"]);
+        assert_eq!(st.action_name(), "Format device");
+
+        if st.capabilities.supports(Capability::FreeDos)
+            && st.capabilities.supports(Capability::FormatFat32)
+        {
+            assert_eq!(st.operation_unavailable_reason(), None);
+            let plan = st.build_plan().expect("FreeDOS plan");
+            assert_eq!(plan.write_mode, WriteMode::FreeDos);
+            assert!(plan.source.is_none());
+            if st.backend.is_ok() {
+                let request = st.build_helper_request().expect("FreeDOS request");
+                let HelperOperation::FormatMedia {
+                    format, freedos, ..
+                } = &request.operation
+                else {
+                    panic!("FreeDOS is a format request");
+                };
+                assert_eq!(format.label, "FREEDOS");
+                assert_eq!(format.scheme, PartitionScheme::Mbr);
+                assert_eq!(format.boot_mode, BootMode::Bios);
+                freedos
+                    .as_ref()
+                    .expect("FreeDOS options")
+                    .locale()
+                    .expect("valid locale");
+                request.validate().expect("valid request");
+                assert_eq!(format.bios, BiosBootOptions::default());
+
+                // FreeDOS is bootable MBR media, so upstream enables the
+                // old-BIOS fixes for it, and the Rufus MBR setting reaches it.
+                assert_eq!(st.old_bios_fixes_reason(), None);
+                st.old_bios_fixes = true;
+                st.settings.disable_rufus_mbr = true;
+                let request = st.build_helper_request().expect("FreeDOS request");
+                let HelperOperation::FormatMedia { format, .. } = &request.operation else {
+                    panic!("FreeDOS is a format request");
+                };
+                assert_eq!(
+                    format.bios,
+                    BiosBootOptions {
+                        old_bios_fixes: true,
+                        disable_rufus_mbr: true,
+                    }
+                );
+                request.validate().expect("valid request with the fixes");
+                st.old_bios_fixes = false;
+                st.settings.disable_rufus_mbr = false;
+            }
+        }
+
+        // 4Kn drives cannot hold DOS media.
+        st.devices[0].fingerprint.logical_block_size = 4096;
+        if st.capabilities.supports(Capability::FreeDos) {
+            assert!(st
+                .operation_unavailable_reason()
+                .is_some_and(|reason| reason.contains("512-byte")));
+        }
+
+        // Leaving FreeDOS restores the default label and the scheme's target.
+        st.select_boot(BootSelection::NonBootable);
+        assert_eq!(st.volume_label, DEFAULT_VOLUME_LABEL);
+        assert_eq!(st.target_choices().len(), 3);
+        assert_eq!(st.partition_scheme_label, "MBR");
+
+        // A typed label is kept.
+        st.edit_volume_label("MYDOS");
+        st.select_boot(BootSelection::FreeDos);
+        assert_eq!(st.volume_label, "MYDOS");
     }
 
     #[test]
@@ -1693,6 +2472,109 @@ mod tests {
         assert_eq!(
             st.partition_scheme_label, "MBR",
             "a still-offered scheme is kept"
+        );
+    }
+
+    fn media_options(st: &AppState) -> BiosBootOptions {
+        match st.build_helper_request().expect("request").operation {
+            HelperOperation::WriteMedia { format, .. } => format.bios,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn old_bios_fixes_apply_only_to_windows_media_on_an_mbr_bios_disk() {
+        let mut st = AppState::new();
+        st.settings = Settings::default();
+        st.backend = Ok(Backend::Udisks {
+            version: "2.11.2".into(),
+        });
+        st.devices = vec![sample_device()];
+        st.selected_device = Some(0);
+        st.old_bios_fixes = true;
+
+        // Nothing selected yet, then a GPT target: upstream disables it.
+        assert!(!st.old_bios_fixes_available());
+        inspect(&mut st, windows_report());
+        st.filesystem_label = "NTFS".into();
+        st.recompute();
+        assert!(st.old_bios_fixes_reason().expect("GPT").contains("MBR"));
+        assert!(!st.bios_options().old_bios_fixes, "disabled means off");
+        assert!(!media_options(&st).old_bios_fixes);
+
+        // MBR with BIOS or UEFI: the choice reaches the request and the
+        // confirmation.
+        st.select_partition_scheme("MBR");
+        assert_eq!(st.old_bios_fixes_reason(), None);
+        assert!(media_options(&st).old_bios_fixes);
+        assert!(st.old_bios_fixes_note().contains("extra hidden partition"));
+        let confirmation = st.build_confirm().expect("confirmation");
+        assert!(
+            confirmation.contains("Fixes for old BIOSes"),
+            "{confirmation}"
+        );
+        st.old_bios_fixes = false;
+        assert!(!media_options(&st).old_bios_fixes);
+        assert!(!st
+            .build_confirm()
+            .expect("confirmation")
+            .contains("old BIOSes"));
+        st.old_bios_fixes = true;
+
+        // UEFI-only target systems, other media, and disk images have no BIOS
+        // boot code of ours to fix.
+        st.target_system_label = "UEFI (non CSM)".into();
+        assert!(st.old_bios_fixes_reason().is_some());
+        assert!(!media_options(&st).old_bios_fixes);
+        st.target_system_label = "BIOS or UEFI".into();
+        assert_eq!(st.old_bios_fixes_reason(), None);
+        st.boot_selection = BootSelection::NonBootable;
+        assert!(st.old_bios_fixes_reason().is_some());
+        st.boot_selection = BootSelection::DiskOrIso;
+        let mut hybrid = windows_report();
+        hybrid.isohybrid = true;
+        inspect(&mut st, hybrid);
+        assert!(
+            st.old_bios_fixes_reason().is_some(),
+            "an ISOHybrid image is written as is"
+        );
+    }
+
+    #[test]
+    fn the_rufus_mbr_is_the_default_and_the_setting_disables_it() {
+        let mut st = AppState::new();
+        st.settings = Settings::default();
+        st.backend = Ok(Backend::Udisks {
+            version: "2.11.2".into(),
+        });
+        st.devices = vec![sample_device()];
+        st.selected_device = Some(0);
+        inspect(&mut st, windows_report());
+        st.filesystem_label = "NTFS".into();
+        st.select_partition_scheme("MBR");
+
+        // Upstream's `use_rufus_mbr = TRUE`: the request does not disable it.
+        assert!(!media_options(&st).disable_rufus_mbr);
+        // `DisableRufusMBR` is carried as typed field, with or without the fixes.
+        st.settings.disable_rufus_mbr = true;
+        assert!(media_options(&st).disable_rufus_mbr);
+        assert!(!media_options(&st).old_bios_fixes);
+        st.old_bios_fixes = true;
+        assert_eq!(
+            media_options(&st),
+            BiosBootOptions {
+                old_bios_fixes: true,
+                disable_rufus_mbr: true,
+            }
+        );
+        // The setting is global, like upstream's: GPT media carry it too.
+        st.select_partition_scheme("GPT");
+        assert_eq!(
+            media_options(&st),
+            BiosBootOptions {
+                old_bios_fixes: false,
+                disable_rufus_mbr: true,
+            }
         );
     }
 }

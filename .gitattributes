@@ -2,6 +2,13 @@
 # hold upstream Rufus's unchanged sources and a one-off test-fixture generator.
 crates/rufust-helper/assets/** linguist-vendored
 scripts/fixtures/** linguist-vendored
+crates/rufust-boot/assets/** linguist-vendored
+# Boot code and DOS programs are byte-exact; never convert line endings.
+crates/rufust-boot/assets/freedos/*.COM binary
+crates/rufust-boot/assets/freedos/*.SYS binary
+crates/rufust-boot/assets/freedos/*.EXE binary
+crates/rufust-boot/assets/freedos/*.CPX binary
+crates/rufust-boot/assets/ms-sys/*.bin binary
 
 # Test WIMs are binary.
 *.wim binary
