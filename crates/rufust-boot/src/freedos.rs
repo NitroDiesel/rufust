@@ -25,8 +25,9 @@ macro_rules! asset {
     };
 }
 
-/// Upstream's Rufus MBR (`mbr_rufus.h`, first 440 bytes).
-pub const MBR_RUFUS: &[u8] = asset!("ms-sys/mbr_rufus_0x0.bin");
+/// Upstream's Rufus MBR (`mbr_rufus.h`, first 440 bytes), the one copy shared
+/// with every other media that writes it (`bios::MBR_RUFUS`).
+pub use crate::bios::MBR_RUFUS;
 const BR_FAT16_0X0: &[u8] = asset!("ms-sys/br_fat16_0x0.bin");
 const BR_FAT16FD_0X3E: &[u8] = asset!("ms-sys/br_fat16fd_0x3e.bin");
 const BR_FAT32_0X0: &[u8] = asset!("ms-sys/br_fat32_0x0.bin");
@@ -93,21 +94,29 @@ pub fn first_partition(mbr: &[u8]) -> Option<(u32, u32)> {
     (start != 0 && length != 0).then_some((start, length))
 }
 
-/// Install upstream's Rufus MBR in sector 0, as `WriteMBR` does for
-/// FreeDOS: the partition table is kept, the first partition is marked
-/// active (BIOS drive 0x80) with the FAT LBA type for `kind`.
-pub fn patch_mbr(sector: &mut [u8], kind: FatKind) -> Result<(), BootError> {
+/// Mark the first partition for DOS as `WriteMBR` does for FreeDOS: active
+/// (BIOS drive 0x80) with the FAT LBA type for `kind`, keeping the table.
+/// The MBR boot code is written separately: the Rufus MBR by [`patch_mbr`],
+/// or whichever code the Rufus MBR setting selects.
+pub fn mark_partition(sector: &mut [u8], kind: FatKind) -> Result<(), BootError> {
     if first_partition(sector).is_none() {
         return Err(BootError::Invalid(
             "the disk has no MBR partition to boot".into(),
         ));
     }
-    sector[..MBR_RUFUS.len()].copy_from_slice(MBR_RUFUS);
     sector[0x1be] = 0x80;
     sector[0x1c2] = partition_type(kind);
     sector[0x1fe] = 0x55;
     sector[0x1ff] = 0xaa;
     Ok(())
+}
+
+/// Install upstream's Rufus MBR in sector 0, as `WriteMBR` does for
+/// FreeDOS: the partition table is kept, the first partition is marked
+/// active (BIOS drive 0x80) with the FAT LBA type for `kind`.
+pub fn patch_mbr(sector: &mut [u8], kind: FatKind) -> Result<(), BootError> {
+    mark_partition(sector, kind)?;
+    crate::bios::install_rufus_mbr(sector, false)
 }
 
 fn put(area: &mut [u8], at: usize, bytes: &[u8]) {

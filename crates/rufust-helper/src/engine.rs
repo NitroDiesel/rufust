@@ -10,11 +10,12 @@ use std::fs::File;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use rufust_boot::bios::{self, Geometry};
 use rufust_boot::dos_locale::DosLocale;
 use rufust_boot::fat::{DosTimestamp, FatKind, VolumeIo};
 use rufust_boot::freedos;
 use rufust_core::device::{BlockDevice, DeviceRisk};
-use rufust_core::plan::{BadBlockPasses, BootMode};
+use rufust_core::plan::{BadBlockPasses, BiosBootOptions, BootMode};
 use rufust_helper_protocol::{FormatSpec, HelperEvent, WindowsCustomization};
 use rufust_image::isofs;
 use sha2::{Digest, Sha256};
@@ -495,10 +496,69 @@ pub(crate) fn verify_freedos(
     Ok(freedos::verify(volume, locale)?)
 }
 
-/// Upstream's Rufus MBR with the first partition active and typed for
-/// `kind`, keeping the partition table.
-pub(crate) fn patch_freedos_mbr(sector: &mut [u8], kind: FatKind) -> Result<(), HelperError> {
-    Ok(freedos::patch_mbr(sector, kind)?)
+/// The MBR of FreeDOS media: the first partition active and typed for `kind`
+/// (keeping the partition table), then the boot code `WriteMBR` falls back
+/// to for it: upstream's Rufus MBR (`use_rufus_mbr`), or the Windows 7 MBR
+/// once the Rufus MBR is disabled. Returns the name for the log.
+pub(crate) fn patch_freedos_mbr(
+    sector: &mut [u8],
+    kind: FatKind,
+    bios: &BiosBootOptions,
+) -> Result<&'static str, HelperError> {
+    freedos::mark_partition(sector, kind)?;
+    winmedia::install_mbr(sector, bios)
+}
+
+/// Room FreeDOS media needs at least in its partition, besides the system
+/// files: FormatEx refuses FAT32 under 32 MB anyway.
+const FREEDOS_MIN_DATA: u64 = 2 * MIB;
+
+/// The partitions of FreeDOS media. By default one partition from 1 MiB to the
+/// last whole MiB; with "Add fixes for old BIOSes", which upstream enables for
+/// every bootable MBR media, upstream's arithmetic: two tracks in, rounded up
+/// to the file system's cluster size, and the one-track 0xEA partition last.
+pub(crate) fn plan_freedos_layout(
+    format: &FormatSpec,
+    disk_size: u64,
+    geometry: Geometry,
+    log: &mut dyn FnMut(String),
+) -> Result<winmedia::Layout, HelperError> {
+    if !format.bios.old_bios_fixes {
+        let end = disk_size / MIB * MIB;
+        if end <= 2 * MIB {
+            return Err(HelperError::Operation("the device is too small".into()));
+        }
+        return Ok(winmedia::Layout {
+            data: winmedia::Span {
+                offset: MIB,
+                size: end - MIB,
+            },
+            uefi_ntfs: None,
+            compat: None,
+        });
+    }
+    let cluster = bios::effective_cluster_size(
+        format.filesystem,
+        format.cluster_size,
+        disk_size,
+        geometry.sector_size,
+    );
+    let layout = winmedia::plan_old_bios_layout_for(
+        disk_size,
+        geometry,
+        Some(cluster),
+        false,
+        FREEDOS_MIN_DATA,
+    )?;
+    log(format!(
+        "Old BIOS fixes: FreeDOS partition at sector {} (aligned to {cluster}-byte clusters), \
+         BIOS Compatibility partition at sector {}",
+        layout.data.offset / u64::from(geometry.sector_size),
+        layout
+            .compat
+            .map_or(0, |span| span.offset / u64::from(geometry.sector_size))
+    ));
+    Ok(layout)
 }
 
 /// Windows installer media as planned before anything is written.
@@ -514,16 +574,22 @@ pub(crate) struct WindowsMediaPlan<'a> {
 /// Check the image and the target and plan the layout, before the first
 /// write: a Windows ISO with the boot files the target system needs, a
 /// layout and file system the files fit in, and customization the image can
-/// take. `sector` is the engine's logical sector size for the layout.
+/// take. `geometry` is the engine's logical sector size and sectors per track,
+/// which the layout of the old-BIOS fixes aligns to.
 pub(crate) fn plan_windows_media<'a>(
     source: &File,
     format: &FormatSpec,
     customization: Option<&'a WindowsCustomization>,
     disk_size: u64,
-    sector: u64,
+    geometry: Geometry,
     report: &mut Reporter<'_>,
 ) -> Result<WindowsMediaPlan<'a>, HelperError> {
     let needs = winmedia::requirements(format.filesystem, format.scheme, format.boot_mode)?;
+    if format.bios.old_bios_fixes && !needs.bios_boot {
+        return Err(HelperError::Operation(
+            "the old-BIOS fixes need a target system that a BIOS boots".into(),
+        ));
+    }
     let mut iso = source.try_clone()?;
     let listing = isofs::list(&mut iso)?
         .ok_or_else(|| HelperError::Operation("the ISO file system could not be read".into()))?;
@@ -551,7 +617,25 @@ pub(crate) fn plan_windows_media<'a>(
             "this image has no UEFI boot loader; choose BIOS".into(),
         ));
     }
-    let layout = winmedia::plan_layout(disk_size, sector, format.scheme, needs.uefi_ntfs)?;
+    // `CreatePartition` aligns to the cluster size the drive properties show,
+    // which is the file system's default unless another one was chosen. NTFS
+    // refuses a partition that does not start on a multiple of its clusters.
+    let cluster = bios::effective_cluster_size(
+        format.filesystem,
+        format.cluster_size,
+        disk_size,
+        geometry.sector_size,
+    );
+    let layout = if format.bios.old_bios_fixes {
+        winmedia::plan_old_bios_layout(disk_size, geometry, Some(cluster), needs.uefi_ntfs)?
+    } else {
+        winmedia::plan_layout(
+            disk_size,
+            u64::from(geometry.sector_size),
+            format.scheme,
+            needs.uefi_ntfs,
+        )?
+    };
     let copy = winmedia::plan_copy(&mut iso, &listing, format.filesystem, layout.data.size)?;
     let customization = match customization {
         Some(options) => Some((customization_plan(&mut iso, &listing, options)?, options)),
@@ -564,6 +648,19 @@ pub(crate) fn plan_windows_media<'a>(
         format.filesystem.as_str(),
         if needs.uefi_ntfs { " + UEFI:NTFS" } else { "" }
     ));
+    if format.bios.old_bios_fixes {
+        report.log(format!(
+            "Old BIOS fixes: data partition at sector {} (aligned to {cluster}-byte clusters){}",
+            layout.data.offset / u64::from(geometry.sector_size),
+            match layout.compat {
+                Some(span) => format!(
+                    ", BIOS Compatibility partition at sector {}",
+                    span.offset / u64::from(geometry.sector_size)
+                ),
+                None => String::new(),
+            }
+        ));
+    }
     if let Some(split) = &copy.split {
         report.log(format!(
             "{} is too large for {}; it will be split into {}",
@@ -1168,5 +1265,134 @@ mod tests {
             let error = refuse_blocking_risks(&device).expect_err("blocked");
             assert!(error.to_string().contains(&format!("{risk:?}")), "{error}");
         }
+    }
+
+    /// A sector 0 with one FAT partition, as the engines leave it after mkfs.
+    fn dos_sector() -> [u8; 512] {
+        let mut sector = [0u8; 512];
+        sector[0x1b8..0x1bc].copy_from_slice(&[4, 3, 2, 1]);
+        sector[0x1c2] = 0x83;
+        sector[0x1c6..0x1ca].copy_from_slice(&2048u32.to_le_bytes());
+        sector[0x1ca..0x1ce].copy_from_slice(&100_000u32.to_le_bytes());
+        sector[0x1fe..].copy_from_slice(&[0x55, 0xaa]);
+        sector
+    }
+
+    #[test]
+    fn freedos_gets_the_mbr_that_write_mbr_falls_back_to() {
+        use rufust_boot::fat::FatKind;
+        // `use_rufus_mbr` is on by default and applies to FreeDOS too.
+        let mut sector = dos_sector();
+        let name = patch_freedos_mbr(&mut sector, FatKind::Fat32, &BiosBootOptions::default())
+            .expect("Rufus MBR");
+        assert_eq!(name, "Rufus MBR");
+        assert_eq!(&sector[..bios::BOOT_CODE_LEN], bios::MBR_RUFUS);
+        assert_eq!(
+            &sector[..bios::BOOT_CODE_LEN],
+            freedos::MBR_RUFUS,
+            "one copy"
+        );
+        assert_eq!((sector[0x1be], sector[0x1c2]), (0x80, 0x0c));
+        assert_eq!(&sector[0x1b8..0x1bc], &[4, 3, 2, 1], "disk signature kept");
+
+        // Disabled with Alt+A: the Windows 7 MBR, with the partition still
+        // active and typed for FAT LBA.
+        let disabled = BiosBootOptions {
+            old_bios_fixes: false,
+            disable_rufus_mbr: true,
+        };
+        let mut sector = dos_sector();
+        let name = patch_freedos_mbr(&mut sector, FatKind::Fat16, &disabled).expect("Windows 7");
+        assert_eq!(name, "Windows 7 MBR");
+        let mut expected = [0u8; 512];
+        winmedia::patch_mbr(&mut expected).expect("Windows 7 MBR");
+        assert_eq!(
+            &sector[..bios::BOOT_CODE_LEN],
+            &expected[..bios::BOOT_CODE_LEN]
+        );
+        assert_eq!((sector[0x1be], sector[0x1c2]), (0x80, 0x0e));
+        assert_eq!(&sector[0x1b8..0x1bc], &[4, 3, 2, 1]);
+        assert_eq!(&sector[0x1fe..], &[0x55, 0xaa]);
+
+        // No partition, nothing to boot.
+        assert!(
+            patch_freedos_mbr(&mut [0u8; 512], FatKind::Fat32, &BiosBootOptions::default())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn freedos_layouts_follow_the_old_bios_fixes() {
+        use rufust_core::plan::FileSystem;
+        let geometry = Geometry::new(512, 63);
+        let format = |filesystem, old_bios_fixes| FormatSpec {
+            scheme: rufust_core::plan::PartitionScheme::Mbr,
+            boot_mode: BootMode::Bios,
+            filesystem,
+            label: "FREEDOS".into(),
+            cluster_size: None,
+            persistence_bytes: 0,
+            quick_format: true,
+            bios: BiosBootOptions {
+                old_bios_fixes,
+                disable_rufus_mbr: false,
+            },
+            extended_label: None,
+        };
+        let disk = 4 * 1024 * MIB / (63 * 512) * (63 * 512);
+        let mut lines = Vec::new();
+        let plain = plan_freedos_layout(
+            &format(FileSystem::Fat32, false),
+            disk,
+            geometry,
+            &mut |line| lines.push(line),
+        )
+        .expect("plain layout");
+        // One partition from 1 MiB to the last whole MiB, nothing else.
+        assert_eq!(plain.data.offset, MIB);
+        assert_eq!(plain.data.end(), disk / MIB * MIB);
+        assert_eq!((plain.uefi_ntfs, plain.compat), (None, None));
+        assert!(lines.is_empty());
+
+        // FAT32 on 4 GiB defaults to 4 KB clusters: 128 sectors in, and the
+        // one-track 0xEA partition ends the disk.
+        let fixed = plan_freedos_layout(
+            &format(FileSystem::Fat32, true),
+            disk,
+            geometry,
+            &mut |line| lines.push(line),
+        )
+        .expect("old-BIOS layout");
+        assert_eq!(fixed.data.offset, 65_536);
+        assert_eq!(fixed.data.size % 4096, 0);
+        let extra = fixed.compat.expect("BIOS Compatibility partition");
+        assert_eq!(extra.offset, disk - 63 * 512);
+        assert_eq!(extra.size, 63 * 512);
+        assert!(fixed.data.end() <= extra.offset);
+        assert_eq!(fixed.uefi_ntfs, None);
+        assert!(lines.iter().any(|line| line.contains("sector 128")));
+        // FAT16 defaults to 32 KB clusters just under 2 GiB and 64 KB from
+        // 2 GiB, which moves the start.
+        for (size, start) in [(2 * 1024 * MIB - 512, 65_536), (2 * 1024 * MIB, 131_072)] {
+            let fat =
+                plan_freedos_layout(&format(FileSystem::Fat, true), size, geometry, &mut |_| {})
+                    .expect("FAT16 layout");
+            assert_eq!(fat.data.offset, start, "{size}");
+        }
+        // Tiny disks have no room for either layout.
+        assert!(plan_freedos_layout(
+            &format(FileSystem::Fat32, true),
+            2 * MIB,
+            geometry,
+            &mut |_| {}
+        )
+        .is_err());
+        assert!(plan_freedos_layout(
+            &format(FileSystem::Fat32, false),
+            2 * MIB,
+            geometry,
+            &mut |_| {}
+        )
+        .is_err());
     }
 }

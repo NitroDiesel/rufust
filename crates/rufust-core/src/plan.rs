@@ -143,6 +143,45 @@ pub struct ImageSource {
     pub sha256: Option<[u8; 32]>,
 }
 
+/// The BIOS options of upstream's drive properties and settings.
+///
+/// Both are about the boot code and partitions of bootable media on an MBR
+/// disk that a BIOS boots (upstream `EnableOldBiosFixes`, `WriteMBR`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct BiosBootOptions {
+    /// "Add fixes for old BIOSes (extra partition, align, etc.)": start the
+    /// first partition two tracks in and add a one-track "BIOS Compatibility"
+    /// partition (type 0xEA) at the end of the disk.
+    pub old_bios_fixes: bool,
+    /// Upstream's `SETTING_DISABLE_RUFUS_MBR` ("Use Rufus MBR" turned off with
+    /// Alt-A): write the Windows 7 MBR instead of the Rufus MBR, which
+    /// upstream uses by default (`use_rufus_mbr = TRUE`).
+    pub disable_rufus_mbr: bool,
+}
+
+impl BiosBootOptions {
+    /// Whether the old-BIOS fixes can take effect: bootable media that a BIOS
+    /// boots from an MBR disk (upstream `EnableOldBiosFixes`).
+    pub fn applies_to(scheme: PartitionScheme, boot_mode: BootMode) -> bool {
+        scheme == PartitionScheme::Mbr && matches!(boot_mode, BootMode::Bios | BootMode::Dual)
+    }
+
+    /// The old-BIOS fixes are refused where nothing could use them. Disabling
+    /// the Rufus MBR is a setting, not a choice about this media, so it is
+    /// accepted anywhere and has no effect where no MBR boot code is written.
+    pub fn validate(&self, scheme: PartitionScheme, boot_mode: BootMode) -> Result<(), String> {
+        if self.old_bios_fixes && !Self::applies_to(scheme, boot_mode) {
+            return Err("the old-BIOS fixes need an MBR disk that a BIOS boots".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PartitionPlan {
@@ -154,6 +193,8 @@ pub struct PartitionPlan {
     /// Extra Linux persistence partition size in bytes (0 = none).
     pub persistence_bytes: u64,
     pub quick_format: bool,
+    /// The old-BIOS fixes (off unless chosen) and the Rufus MBR setting.
+    pub bios: BiosBootOptions,
 }
 
 /// The choices of upstream Rufus's number-of-passes list next to "Check device
@@ -352,6 +393,18 @@ impl OperationPlan {
                 return Err(PlanError::SourceTooLarge);
             }
         }
+        self.partition
+            .bios
+            .validate(self.partition.scheme, self.partition.boot_mode)
+            .map_err(PlanError::IncompatibleOptions)?;
+        // A disk image or a plain format brings its own partitions.
+        if self.partition.bios.old_bios_fixes
+            && matches!(self.write_mode, WriteMode::DdImage | WriteMode::FormatOnly)
+        {
+            return Err(PlanError::IncompatibleOptions(
+                "the old-BIOS fixes need bootable media with partitions of its own".into(),
+            ));
+        }
         if self.partition.persistence_bytes > 0 {
             let remaining = self
                 .target_fingerprint
@@ -520,6 +573,7 @@ mod tests {
                 cluster_size: None,
                 persistence_bytes: 0,
                 quick_format: true,
+                bios: BiosBootOptions::default(),
             },
             write_mode: WriteMode::IsoFileCopy,
             verification: VerificationLevel::FullReadback,
@@ -533,6 +587,7 @@ mod tests {
                     cluster_size: None,
                     persistence_bytes: 0,
                     quick_format: true,
+                    bios: BiosBootOptions::default(),
                 },
                 VerificationLevel::FullReadback,
                 false,
@@ -554,6 +609,49 @@ mod tests {
             plan.validate(),
             Err(PlanError::UnavailableCapability(_))
         ));
+    }
+
+    #[test]
+    fn old_bios_fixes_need_an_mbr_disk_that_a_bios_boots() {
+        let mut plan = sample_plan();
+        plan.partition.bios = BiosBootOptions {
+            old_bios_fixes: true,
+            disable_rufus_mbr: false,
+        };
+        // GPT with UEFI: nothing for the fixes to change.
+        assert!(matches!(
+            plan.validate(),
+            Err(PlanError::IncompatibleOptions(_))
+        ));
+        plan.partition.scheme = PartitionScheme::Mbr;
+        plan.partition.boot_mode = BootMode::NonBootable;
+        assert!(plan.validate().is_err());
+        plan.partition.boot_mode = BootMode::Uefi;
+        assert!(plan.validate().is_err());
+        for mode in [BootMode::Bios, BootMode::Dual] {
+            plan.partition.boot_mode = mode;
+            assert!(plan.validate().is_ok());
+        }
+        // A disk image brings its own partitions.
+        plan.write_mode = WriteMode::DdImage;
+        assert!(plan.validate().is_err());
+        // Without the fixes nothing is checked.
+        plan.write_mode = WriteMode::IsoFileCopy;
+        plan.partition.scheme = PartitionScheme::Gpt;
+        plan.partition.boot_mode = BootMode::Uefi;
+        plan.partition.bios = BiosBootOptions::default();
+        assert!(plan.validate().is_ok());
+    }
+
+    #[test]
+    fn disabling_the_rufus_mbr_is_a_setting_that_any_media_may_carry() {
+        // Upstream's flag is global; it only matters where an MBR is written.
+        let mut plan = sample_plan();
+        plan.partition.bios.disable_rufus_mbr = true;
+        assert!(plan.validate().is_ok());
+        plan.write_mode = WriteMode::DdImage;
+        assert!(plan.validate().is_ok());
+        assert!(!BiosBootOptions::default().disable_rufus_mbr);
     }
 
     #[test]

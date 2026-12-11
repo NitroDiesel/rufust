@@ -406,6 +406,7 @@ mod tests {
                     cluster_size: None,
                     persistence_bytes: 0,
                     quick_format: true,
+                    bios: rufust_core::plan::BiosBootOptions::default(),
                     extended_label: None,
                 },
                 bad_blocks,

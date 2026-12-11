@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use rufust_core::capability::Capability;
 use rufust_core::device::{BlockDevice, DeviceClass};
 use rufust_core::plan::{
-    build_steps, BadBlockPasses, BootMode, FileSystem, ImageSource, ImageSourceKind, OperationPlan,
-    PartitionPlan, PartitionScheme, PlanError, VerificationLevel, WriteMode,
+    build_steps, BadBlockPasses, BiosBootOptions, BootMode, FileSystem, ImageSource,
+    ImageSourceKind, OperationPlan, PartitionPlan, PartitionScheme, PlanError, VerificationLevel,
+    WriteMode,
 };
 use rufust_core::progress::{CancellationToken, JobId, ProgressStage};
 use rufust_core::safety::{confirmation_message, SafetyPolicy, SafetySnapshot};
@@ -107,6 +108,9 @@ pub struct AppState {
     pub verify_write: bool,
     pub list_usb_hdd: bool,
     pub list_fixed_disks: bool,
+    /// "Add fixes for old BIOSes", as the user last set it. It only takes
+    /// effect where [`AppState::old_bios_fixes_available`] holds.
+    pub old_bios_fixes: bool,
     pub persistence_enabled: bool,
     pub persistence_gb: f64,
     pub persistence_max_gb: f64,
@@ -160,6 +164,7 @@ impl AppState {
             verify_write: true,
             list_usb_hdd: false,
             list_fixed_disks: false,
+            old_bios_fixes: false,
             persistence_enabled: false,
             persistence_gb: 0.0,
             persistence_max_gb: 0.0,
@@ -213,6 +218,13 @@ impl AppState {
 
     pub fn toggle_expert_mode(&mut self) -> bool {
         let on = self.settings.toggle_expert_mode();
+        self.settings.save();
+        on
+    }
+
+    /// Alt+A. Returns whether the Rufus MBR is used from now on.
+    pub fn toggle_rufus_mbr(&mut self) -> bool {
+        let on = self.settings.toggle_rufus_mbr();
         self.settings.save();
         on
     }
@@ -873,6 +885,11 @@ impl AppState {
             body.push_str("\n\n");
             body.push_str(&wue::summary(customization));
         }
+        if plan.partition.bios.old_bios_fixes {
+            body.push_str(
+                "\n\nFixes for old BIOSes: an extra hidden partition and an aligned layout.",
+            );
+        }
         for extra in policy.extra_confirmations(dev, &snapshot, 1) {
             body.push_str("\n\n");
             body.push_str(extra);
@@ -994,6 +1011,57 @@ impl AppState {
         }
     }
 
+    /// Why "Add fixes for old BIOSes" is disabled now, or `None` where upstream
+    /// enables it (`EnableOldBiosFixes`): bootable media on an MBR disk that a
+    /// BIOS boots, never a disk image with its own boot code. Rufust makes two
+    /// kinds of such media: FreeDOS (always MBR and BIOS) and Windows installers.
+    pub fn old_bios_fixes_reason(&self) -> Option<&'static str> {
+        if self.boot_selection == BootSelection::FreeDos {
+            return self
+                .freedos_unavailable_reason()
+                .map(|_| "FreeDOS media cannot be made with these choices.");
+        }
+        if self.boot_selection != BootSelection::DiskOrIso {
+            return Some("Needs bootable media made from an ISO image.");
+        }
+        let Some(report) = &self.image_report else {
+            return Some("Select a Windows installer ISO first.");
+        };
+        if self.write_mode() != WriteMode::IsoFileCopy || !report.windows_installer {
+            return Some("A disk image brings its own boot code and partitions.");
+        }
+        if self.windows_media_unavailable_reason().is_some() {
+            return Some("These choices cannot make Windows installer media.");
+        }
+        if !BiosBootOptions::applies_to(self.parse_scheme(), self.parse_boot_mode()) {
+            return Some("Needs the MBR partition scheme with a BIOS target system.");
+        }
+        None
+    }
+
+    pub fn old_bios_fixes_available(&self) -> bool {
+        self.old_bios_fixes_reason().is_none()
+    }
+
+    /// The BIOS options as the request carries them: the old-BIOS fixes where
+    /// they apply and the user chose them, and upstream's "disable Rufus MBR"
+    /// setting (the Rufus MBR is the default).
+    pub fn bios_options(&self) -> BiosBootOptions {
+        BiosBootOptions {
+            old_bios_fixes: self.old_bios_fixes && self.old_bios_fixes_available(),
+            disable_rufus_mbr: self.settings.disable_rufus_mbr,
+        }
+    }
+
+    /// The line under the option: upstream's tooltip (`MSG_169`), or why it
+    /// is disabled.
+    pub fn old_bios_fixes_note(&self) -> String {
+        match self.old_bios_fixes_reason() {
+            Some(reason) => reason.into(),
+            None => "Create an extra hidden partition and try to align partitions boundaries. This can improve boot detection for older BIOSes.".into(),
+        }
+    }
+
     fn write_mode(&self) -> WriteMode {
         match self.boot_selection {
             BootSelection::NonBootable => WriteMode::FormatOnly,
@@ -1046,6 +1114,7 @@ impl AppState {
                 0
             },
             quick_format: self.quick_format,
+            bios: self.bios_options(),
         };
         let verification = if self.verify_write {
             VerificationLevel::FullReadback
@@ -1111,6 +1180,7 @@ impl AppState {
             cluster_size: plan.partition.cluster_size,
             persistence_bytes: plan.partition.persistence_bytes,
             quick_format: plan.partition.quick_format,
+            bios: plan.partition.bios,
             extended_label: self.extended_label_text(),
         };
         let bad_blocks = self.check_bad_blocks.then_some(self.bad_block_passes);
@@ -2073,6 +2143,27 @@ mod tests {
                     .locale()
                     .expect("valid locale");
                 request.validate().expect("valid request");
+                assert_eq!(format.bios, BiosBootOptions::default());
+
+                // FreeDOS is bootable MBR media, so upstream enables the
+                // old-BIOS fixes for it, and the Rufus MBR setting reaches it.
+                assert_eq!(st.old_bios_fixes_reason(), None);
+                st.old_bios_fixes = true;
+                st.settings.disable_rufus_mbr = true;
+                let request = st.build_helper_request().expect("FreeDOS request");
+                let HelperOperation::FormatMedia { format, .. } = &request.operation else {
+                    panic!("FreeDOS is a format request");
+                };
+                assert_eq!(
+                    format.bios,
+                    BiosBootOptions {
+                        old_bios_fixes: true,
+                        disable_rufus_mbr: true,
+                    }
+                );
+                request.validate().expect("valid request with the fixes");
+                st.old_bios_fixes = false;
+                st.settings.disable_rufus_mbr = false;
             }
         }
 
@@ -2117,6 +2208,109 @@ mod tests {
         assert_eq!(
             st.partition_scheme_label, "MBR",
             "a still-offered scheme is kept"
+        );
+    }
+
+    fn media_options(st: &AppState) -> BiosBootOptions {
+        match st.build_helper_request().expect("request").operation {
+            HelperOperation::WriteMedia { format, .. } => format.bios,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn old_bios_fixes_apply_only_to_windows_media_on_an_mbr_bios_disk() {
+        let mut st = AppState::new();
+        st.settings = Settings::default();
+        st.backend = Ok(Backend::Udisks {
+            version: "2.11.2".into(),
+        });
+        st.devices = vec![sample_device()];
+        st.selected_device = Some(0);
+        st.old_bios_fixes = true;
+
+        // Nothing selected yet, then a GPT target: upstream disables it.
+        assert!(!st.old_bios_fixes_available());
+        inspect(&mut st, windows_report());
+        st.filesystem_label = "NTFS".into();
+        st.recompute();
+        assert!(st.old_bios_fixes_reason().expect("GPT").contains("MBR"));
+        assert!(!st.bios_options().old_bios_fixes, "disabled means off");
+        assert!(!media_options(&st).old_bios_fixes);
+
+        // MBR with BIOS or UEFI: the choice reaches the request and the
+        // confirmation.
+        st.select_partition_scheme("MBR");
+        assert_eq!(st.old_bios_fixes_reason(), None);
+        assert!(media_options(&st).old_bios_fixes);
+        assert!(st.old_bios_fixes_note().contains("extra hidden partition"));
+        let confirmation = st.build_confirm().expect("confirmation");
+        assert!(
+            confirmation.contains("Fixes for old BIOSes"),
+            "{confirmation}"
+        );
+        st.old_bios_fixes = false;
+        assert!(!media_options(&st).old_bios_fixes);
+        assert!(!st
+            .build_confirm()
+            .expect("confirmation")
+            .contains("old BIOSes"));
+        st.old_bios_fixes = true;
+
+        // UEFI-only target systems, other media, and disk images have no BIOS
+        // boot code of ours to fix.
+        st.target_system_label = "UEFI (non CSM)".into();
+        assert!(st.old_bios_fixes_reason().is_some());
+        assert!(!media_options(&st).old_bios_fixes);
+        st.target_system_label = "BIOS or UEFI".into();
+        assert_eq!(st.old_bios_fixes_reason(), None);
+        st.boot_selection = BootSelection::NonBootable;
+        assert!(st.old_bios_fixes_reason().is_some());
+        st.boot_selection = BootSelection::DiskOrIso;
+        let mut hybrid = windows_report();
+        hybrid.isohybrid = true;
+        inspect(&mut st, hybrid);
+        assert!(
+            st.old_bios_fixes_reason().is_some(),
+            "an ISOHybrid image is written as is"
+        );
+    }
+
+    #[test]
+    fn the_rufus_mbr_is_the_default_and_the_setting_disables_it() {
+        let mut st = AppState::new();
+        st.settings = Settings::default();
+        st.backend = Ok(Backend::Udisks {
+            version: "2.11.2".into(),
+        });
+        st.devices = vec![sample_device()];
+        st.selected_device = Some(0);
+        inspect(&mut st, windows_report());
+        st.filesystem_label = "NTFS".into();
+        st.select_partition_scheme("MBR");
+
+        // Upstream's `use_rufus_mbr = TRUE`: the request does not disable it.
+        assert!(!media_options(&st).disable_rufus_mbr);
+        // `DisableRufusMBR` is carried as typed field, with or without the fixes.
+        st.settings.disable_rufus_mbr = true;
+        assert!(media_options(&st).disable_rufus_mbr);
+        assert!(!media_options(&st).old_bios_fixes);
+        st.old_bios_fixes = true;
+        assert_eq!(
+            media_options(&st),
+            BiosBootOptions {
+                old_bios_fixes: true,
+                disable_rufus_mbr: true,
+            }
+        );
+        // The setting is global, like upstream's: GPT media carry it too.
+        st.select_partition_scheme("GPT");
+        assert_eq!(
+            media_options(&st),
+            BiosBootOptions {
+                old_bios_fixes: false,
+                disable_rufus_mbr: true,
+            }
         );
     }
 }

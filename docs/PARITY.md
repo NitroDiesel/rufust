@@ -25,8 +25,8 @@ remains the authority on what a release enables.
 | Persistent partition size (Linux live) | planned | Slider exists; capability stays blocked. |
 | Partition scheme MBR / GPT / super floppy | done | Super Floppy Disk is offered for non-bootable formats only, as upstream (0.1.7). |
 | Target system BIOS / UEFI / BIOS or UEFI | partial | Honored for Windows media (0.1.6): UEFI:NTFS for UEFI, Windows 7 MBR and boot record for BIOS. Follows the scheme like upstream. |
-| Add fixes for old BIOSes (extra partition, alignment) | planned | |
-| Use Rufus MBR with BIOS ID | planned | |
+| Add fixes for old BIOSes (extra partition, alignment) | partial | Upstream `CreatePartition` arithmetic for Windows installer media and FreeDOS on MBR with a BIOS target (Linux udisks2 and native helper, Windows): the data partition two tracks in, rounded up to the cluster size the file system will have, and a one-track type 0xEA partition at the end (not added when UEFI:NTFS is). Enabled only where upstream enables it. Linux file-copy media adopt it as they land. |
+| Use Rufus MBR (Alt-A toggle) with BIOS ID | done | As in 4.16 (it has no control or ID choice in its window): the Rufus MBR is the default boot code for Windows installer media and FreeDOS (the fallback of `WriteMBR`), and the Windows 7 MBR is written only when the Rufus MBR is disabled with Alt-A, saved as `disable_rufus_mbr` (upstream `SETTING_DISABLE_RUFUS_MBR`) and logged as "Use Rufus MBR enabled/disabled". The first partition's boot flag is 0x80: upstream's 0x81 (`needs_masquerading`) is for WinPE 1.x images, which Rufust does not build. |
 | Runtime UEFI media validation (uefi-md5sum) | planned | |
 | UEFI bootloader revocation / DBX checks | planned | Needs signed DBX data. |
 | Download ISO (Fido) | planned | Needs HTTPS + signature policy from SAFETY.md. |
@@ -83,8 +83,9 @@ remains the authority on what a release enables.
    the Windows CA 2023 bootloader option remains.
 3. ~~Plug-and-play AppImage through udisks2~~ (0.1.6).
 4. Non-hybrid Linux ISO file-copy with Syslinux/GRUB, then persistence.
-5. ~~FreeDOS, bad-block passes, extended label/icon~~, old-BIOS fixes, Rufus
-   MBR (FreeDOS already writes the Rufus MBR with 0x80).
+5. ~~FreeDOS, bad-block passes, extended label/icon, old-BIOS fixes, Rufus MBR~~
+   (the old-BIOS fixes and the Rufus MBR for Windows and FreeDOS media; Linux
+   file-copy media adopt them as they land).
 6. Drive capture, Windows To Go, ISO download, revocation checks, i18n.
 
 Each step ships as its own reviewed PR and release with tests, and updates

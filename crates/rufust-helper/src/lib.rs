@@ -1160,6 +1160,10 @@ pub fn execute(
                 step: &mut step,
                 stages_total,
                 cancel: &options.cancel,
+                disk_size: observed.as_ref().map_or(0, |identity| identity.size_bytes),
+                sector_size: observed
+                    .as_ref()
+                    .map_or(512, |identity| identity.logical_sector_size),
             };
             run_partition_format(target_node, format, &mut format_context)?;
             if let Some(locale) = &locale {
@@ -1178,7 +1182,7 @@ pub fn execute(
                         HelperError::Operation("exclusive target handle was not available".into())
                     })?;
                     let job_id = request.job_id;
-                    install_freedos_raw(target, locale, &mut |line| {
+                    install_freedos_raw(target, locale, &format.bios, &mut |line| {
                         emit(&mut sink, HelperEvent::Log { job_id, line });
                     })?;
                     reread_partition_table(target_node, &options.cancel)?;
@@ -1231,6 +1235,9 @@ struct PartitionFormatContext<'a> {
     step: &'a mut u64,
     stages_total: u64,
     cancel: &'a CancellationToken,
+    /// The target's size and logical sector size, for the old-BIOS layout.
+    disk_size: u64,
+    sector_size: u32,
 }
 
 #[cfg(target_os = "linux")]
@@ -1266,7 +1273,11 @@ fn run_partition_format(
     );
     *context.step += 1;
     if !context.dry_run {
-        create_partition_table(target_node, format.scheme, context.cancel)?;
+        if format.bios.old_bios_fixes {
+            create_old_bios_partitions(target_node, format, context)?;
+        } else {
+            create_partition_table(target_node, format.scheme, context.cancel)?;
+        }
     }
 
     emit(
@@ -1541,6 +1552,46 @@ fn create_partition_table(
     Ok(())
 }
 
+/// The partitions of "Add fixes for old BIOSes" on FreeDOS media (the only
+/// media this path makes that upstream enables them for): parted aligns what
+/// it creates to its optimal grain, which would undo them, so after an empty
+/// label the MBR table is written to sector 0 directly and the kernel is
+/// asked to reread it.
+#[cfg(target_os = "linux")]
+fn create_old_bios_partitions(
+    node: &Path,
+    format: &FormatSpec,
+    context: &mut PartitionFormatContext<'_>,
+) -> Result<(), HelperError> {
+    use rufust_boot::bios::{Geometry, DEFAULT_SECTORS_PER_TRACK};
+    let parted = find_tool(tools::PARTED)?;
+    let mut command = Command::new(parted);
+    command
+        .args(["-s"])
+        .arg(node)
+        .args(["mklabel", "msdos"])
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin");
+    if !run_command(&mut command, context.cancel, "parted")?.success() {
+        return Err(HelperError::Operation("parted mklabel failed".into()));
+    }
+    let (job_id, sink) = (context.job_id, &mut *context.sink);
+    let layout = engine::plan_freedos_layout(
+        format,
+        context.disk_size,
+        Geometry::new(context.sector_size, DEFAULT_SECTORS_PER_TRACK),
+        &mut |line| emit(sink, HelperEvent::Log { job_id, line }),
+    )?;
+    let device = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(node)?;
+    udisks_engine::write_old_bios_table(&device, &layout, format.filesystem, context.sector_size)?;
+    drop(device);
+    reread_partition_table(node, context.cancel)?;
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn first_partition_node(disk: &Path) -> PathBuf {
     let name = disk.to_string_lossy();
@@ -1577,11 +1628,13 @@ fn wait_for_first_partition(
 }
 
 /// FreeDOS on the partition parted and mkfs.fat just made, through the
-/// locked whole-disk descriptor: boot record, files, Rufus MBR, read-back.
+/// locked whole-disk descriptor: boot record, files, the MBR (Rufus unless it
+/// is disabled), read-back.
 #[cfg(target_os = "linux")]
 fn install_freedos_raw(
     target: &File,
     locale: &rufust_boot::dos_locale::DosLocale,
+    bios_options: &rufust_core::plan::BiosBootOptions,
     log: &mut dyn FnMut(String),
 ) -> Result<(), HelperError> {
     use std::os::unix::fs::FileExt as _;
@@ -1602,9 +1655,9 @@ fn install_freedos_raw(
         write: &mut write,
     };
     let kind = engine::install_freedos(&mut volume, start, locale, log)?;
-    engine::patch_freedos_mbr(&mut sector, kind)?;
+    let mbr = engine::patch_freedos_mbr(&mut sector, kind, bios_options)?;
     target.write_all_at(&sector, 0)?;
-    log("Using the Rufus MBR".into());
+    log(format!("Using the {mbr}"));
     target.sync_all()?;
     drop_page_cache(target)?;
     let mut read = |offset: u64, buffer: &mut [u8]| target.read_exact_at(buffer, base + offset);
@@ -2179,6 +2232,7 @@ pub fn sample_dry_request(target_node: PathBuf) -> HelperRequest {
                 cluster_size: None,
                 persistence_bytes: 0,
                 quick_format: true,
+                bios: rufust_core::plan::BiosBootOptions::default(),
                 extended_label: None,
             },
             bad_blocks: None,
@@ -2285,6 +2339,7 @@ mod tests {
                     cluster_size: None,
                     persistence_bytes: 0,
                     quick_format: true,
+                    bios: rufust_core::plan::BiosBootOptions::default(),
                     extended_label: None,
                 },
                 bad_blocks: None,
@@ -2692,6 +2747,7 @@ mod tests {
                 cluster_size: None,
                 persistence_bytes: 0,
                 quick_format: true,
+                bios: rufust_core::plan::BiosBootOptions::default(),
                 extended_label: Some(typed.into()),
             };
             let cancel = CancellationToken::new();
@@ -2782,6 +2838,7 @@ mod tests {
                 cluster_size: None,
                 persistence_bytes: 0,
                 quick_format: true,
+                bios: rufust_core::plan::BiosBootOptions::default(),
                 extended_label: None,
             },
             verification: VerificationLevel::FullReadback,
@@ -2814,6 +2871,7 @@ mod tests {
                 cluster_size: None,
                 persistence_bytes: 0,
                 quick_format: true,
+                bios: rufust_core::plan::BiosBootOptions::default(),
                 extended_label: None,
             },
             verification: VerificationLevel::FullReadback,
@@ -2994,8 +3052,13 @@ mod tests {
             assert!(status.success());
 
             let mut lines = Vec::new();
-            install_freedos_raw(&file, &locale, &mut |line| lines.push(line))
-                .unwrap_or_else(|error| panic!("FAT{bits}: {error}"));
+            install_freedos_raw(
+                &file,
+                &locale,
+                &rufust_core::plan::BiosBootOptions::default(),
+                &mut |line| lines.push(line),
+            )
+            .unwrap_or_else(|error| panic!("FAT{bits}: {error}"));
             assert!(lines
                 .iter()
                 .any(|line| line.contains(&format!("FAT{bits}"))));

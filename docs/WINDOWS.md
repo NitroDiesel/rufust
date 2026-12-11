@@ -81,6 +81,26 @@ Hot-plug polls disk interfaces and volume names twice a second.
   volumes are found by their extent on the target disk, never by drive letter;
   their letters are removed while formatting (so Explorer does not offer to
   format them) and one is assigned when the job finishes.
+- **Old-BIOS fixes.** With "Add fixes for old BIOSes", the data partition
+  starts two tracks in, rounded up to the cluster size the file system will
+  have (`CEILING_ALIGN(bytes_per_track, ClusterSize) * 2`, where upstream's
+  `ClusterSize` is the default the drive properties list, 4 KB for NTFS: NTFS
+  refuses a partition that starts elsewhere with `FCC_ALIGNMENT_VIOLATION`, 0x25
+  in `format.h`). A one-track type 0xEA partition (or UEFI:NTFS) ends the disk.
+  Both are aligned to the track length that `DISK_GEOMETRY_EX` reports (`rufust_boot::bios::old_bios_layout`, ported from upstream's
+  `CreatePartition`). `IOCTL_DISK_SET_DRIVE_LAYOUT_EX` takes those offsets as
+  they are and fills in the CHS values.
+- **MBR boot code.** Windows installer media for BIOS gets upstream's Rufus
+  MBR by default, as Rufus 4.16 does (`use_rufus_mbr`), with the first
+  partition's boot flag at 0x80; the Windows 7 MBR is used when the
+  `disable_rufus_mbr` setting is on. The MBR is written through the disk
+  handle, which is also what is flushed (a flush on a dismounted volume handle
+  fails).
+- **Failed jobs.** A job that ends in an error, a cancellation included, gives
+  the new volumes the drive letters it took away, takes each volume's lock once
+  so a half-finished format keeps no claim on it, and asks Windows to reread
+  the disk's layout. `FormatEx` errors stop the format, as upstream's callback
+  does, and the failure message includes what the provider printed.
 - **File systems.** FAT, FAT32, exFAT, NTFS, and UDF come from Windows' own
   provider (`fmifs.dll` `FormatEx`). FAT32 over 32 GB, which Windows refuses,
   uses a built-in formatter ported from upstream's `FormatLargeFAT32`
@@ -97,7 +117,9 @@ Hot-plug polls disk interfaces and volume names twice a second.
 - **FreeDOS media.** One active FAT16/FAT32 partition on MBR, formatted by
   Windows; the shared `rufust-boot` code writes the FreeDOS boot record and
   files through the locked, dismounted volume (so Windows rereads the file
-  system afterwards), reads them back, and installs the Rufus MBR. The
+  system afterwards), reads them back, and installs the Rufus MBR (the
+  Windows 7 MBR when the Rufus MBR is disabled). With the old-BIOS fixes the
+  partition starts two tracks in and is followed by the 0xEA partition. The
   keyboard and code page come from `GetKeyboardLayoutName`,
   `GetSystemDefaultLangID`, and `GetOEMCP`, as upstream reads them.
 - **Verification.** Image writes are read back from the disk and hashed;

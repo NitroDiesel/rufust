@@ -49,7 +49,8 @@ Completed product work includes:
   `appraiserres.dll` and signed Setup wrapper bypasses. The request carries
   only typed, validated choices; the helper library renders the XML;
 
-- FreeDOS boot media in upstream's layout on every engine: Rufus MBR, one
+- FreeDOS boot media in upstream's layout on every engine: the Rufus MBR (the
+  Windows 7 MBR once Alt+A turns the Rufus MBR off), one
   active FAT16/FAT32 partition with the ms-sys FreeDOS boot record, upstream's
   FreeDOS 1.4 files, and `AUTOEXEC.BAT`/`CONFIG.SYS` for the locale's
   keyboard and code page, written through raw access and read back;
@@ -82,6 +83,14 @@ Completed product work includes:
   `assets/icons/LICENSE.txt` and `THIRD_PARTY.md`;
 - standalone 512-byte-sector VHD/VHDX conversion through protected
   `qemu-nbd`/`nbdcopy` streaming when those tools are installed.
+- the Expert option "Add fixes for old BIOSes" and upstream's Rufus MBR for
+  Windows installer media on MBR with a BIOS target (the typed `bios` field of
+  the request's `FormatSpec`; udisks2 and Windows engines). As in Rufus 4.16
+  the Rufus MBR is the default boot code (`use_rufus_mbr`), turned off by the
+  `disable_rufus_mbr` setting (`SETTING_DISABLE_RUFUS_MBR`, Alt-A upstream; the
+  chord waits for the shortcut table of #33), and the boot flag is 0x80. The
+  `needs_masquerading` 0x81 is for WinPE 1.x images, which Rufust does not
+  build. FreeDOS and Linux file-copy media must carry both when they land.
 
 The authoritative feature truth is
 [`CAPABILITIES.md`](CAPABILITIES.md). Recognized but blocked flows include
@@ -155,7 +164,11 @@ Repository ownership is divided as follows:
   engine (`udisks.rs`, `udisks_engine.rs`, `windows_media.rs` with the bundled
   UEFI:NTFS and ms-sys boot-record assets) and the narrow privileged
   executor.
-- `crates/rufust-boot/`, `rufust-downloads/`, and `rufust-i18n/` contain planned or
+- `crates/rufust-boot/` holds the BIOS code every engine shares: upstream's Rufus
+  MBR (`mbr_rufus_0x0.bin`, a bundled asset recorded in `THIRD_PARTY.md`), the
+  boot-flag patching, the MBR table writer with its CHS values, and the
+  partition arithmetic of "Add fixes for old BIOSes" (`bios.rs`). The rest of
+  the crate, `rufust-downloads/`, and `rufust-i18n/` contain planned or
   partial supporting domains; their presence does not make a product flow
   available.
 - `packaging/` owns distro integration, AppImage staging/auditing, icons,

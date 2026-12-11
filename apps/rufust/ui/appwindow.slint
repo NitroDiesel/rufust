@@ -65,6 +65,11 @@ export component AppWindow inherits Window {
     in-out property <bool> verify-write: true;
     in-out property <bool> list-usb-hdd: false;
     in-out property <bool> list-fixed-disks: false;
+    // Advanced drive properties: "Add fixes for old BIOSes", enabled only
+    // where upstream enables it.
+    in property <bool> old-bios-fixes-enabled: false;
+    in property <string> old-bios-fixes-note: "";
+    in-out property <bool> old-bios-fixes: false;
 
     in-out property <float> persistence-gb: 0;
     in-out property <float> persistence-max-gb: 0;
@@ -380,6 +385,13 @@ export component AppWindow inherits Window {
                             enabled: root.can-configure;
                             toggled => { root.option-changed(); root.refresh-devices(); }
                         }
+                        CheckRow {
+                            text: "Add fixes for old BIOSes (extra partition, align, etc.)";
+                            checked <=> root.old-bios-fixes;
+                            enabled: root.can-configure && root.old-bios-fixes-enabled;
+                            toggled => { root.option-changed(); }
+                        }
+                        HelperLabel { message: root.old-bios-fixes-note; }
                     }
 
                     // Status / write track

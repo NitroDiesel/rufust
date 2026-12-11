@@ -486,6 +486,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     st.push_log(message);
                 }
                 st.list_fixed_disks = ui.get_list_fixed_disks();
+                sync_bios_options(&ui, &mut st);
                 st.volume_label = ui.get_volume_label().to_string();
                 st.recompute();
                 apply_state_to_ui(&ui, &st);
@@ -529,6 +530,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 st.check_bad_blocks = ui.get_check_bad_blocks();
                 st.read_extended_label(ui.get_extended_label());
                 st.verify_write = ui.get_verify_write();
+                sync_bios_options(&ui, &mut st);
                 st.windows_customization = None;
                 if st.build_confirm().is_ok() {
                     // Upstream asks before the destructive confirmation.
@@ -930,6 +932,7 @@ fn run_shortcut(ui: &AppWindow, state: &Rc<RefCell<AppState>>, shortcut: Shortcu
             st.list_usb_hdd = on;
             on
         }
+        Shortcut::RufusMbr => st.toggle_rufus_mbr(),
         Shortcut::ExpertMode => st.toggle_expert_mode(),
         Shortcut::DarkMode => {
             let dark = !ui.get_dark_mode();
@@ -1133,6 +1136,15 @@ fn refresh_devices_ui(ui: &AppWindow, state: &mut AppState) {
     apply_state_to_ui(ui, state);
 }
 
+/// Take "Add fixes for old BIOSes" from its control. While it is disabled the
+/// control shows unchecked and the user's earlier choice is kept, as upstream
+/// does, so only an enabled control is read.
+fn sync_bios_options(ui: &AppWindow, state: &mut AppState) {
+    if state.old_bios_fixes_available() {
+        state.old_bios_fixes = ui.get_old_bios_fixes();
+    }
+}
+
 fn apply_state_to_ui(ui: &AppWindow, state: &AppState) {
     refresh_filesystems(ui, state);
     ui.set_partition_choices(string_model(&state.partition_choices()));
@@ -1186,4 +1198,8 @@ fn apply_state_to_ui(ui: &AppWindow, state: &AppState) {
     ui.set_status_line(state.status_line.clone().into());
     ui.set_log_text(state.log.join("\n").into());
     ui.set_capability_hint(state.capability_hint.clone().into());
+    let fixes = state.old_bios_fixes_available();
+    ui.set_old_bios_fixes_enabled(fixes);
+    ui.set_old_bios_fixes(fixes && state.old_bios_fixes);
+    ui.set_old_bios_fixes_note(state.old_bios_fixes_note().into());
 }
