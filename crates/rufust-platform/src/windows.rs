@@ -415,6 +415,21 @@ pub fn read_opened_disk(device: &impl AsRawHandle) -> io::Result<OpenedDisk> {
     })
 }
 
+/// Sectors per track in the disk's `DISK_GEOMETRY_EX` (offset 16), read from
+/// the device interface path with no access rights like discovery does. It
+/// is what upstream aligns the old-BIOS layout to (`SelectedDrive.SectorsPerTrack`).
+pub fn sectors_per_track(interface: &Path) -> io::Result<u32> {
+    let handle = open(interface, 0, 0)?;
+    let mut geometry = [0u8; 256];
+    ioctl(
+        &handle,
+        IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+        &[],
+        &mut geometry,
+    )?;
+    Ok(u32_at(&geometry, 16))
+}
+
 /// Load later DLLs from System32 only. The executable also links with
 /// `/DEPENDENTLOADFLAG:0x800`, which applies the same restriction to its
 /// static imports before `main` runs.
@@ -845,10 +860,8 @@ pub(super) fn probe_capabilities() -> CapabilityReport {
         Capability::ImageCaptureFfu,
         unavailable("ffu", "FFU apply and capture are not implemented"),
     );
-    report.set(
-        Capability::FreeDos,
-        unavailable("assets/freedos", "FreeDOS assets not packaged yet"),
-    );
+    // Built in (rufust-boot/assets); Windows formats the FAT volume.
+    report.set(Capability::FreeDos, CapabilityState::Available);
     report.set(
         Capability::Syslinux,
         unavailable("syslinux", "Syslinux installation is not available yet"),

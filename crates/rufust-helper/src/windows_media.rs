@@ -6,24 +6,30 @@
 //!   ESP: two ESPs break Windows Setup) named `UEFI:NTFS` with the
 //!   no-drive-letter attribute; on MBR it is type 0xEF.
 //! * FAT32 needs no extra partition; the firmware boots it directly.
-//! * BIOS targets get the Windows 7 MBR, an active data partition, and the
-//!   ms-sys NTFS/FAT32 boot records that load BOOTMGR.
+//! * BIOS targets get upstream's Rufus MBR (the Windows 7 MBR once the user
+//!   disables the Rufus MBR), an active data partition, and the ms-sys
+//!   NTFS/FAT32 boot records that load BOOTMGR.
+//! * "Add fixes for old BIOSes" moves the data partition to two tracks in and
+//!   adds a one-track type 0xEA partition at the end of the disk (see
+//!   [`plan_old_bios_layout`]).
 
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use md5::Md5;
-use rufust_core::plan::{BootMode, FileSystem, PartitionScheme};
+use rufust_boot::bios::{self, Geometry};
+use rufust_core::plan::{BiosBootOptions, BootMode, FileSystem, PartitionScheme};
 use rufust_core::progress::CancellationToken;
+use rufust_image::ca2023;
 use rufust_image::isofs::{self, IsoEntry, IsoListing};
+use rufust_image::wim_split::{IsoFileReader, SplitLimits};
+use rufust_image::windows::{self, InstallSplit};
 use sha2::{Digest, Sha256};
 
-use crate::{check_cancel, HelperError};
+use crate::{autorun, check_cancel, HelperError};
 
 const MIB: u64 = 1024 * 1024;
-/// Largest file FAT32 can hold.
-pub(crate) const FAT32_MAX_FILE: u64 = 4 * 1024 * 1024 * 1024 - 1;
 pub(crate) const UEFI_NTFS_SIZE: u64 = MIB;
 pub(crate) const UEFI_NTFS_NAME: &str = "UEFI:NTFS";
 pub(crate) const UEFI_NTFS_LABEL: &str = "UEFI_NTFS";
@@ -90,6 +96,74 @@ impl Span {
 pub(crate) struct Layout {
     pub data: Span,
     pub uefi_ntfs: Option<Span>,
+    /// The one-track "BIOS Compatibility" partition of the old-BIOS fixes.
+    pub compat: Option<Span>,
+}
+
+impl Layout {
+    /// The partitions after the data partition, in disk order.
+    pub fn extras(&self) -> impl Iterator<Item = (Span, ExtraPartition)> {
+        [
+            self.uefi_ntfs.map(|span| (span, ExtraPartition::UefiNtfs)),
+            self.compat.map(|span| (span, ExtraPartition::Compat)),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExtraPartition {
+    UefiNtfs,
+    Compat,
+}
+
+impl From<bios::Extent> for Span {
+    fn from(extent: bios::Extent) -> Self {
+        Self {
+            offset: extent.offset,
+            size: extent.size,
+        }
+    }
+}
+
+impl From<Span> for bios::Extent {
+    fn from(span: Span) -> Self {
+        Self {
+            offset: span.offset,
+            size: span.size,
+        }
+    }
+}
+
+/// The MBR entries of a layout, for an engine that writes the table itself
+/// (the Windows engine hands the same layout to the disk IOCTLs instead):
+/// the data partition first and active, then the extra partition, typed as
+/// upstream types them (UEFI:NTFS 0xEF, the compatibility partition 0xEA).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn mbr_entries(
+    layout: &Layout,
+    filesystem: FileSystem,
+    sector_size: u32,
+) -> Result<Vec<bios::MbrPartition>, HelperError> {
+    let kind = match filesystem {
+        FileSystem::Fat => 0x0e,
+        FileSystem::Fat32 => 0x0c,
+        _ => 0x07,
+    };
+    let entry = |flag, kind, span: Span| {
+        bios::MbrPartition::new(flag, kind, span.into(), sector_size)
+            .map_err(|error| HelperError::Operation(error.to_string()))
+    };
+    let mut entries = vec![entry(0x80, kind, layout.data)?];
+    for (span, extra) in layout.extras() {
+        let kind = match extra {
+            ExtraPartition::UefiNtfs => 0xef,
+            ExtraPartition::Compat => bios::EXTRA_PARTITION_TYPE,
+        };
+        entries.push(entry(0, kind, span)?);
+    }
+    Ok(entries)
 }
 
 /// What a Windows target needs, decided before anything is written.
@@ -172,7 +246,7 @@ pub(crate) fn plan_layout(
     };
     if data_end <= MIB + 64 * MIB {
         return Err(HelperError::Operation(
-            "the device is too small for Windows installer media".into(),
+            "the device is too small for this media".into(),
         ));
     }
     Ok(Layout {
@@ -181,38 +255,101 @@ pub(crate) fn plan_layout(
             size: data_end - MIB,
         },
         uefi_ntfs: uefi,
+        compat: None,
     })
 }
 
-/// Reject what would fail half way: oversize files for FAT32 and media that
-/// cannot hold the files. Runs before the first destructive step.
-pub(crate) fn check_fits(
+/// The layout with "Add fixes for old BIOSes" checked, from upstream's
+/// `CreatePartition` arithmetic (shared in `rufust_boot::bios`). The extra
+/// partition is UEFI:NTFS when the media has one and otherwise the
+/// one-track compatibility partition, as upstream.
+pub(crate) fn plan_old_bios_layout(
+    disk_size: u64,
+    geometry: Geometry,
+    cluster_size: Option<u32>,
+    uefi_ntfs: bool,
+) -> Result<Layout, HelperError> {
+    plan_old_bios_layout_for(
+        disk_size,
+        geometry,
+        cluster_size,
+        uefi_ntfs,
+        bios::WINDOWS_MEDIA_MIN_DATA,
+    )
+}
+
+/// [`plan_old_bios_layout`] for media that needs `min_data` bytes at least.
+pub(crate) fn plan_old_bios_layout_for(
+    disk_size: u64,
+    geometry: Geometry,
+    cluster_size: Option<u32>,
+    uefi_ntfs: bool,
+    min_data: u64,
+) -> Result<Layout, HelperError> {
+    let layout = bios::old_bios_layout_for(disk_size, geometry, cluster_size, uefi_ntfs, min_data)
+        .map_err(|error| HelperError::Operation(error.to_string()))?;
+    Ok(Layout {
+        data: layout.main.into(),
+        uefi_ntfs: layout.uefi_ntfs.map(Span::from),
+        compat: layout.compat.map(Span::from),
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Smaller FAT32 limits so tests can split a WIM of a few megabytes.
+    /// The engines run each job on the calling thread.
+    pub(crate) static TEST_SPLIT_LIMITS: std::cell::Cell<Option<SplitLimits>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The largest FAT32 file and upstream's 4094 MiB split part size.
+pub(crate) fn split_limits() -> SplitLimits {
+    #[cfg(test)]
+    if let Some(limits) = TEST_SPLIT_LIMITS.with(std::cell::Cell::get) {
+        return limits;
+    }
+    SplitLimits::FAT32
+}
+
+/// How the image's files go onto the media, decided before writing.
+pub(crate) struct CopyPlan {
+    /// `sources/install.wim`, split into `.swm` parts for FAT32.
+    pub split: Option<InstallSplit>,
+    /// Bytes written to the media by [`copy_listing`].
+    pub total_bytes: u64,
+}
+
+/// Reject what would fail half way: files FAT32 cannot hold (except an
+/// `install.wim` that is split, as upstream does) and media that cannot hold
+/// the files. Runs before the first destructive step.
+pub(crate) fn plan_copy(
+    iso: &mut File,
     listing: &IsoListing,
     filesystem: FileSystem,
     data_bytes: u64,
-) -> Result<(), HelperError> {
-    if matches!(filesystem, FileSystem::Fat32 | FileSystem::Fat) {
-        if let Some(largest) = listing.largest_file() {
-            if largest.size > FAT32_MAX_FILE {
-                return Err(HelperError::Operation(format!(
-                    "{} is {} bytes, larger than FAT32 allows; choose NTFS",
-                    largest.path, largest.size
-                )));
-            }
-        }
-    }
+) -> Result<CopyPlan, HelperError> {
+    let split = if matches!(filesystem, FileSystem::Fat32 | FileSystem::Fat) {
+        windows::fat32_split(iso, listing, split_limits()).map_err(HelperError::Operation)?
+    } else {
+        None
+    };
+    let (total_bytes, files) = match &split {
+        Some(split) => (
+            listing.total_file_bytes() - split.entry.size + split.plan.total_bytes(),
+            listing.entries.len() + split.plan.part_count(),
+        ),
+        None => (listing.total_file_bytes(), listing.entries.len()),
+    };
     // File system metadata, cluster slack, and the MFT.
-    let needed = listing.total_file_bytes()
-        + listing.total_file_bytes() / 50
-        + 64 * MIB
-        + listing.entries.len() as u64 * 8192;
+    let needed = total_bytes + total_bytes / 50 + 64 * MIB + files as u64 * 8192;
     if needed > data_bytes {
         return Err(HelperError::Operation(format!(
             "the device is too small: the image needs about {} MiB",
             needed / MIB
         )));
     }
-    Ok(())
+    Ok(CopyPlan { split, total_bytes })
 }
 
 /// One file on the media, with what was written to it. Every step that
@@ -370,7 +507,7 @@ pub(crate) fn destination(root: &Path, relative: &str) -> Result<PathBuf, Helper
     Ok(path)
 }
 
-fn create_new(path: &Path) -> io::Result<File> {
+pub(crate) fn create_new(path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -390,7 +527,7 @@ fn create_preallocated(path: &Path, size: u64) -> io::Result<(File, Preallocatio
     Ok((file, outcome))
 }
 
-fn ensure_parent(path: &Path, root: &Path) -> Result<(), HelperError> {
+pub(crate) fn ensure_parent(path: &Path, root: &Path) -> Result<(), HelperError> {
     if let Some(parent) = path.parent() {
         if parent != root {
             std::fs::create_dir_all(parent)?;
@@ -399,17 +536,28 @@ fn ensure_parent(path: &Path, root: &Path) -> Result<(), HelperError> {
     Ok(())
 }
 
-/// Copy every file of the image into `root`, hashing as it goes.
+/// Copy every file of the image into `root`, hashing as it goes, and split
+/// the planned `install.wim` into its parts instead of copying it.
+/// `progress` gets the bytes written so far and what is being written.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn copy_listing(
     iso: &mut File,
     listing: &IsoListing,
+    plan: &CopyPlan,
     root: &Path,
     cancel: &CancellationToken,
     progress: &mut dyn FnMut(u64, &str),
 ) -> Result<Vec<CopiedFile>, HelperError> {
-    copy_listing_with(iso, listing, root, cancel, CopyOptions::default(), progress)
-        .map(|(copied, _)| copied)
+    copy_listing_with(
+        iso,
+        listing,
+        plan,
+        root,
+        cancel,
+        CopyOptions::default(),
+        progress,
+    )
+    .map(|(copied, _)| copied)
 }
 
 /// [`copy_listing`] with options, and a report of what the copy did. Every
@@ -418,6 +566,7 @@ pub(crate) fn copy_listing(
 pub(crate) fn copy_listing_with(
     iso: &mut File,
     listing: &IsoListing,
+    plan: &CopyPlan,
     root: &Path,
     cancel: &CancellationToken,
     options: CopyOptions,
@@ -434,7 +583,28 @@ pub(crate) fn copy_listing_with(
             std::fs::create_dir_all(&path)?;
             continue;
         }
+        if let Some(split) = plan
+            .split
+            .as_ref()
+            .filter(|split| split.entry.path == entry.path)
+        {
+            let detail = format!("Splitting {}", entry.path);
+            copied.extend(split_entry(
+                iso,
+                split,
+                root,
+                options,
+                &mut buffer,
+                cancel,
+                &mut |written| {
+                    done += written;
+                    progress(done, &detail);
+                },
+            )?);
+            continue;
+        }
         ensure_parent(&path, root)?;
+        let detail = format!("Copying {}", entry.path);
         let (file, outcome) = copy_entry(
             iso,
             entry,
@@ -444,7 +614,7 @@ pub(crate) fn copy_listing_with(
             cancel,
             &mut |written| {
                 done += written;
-                progress(done, &entry.path);
+                progress(done, &detail);
             },
         )?;
         match outcome {
@@ -454,6 +624,71 @@ pub(crate) fn copy_listing_with(
         copied.push(file);
     }
     Ok((copied, report))
+}
+
+/// Write `install.swm`, `install2.swm`, ... from the image's `install.wim`,
+/// streaming its resources without decompressing them, as upstream's
+/// `WimSplitFile` does through wimlib. Each part is recorded for read-back
+/// verification like a copied file. Upstream's list leaves the split out;
+/// here each part is listed in the place of `install.wim`, with the sum of the
+/// bytes written, so validation covers it too. (Only FAT32 splits, where the
+/// AMI NTFS bug does not apply, so the parts are not preallocated.)
+fn split_entry(
+    iso: &mut File,
+    split: &InstallSplit,
+    root: &Path,
+    options: CopyOptions,
+    buffer: &mut [u8],
+    cancel: &CancellationToken,
+    progress: &mut dyn FnMut(u64),
+) -> Result<Vec<CopiedFile>, HelperError> {
+    let mut parts = Vec::with_capacity(split.plan.part_count());
+    for index in 0..split.plan.part_count() {
+        check_cancel(cancel)?;
+        let relative = split.part_path(index);
+        let path = destination(root, &relative)?;
+        ensure_parent(&path, root)?;
+        let mut output = create_new(&path).map_err(|error| {
+            HelperError::Operation(format!("could not create {relative}: {error}"))
+        })?;
+        let mut sha256 = Sha256::new();
+        let mut md5 = options.md5.then(Md5::new);
+        let mut source = IsoFileReader {
+            file: iso,
+            entry: &split.entry,
+        };
+        split
+            .plan
+            .write_part(index, &mut source, buffer, &mut |chunk| {
+                if cancel.is_requested() {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                }
+                output.write_all(chunk)?;
+                sha256.update(chunk);
+                if let Some(md5) = &mut md5 {
+                    md5.update(chunk);
+                }
+                progress(chunk.len() as u64);
+                Ok(())
+            })
+            .map_err(|error| {
+                if cancel.is_requested() {
+                    HelperError::Cancelled
+                } else {
+                    HelperError::Operation(format!("could not write {relative}: {error}"))
+                }
+            })?;
+        output.sync_all()?;
+        parts.push(CopiedFile {
+            path,
+            size: split.plan.part_size(index),
+            sha256: sha256.finalize().into(),
+            md5: md5.map(|md5| md5.finalize().into()),
+            from_image: true,
+            list_as: Some(relative),
+        });
+    }
+    Ok(parts)
 }
 
 fn copy_entry(
@@ -600,6 +835,42 @@ fn hand_over_listing(copies: &mut [CopiedFile], backup: &Path, backup_listed_as:
     copies.swap(at, last);
 }
 
+/// Upstream's `SetAutorun`: add `autorun.inf` with the full `label` and the
+/// icon it names to the root of the mounted volume, unless the volume already
+/// has an `autorun.inf` (an image's own stays, in any case of letters). The
+/// files are verified with the others. Returns whether anything was added.
+pub(crate) fn add_autorun_files(
+    root: &Path,
+    label: &str,
+    copies: &mut Vec<CopiedFile>,
+    log: &mut dyn FnMut(String),
+) -> Result<bool, HelperError> {
+    let exists = |name: &str| -> io::Result<bool> {
+        for entry in std::fs::read_dir(root)? {
+            if entry?
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(name)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    if exists(autorun::INF)? {
+        log(format!("{} already exists - keeping it", autorun::INF));
+        return Ok(false);
+    }
+    add_file(root, autorun::INF, &autorun::inf(label), copies)?;
+    if exists(autorun::ICON)? {
+        log(format!("{} already exists - keeping it", autorun::ICON));
+    } else {
+        add_file(root, autorun::ICON, &autorun::icon(), copies)?;
+    }
+    log(format!("Created {} and {}", autorun::INF, autorun::ICON));
+    Ok(true)
+}
+
 /// The copied file at `relative`, matched without regard to case as the
 /// image's own file systems do.
 fn find_copy<'a>(
@@ -686,6 +957,93 @@ pub(crate) fn apply_customization(
     Ok(())
 }
 
+/// Upstream's 'Windows CA 2023' step of `ApplyWindowsCustomization`: write
+/// each 2023-signed file over its counterpart, or beside the existing
+/// fonts, keeping the verification records current. Like upstream, a file
+/// that cannot be written is a warning, and files that could not be
+/// extracted leave the media as copied.
+pub(crate) fn apply_ca2023_bootloaders(
+    root: &Path,
+    bootloaders: &ca2023::Bootloaders,
+    copies: &mut Vec<CopiedFile>,
+    log: &mut dyn FnMut(String),
+) -> Result<(), HelperError> {
+    for note in &bootloaders.notes {
+        log(note.clone());
+    }
+    let files = match &bootloaders.files {
+        Ok(files) => files,
+        Err(reason) => {
+            log(ca2023::IGNORED_LOG.into());
+            log(format!("  {reason}"));
+            return Ok(());
+        }
+    };
+    let mut replaced = 0;
+    for file in files {
+        let result = match &file.contents {
+            Ok(bytes) => replace_file(root, &file.destination, bytes, copies),
+            Err(reason) => Err(reason.clone()),
+        };
+        match result {
+            Ok(()) => replaced += 1,
+            Err(reason) => log(file.warning(&reason)),
+        }
+    }
+    if replaced != 0 {
+        for line in ca2023::replaced_log(replaced) {
+            log(line);
+        }
+    }
+    Ok(())
+}
+
+/// Put `bytes` at `relative`, as upstream's `CopyFile` does: over a copied
+/// file, or as a new file in a folder that exists. A replacement is written
+/// beside the original and renamed over it, so a failed write leaves the
+/// original intact.
+fn replace_file(
+    root: &Path,
+    relative: &str,
+    bytes: &[u8],
+    copies: &mut Vec<CopiedFile>,
+) -> Result<(), String> {
+    // Created at its final length like every file on the media; upstream's
+    // own comment here wonders whether CopyFile fragments the file for the AMI
+    // NTFS driver, and this does not.
+    let write_new = |path: &Path| -> io::Result<()> {
+        let (mut output, _) = create_preallocated(path, bytes.len() as u64)?;
+        output.write_all(bytes)?;
+        output.sync_all()
+    };
+    if let Some(copy) = find_copy(root, relative, copies) {
+        let mut name = copy
+            .path
+            .file_name()
+            .ok_or("the file has no name")?
+            .to_os_string();
+        name.push(".rufust-new");
+        let staged = copy.path.with_file_name(name);
+        if let Err(error) = write_new(&staged).and_then(|()| std::fs::rename(&staged, &copy.path)) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(error.to_string());
+        }
+        // The final bytes, under the same name in md5sum.txt (Rufus 4.16: the
+        // CA 2023 files must be what runtime validation checks).
+        copy.rewrite(bytes);
+        return Ok(());
+    }
+    let path = destination(root, relative).map_err(|error| error.to_string())?;
+    if !path.parent().is_some_and(Path::is_dir) {
+        return Err("its folder does not exist on the media".into());
+    }
+    write_new(&path).map_err(|error| error.to_string())?;
+    // A new file (the fonts beside the existing ones) is not in the image's
+    // list, so it is not in md5sum.txt either.
+    copies.push(CopiedFile::of(path, bytes));
+    Ok(())
+}
+
 fn install_setup_wrapper(
     root: &Path,
     copies: &mut Vec<CopiedFile>,
@@ -731,6 +1089,26 @@ pub(crate) fn patch_mbr(sector: &mut [u8]) -> Result<(), HelperError> {
     sector[0x1fe] = 0x55;
     sector[0x1ff] = 0xaa;
     Ok(())
+}
+
+/// Install the MBR boot code `WriteMBR` falls back to for Windows media
+/// (`windows_mbr:`): upstream's Rufus MBR, which `use_rufus_mbr` makes the
+/// default, or the Windows 7 MBR when the user disabled the Rufus MBR
+/// (`SETTING_DISABLE_RUFUS_MBR`). `needs_masquerading` is for WinPE 1.x media
+/// and is never true for the Windows installers built here, so the Rufus MBR
+/// goes in with BIOS ID `0x80`. Returns the name for the log.
+pub(crate) fn install_mbr(
+    sector: &mut [u8],
+    bios_options: &BiosBootOptions,
+) -> Result<&'static str, HelperError> {
+    if bios_options.disable_rufus_mbr {
+        patch_mbr(sector)?;
+        Ok("Windows 7 MBR")
+    } else {
+        bios::install_rufus_mbr(sector, false)
+            .map_err(|error| HelperError::Operation(error.to_string()))?;
+        Ok("Rufus MBR")
+    }
 }
 
 fn put(area: &mut [u8], at: usize, bytes: &[u8]) {
@@ -806,7 +1184,7 @@ pub(crate) fn patch_boot_record(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rufust_image::isofs::fixture::{self, Node};
 
@@ -880,23 +1258,204 @@ mod tests {
         assert!(requirements(FileSystem::Ext4, PartitionScheme::Gpt, BootMode::Uefi).is_err());
     }
 
+    fn listed(dir: &TempDir, root: Vec<Node>) -> (File, IsoListing) {
+        let image_path = dir.0.join("windows.iso");
+        std::fs::write(&image_path, fixture::udf(root)).expect("write fixture");
+        let mut iso = File::open(&image_path).expect("open fixture");
+        let listing = isofs::list(&mut iso).expect("list").expect("UDF listing");
+        (iso, listing)
+    }
+
     #[test]
-    fn fat32_rejects_files_over_four_gib_before_writing() {
-        let listing = IsoListing {
-            entries: vec![IsoEntry {
-                path: "sources/install.wim".into(),
-                size: FAT32_MAX_FILE + 1,
-                is_dir: false,
-                extents: Vec::new(),
-            }],
-            udf: true,
-        };
-        let error = check_fits(&listing, FileSystem::Fat32, 64 * GIB)
-            .expect_err("FAT32 cannot hold the file")
+    fn fat32_rejects_files_over_four_gib_it_cannot_split_before_writing() {
+        let dir = TempDir::new("oversize");
+        let too_big = SplitLimits::FAT32.max_file + 1;
+        // Large fixture files are zeros, which is not a WIM.
+        let (mut iso, listing) = listed(
+            &dir,
+            vec![Node::Dir(
+                "sources",
+                vec![Node::File("install.wim", too_big)],
+            )],
+        );
+        let error = plan_copy(&mut iso, &listing, FileSystem::Fat32, 64 * GIB)
+            .err()
+            .expect("FAT32 cannot hold the file")
             .to_string();
-        assert!(error.contains("choose NTFS"), "{error}");
-        check_fits(&listing, FileSystem::Ntfs, 64 * GIB).expect("NTFS holds it");
-        assert!(check_fits(&listing, FileSystem::Ntfs, 4 * GIB).is_err());
+        assert!(
+            error.contains("cannot be split") && error.contains("Choose NTFS"),
+            "{error}"
+        );
+        let plan = plan_copy(&mut iso, &listing, FileSystem::Ntfs, 64 * GIB).expect("NTFS");
+        assert!(plan.split.is_none());
+        assert_eq!(plan.total_bytes, too_big);
+        assert!(plan_copy(&mut iso, &listing, FileSystem::Ntfs, 4 * GIB).is_err());
+
+        let (mut iso, listing) = listed(&dir, vec![Node::File("data.bin", too_big)]);
+        let error = plan_copy(&mut iso, &listing, FileSystem::Fat32, 64 * GIB)
+            .err()
+            .expect("only install.wim is split")
+            .to_string();
+        assert!(error.contains("data.bin"), "{error}");
+    }
+
+    /// A synthetic `install.wim` of about 60 KB with two images.
+    pub(crate) fn split_fixture_wim() -> rufust_image::wim_split::fixture::Wim {
+        use rufust_image::wim_split::fixture::{resource_bytes, wim, Resource};
+        wim(
+            vec![resource_bytes(90, 4000), resource_bytes(91, 3000)],
+            (0..20)
+                .map(|n| Resource {
+                    bytes: resource_bytes(n, 1500 + n * 200),
+                    compressed: n % 2 == 0,
+                })
+                .collect(),
+            r#"<WIM><IMAGE INDEX="1"><NAME>Windows 11 Pro</NAME></IMAGE><IMAGE INDEX="2"><NAME>Windows 11 Home</NAME></IMAGE></WIM>"#,
+            true,
+            2,
+        )
+    }
+
+    pub(crate) const SMALL_SPLIT: SplitLimits = SplitLimits {
+        part_size: 16 * 1024,
+        max_file: 16 * 1024,
+    };
+
+    /// Every part parses as a WIM of the same set, and their resources are
+    /// the original's, byte for byte.
+    pub(crate) fn assert_parts_rebuild(
+        parts: &[Vec<u8>],
+        original: &rufust_image::wim_split::fixture::Wim,
+    ) {
+        use rufust_image::wim_split::{read_blob_table, read_header, HDR_FLAG_SPANNED};
+        let mut guid = None;
+        let mut resources = Vec::new();
+        let mut metadata = Vec::new();
+        for (index, part) in parts.iter().enumerate() {
+            let mut reader = part.clone();
+            let header = read_header(&mut reader).expect("part header");
+            assert_eq!(header.part_number as usize, index + 1);
+            assert_eq!(header.total_parts as usize, parts.len());
+            assert_ne!(header.flags & HDR_FLAG_SPANNED, 0);
+            assert_eq!(*guid.get_or_insert(header.guid), header.guid);
+            assert!(rufust_image::wim_split::fixture::integrity_matches(part));
+            for blob in read_blob_table(&mut reader, &header, part.len() as u64).expect("table") {
+                let at = blob.res.offset as usize;
+                let stored = part[at..at + blob.res.size_in_wim as usize].to_vec();
+                if blob.is_metadata() {
+                    metadata.push(stored);
+                } else {
+                    resources.push((blob.hash, stored));
+                }
+            }
+        }
+        assert_eq!(metadata, original.metadata);
+        assert_eq!(resources, original.resources);
+    }
+
+    #[test]
+    fn fat32_media_gets_install_wim_as_verified_parts() {
+        let dir = TempDir::new("split");
+        let wim = split_fixture_wim();
+        let (mut iso, listing) = listed(
+            &dir,
+            vec![
+                Node::File("bootmgr", 1000),
+                Node::Dir(
+                    "sources",
+                    vec![
+                        Node::File("boot.wim", 5000),
+                        Node::Bytes("install.wim", wim.bytes.clone()),
+                    ],
+                ),
+            ],
+        );
+        TEST_SPLIT_LIMITS.with(|limits| limits.set(Some(SMALL_SPLIT)));
+        let plan = plan_copy(&mut iso, &listing, FileSystem::Fat32, 64 * GIB).expect("plan");
+        TEST_SPLIT_LIMITS.with(|limits| limits.set(None));
+        let split = plan.split.as_ref().expect("install.wim is split");
+        let parts = split.plan.part_count();
+        assert!(parts >= 4, "{parts} parts");
+        assert_eq!(
+            plan.total_bytes,
+            listing.total_file_bytes() - wim.bytes.len() as u64 + split.plan.total_bytes()
+        );
+        // NTFS and exFAT take install.wim whole.
+        TEST_SPLIT_LIMITS.with(|limits| limits.set(Some(SMALL_SPLIT)));
+        assert!(plan_copy(&mut iso, &listing, FileSystem::Ntfs, 64 * GIB)
+            .expect("NTFS")
+            .split
+            .is_none());
+        TEST_SPLIT_LIMITS.with(|limits| limits.set(None));
+
+        let root = dir.0.join("volume");
+        std::fs::create_dir(&root).expect("volume root");
+        let cancel = CancellationToken::new();
+        let mut last = 0;
+        let mut details = Vec::new();
+        let copies = copy_listing(
+            &mut iso,
+            &listing,
+            &plan,
+            &root,
+            &cancel,
+            &mut |done, detail| {
+                last = done;
+                if details.last().map(String::as_str) != Some(detail) {
+                    details.push(detail.to_owned());
+                }
+            },
+        )
+        .expect("copy");
+        assert_eq!(last, plan.total_bytes);
+        assert!(
+            details.contains(&"Splitting sources/install.wim".to_owned()),
+            "{details:?}"
+        );
+        assert_eq!(copies.len(), 2 + parts);
+        assert!(!root.join("sources/install.wim").exists());
+        let written: Vec<Vec<u8>> = (0..parts)
+            .map(|index| {
+                let name = if index == 0 {
+                    "install.swm".to_owned()
+                } else {
+                    format!("install{}.swm", index + 1)
+                };
+                let bytes = std::fs::read(root.join("sources").join(name)).expect("part");
+                assert!(bytes.len() as u64 <= SMALL_SPLIT.max_file);
+                bytes
+            })
+            .collect();
+        assert_parts_rebuild(&written, &wim);
+        verify_copies(&copies, &root, &root, &cancel, &mut |_| {}).expect("verify");
+
+        let mut corrupt = std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.join("sources/install2.swm"))
+            .expect("open part");
+        corrupt.write_all(b"MSWIX").expect("corrupt part");
+        let error = verify_copies(&copies, &root, &root, &cancel, &mut |_| {})
+            .expect_err("a corrupt part must be detected")
+            .to_string();
+        assert!(error.contains("install2.swm"), "{error}");
+
+        // Cancelling while a part is written stops the split.
+        let cancelled_root = dir.0.join("cancelled");
+        std::fs::create_dir(&cancelled_root).expect("second root");
+        let result = copy_listing(
+            &mut iso,
+            &listing,
+            &plan,
+            &cancelled_root,
+            &cancel,
+            &mut |_, detail| {
+                if detail.starts_with("Splitting") {
+                    cancel.request();
+                }
+            },
+        );
+        assert!(matches!(result, Err(HelperError::Cancelled)));
+        assert!(!cancelled_root.join("sources/install2.swm").exists());
     }
 
     #[test]
@@ -920,14 +1479,23 @@ mod tests {
         .expect("write fixture");
         let mut iso = File::open(&image_path).expect("open fixture");
         let listing = isofs::list(&mut iso).expect("list").expect("UDF listing");
+        let whole = CopyPlan {
+            split: None,
+            total_bytes: listing.total_file_bytes(),
+        };
         let root = dir.0.join("volume");
         std::fs::create_dir(&root).expect("volume root");
 
         let cancel = CancellationToken::new();
         let mut last = 0;
-        let copies = copy_listing(&mut iso, &listing, &root, &cancel, &mut |done, _| {
-            last = done
-        })
+        let copies = copy_listing(
+            &mut iso,
+            &listing,
+            &whole,
+            &root,
+            &cancel,
+            &mut |done, _| last = done,
+        )
         .expect("copy");
         assert_eq!(last, listing.total_file_bytes());
         assert_eq!(copies.len(), 3);
@@ -956,7 +1524,7 @@ mod tests {
         assert!(error.contains("boot.wim"), "{error}");
 
         // A second copy never overwrites existing files.
-        assert!(copy_listing(&mut iso, &listing, &root, &cancel, &mut |_, _| {}).is_err());
+        assert!(copy_listing(&mut iso, &listing, &whole, &root, &cancel, &mut |_, _| {}).is_err());
     }
 
     #[test]
@@ -1006,12 +1574,17 @@ mod tests {
         let mut iso = File::open(&image_path).expect("open fixture");
         let listing = isofs::list(&mut iso).expect("list").expect("UDF listing");
         let cancel = CancellationToken::new();
+        let whole = CopyPlan {
+            split: None,
+            total_bytes: listing.total_file_bytes(),
+        };
 
         let plain = dir.0.join("plain");
         std::fs::create_dir(&plain).expect("root");
         let (copies, report) = copy_listing_with(
             &mut iso,
             &listing,
+            &whole,
             &plain,
             &cancel,
             CopyOptions::default(),
@@ -1026,6 +1599,7 @@ mod tests {
         let (copies, _) = copy_listing_with(
             &mut iso,
             &listing,
+            &whole,
             &hashed,
             &cancel,
             CopyOptions { md5: true },
@@ -1110,11 +1684,15 @@ mod tests {
         .expect("write fixture");
         let mut iso = File::open(&image_path).expect("open fixture");
         let listing = isofs::list(&mut iso).expect("list").expect("UDF listing");
+        let whole = CopyPlan {
+            split: None,
+            total_bytes: listing.total_file_bytes(),
+        };
         let root = dir.0.join("volume");
         std::fs::create_dir(&root).expect("volume root");
         let cancel = CancellationToken::new();
         let mut copies =
-            copy_listing(&mut iso, &listing, &root, &cancel, &mut |_, _| {}).expect("copy");
+            copy_listing(&mut iso, &listing, &whole, &root, &cancel, &mut |_, _| {}).expect("copy");
 
         let options = rufust_helper_protocol::WindowsCustomization {
             bypass_requirements: true,
@@ -1162,6 +1740,154 @@ mod tests {
             copied_bytes(&copies),
             listing.total_file_bytes() + SETUP_WRAPPER_X64.len() as u64 + answer.xml.len() as u64
         );
+    }
+
+    /// Copy a Windows-like image whose `boot.wim` is a wimlib-built fixture.
+    fn ca2023_media(dir: &TempDir, fonts: bool) -> (PathBuf, File, IsoListing, Vec<CopiedFile>) {
+        use rufust_image::wim_read::fixture as wim;
+        let microsoft = if fonts {
+            vec![Node::Dir(
+                "boot",
+                vec![Node::Dir("fonts", vec![Node::File("wgl4_boot.ttf", 500)])],
+            )]
+        } else {
+            vec![Node::Dir("boot", vec![])]
+        };
+        let image_path = dir.0.join("windows.iso");
+        std::fs::write(
+            &image_path,
+            fixture::udf(vec![
+                Node::File("bootmgr.efi", 2000),
+                Node::Dir(
+                    "efi",
+                    vec![
+                        Node::Dir("boot", vec![Node::File("bootx64.efi", 3000)]),
+                        Node::Dir("microsoft", microsoft),
+                    ],
+                ),
+                Node::Dir(
+                    "sources",
+                    vec![Node::Bytes("boot.wim", wim::BOOT_LZX.to_vec())],
+                ),
+            ]),
+        )
+        .expect("write fixture");
+        let mut iso = File::open(&image_path).expect("open fixture");
+        let listing = isofs::list(&mut iso).expect("list").expect("UDF listing");
+        let root = dir.0.join("volume");
+        std::fs::create_dir(&root).expect("volume root");
+        let cancel = CancellationToken::new();
+        let whole = CopyPlan {
+            split: None,
+            total_bytes: listing.total_file_bytes(),
+        };
+        let copies =
+            copy_listing(&mut iso, &listing, &whole, &root, &cancel, &mut |_, _| {}).expect("copy");
+        (root, iso, listing, copies)
+    }
+
+    fn setup_file(path: &str) -> Vec<u8> {
+        rufust_image::wim_read::fixture::setup_files(true)
+            .into_iter()
+            .find(|(name, _)| *name == path)
+            .expect("fixture file")
+            .1
+    }
+
+    #[test]
+    fn ca2023_bootloaders_replace_the_boot_files_and_stay_verifiable() {
+        let dir = TempDir::new("ca2023");
+        let (root, mut iso, listing, mut copies) = ca2023_media(&dir, true);
+        let bootloaders = ca2023::extract(&mut iso, &listing).expect("boot.wim");
+        let mut log = Vec::new();
+        apply_ca2023_bootloaders(&root, &bootloaders, &mut copies, &mut |line| log.push(line))
+            .expect("apply");
+
+        let read = |path: &str| std::fs::read(root.join(path)).expect(path);
+        assert_eq!(
+            read("efi/boot/bootx64.efi"),
+            setup_file("Windows/Boot/EFI_EX/bootmgfw_EX.efi")
+        );
+        assert_eq!(
+            read("bootmgr.efi"),
+            setup_file("Windows/Boot/EFI_EX/bootmgr_EX.efi")
+        );
+        assert_eq!(
+            read("efi/microsoft/boot/fonts/wgl4_boot.ttf"),
+            setup_file("Windows/Boot/Fonts_EX/wgl4_boot_EX.ttf")
+        );
+        assert_eq!(
+            read("efi/microsoft/boot/fonts/segmono_boot.ttf"),
+            setup_file("Windows/Boot/Fonts_EX/segmono_boot_EX.ttf")
+        );
+        assert_eq!(
+            log[0],
+            "Replaced 4 EFI bootloader files with 'Windows UEFI CA 2023' compatible versions."
+        );
+        assert!(log[3].contains("Mosby"));
+
+        // The records follow the new contents, so read-back verification
+        // covers the replaced files, and no staging file is left behind.
+        let cancel = CancellationToken::new();
+        verify_copies(&copies, &root, &root, &cancel, &mut |_| {}).expect("verify");
+        let new_bytes: u64 = [
+            "Windows/Boot/EFI_EX/bootmgfw_EX.efi",
+            "Windows/Boot/EFI_EX/bootmgr_EX.efi",
+            "Windows/Boot/Fonts_EX/wgl4_boot_EX.ttf",
+            "Windows/Boot/Fonts_EX/segmono_boot_EX.ttf",
+        ]
+        .iter()
+        .map(|path| setup_file(path).len() as u64)
+        .sum();
+        assert_eq!(
+            copied_bytes(&copies),
+            listing.total_file_bytes() - 3000 - 2000 - 500 + new_bytes
+        );
+        let staged = std::fs::read_dir(root.join("efi/boot"))
+            .expect("efi/boot")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains("rufust"))
+            .count();
+        assert_eq!(staged, 0);
+    }
+
+    #[test]
+    fn ca2023_fonts_need_their_folder_and_failed_extraction_ignores_the_option() {
+        let dir = TempDir::new("ca2023-nofonts");
+        let (root, mut iso, listing, mut copies) = ca2023_media(&dir, false);
+        let bootloaders = ca2023::extract(&mut iso, &listing).expect("boot.wim");
+        let mut log = Vec::new();
+        apply_ca2023_bootloaders(&root, &bootloaders, &mut copies, &mut |line| log.push(line))
+            .expect("apply");
+        assert!(
+            log[0]
+                .starts_with("WARNING: Could not copy 'efi/microsoft/boot/fonts/segmono_boot.ttf'"),
+            "{log:?}"
+        );
+        assert!(log[1].starts_with("WARNING: Could not copy"), "{log:?}");
+        assert!(
+            log[2].starts_with("Replaced 2 EFI bootloader files"),
+            "{log:?}"
+        );
+        assert!(!root.join("efi/microsoft/boot/fonts").exists());
+
+        let original = std::fs::read(root.join("bootmgr.efi")).expect("bootmgr.efi");
+        let ignored = ca2023::Bootloaders {
+            image_index: 1,
+            notes: vec!["WARNING: This image appears to be an UNOFFICIAL Windows ISO!".into()],
+            files: Err("boot.wim image 1 has no Windows/Boot/EFI_EX".into()),
+        };
+        let mut log = Vec::new();
+        apply_ca2023_bootloaders(&root, &ignored, &mut copies, &mut |line| log.push(line))
+            .expect("apply");
+        assert_eq!(log[1], ca2023::IGNORED_LOG);
+        assert!(log[2].contains("EFI_EX"));
+        assert_eq!(
+            std::fs::read(root.join("bootmgr.efi")).expect("bootmgr.efi"),
+            original
+        );
+        let cancel = CancellationToken::new();
+        verify_copies(&copies, &root, &root, &cancel, &mut |_| {}).expect("verify");
     }
 
     #[test]
@@ -1300,5 +2026,256 @@ mod tests {
         let mut blank = vec![0u8; BOOT_AREA_BYTES];
         assert!(patch_boot_record(&mut blank, FileSystem::Ntfs, 2048).is_err());
         assert!(patch_boot_record(&mut blank, FileSystem::Fat32, 2048).is_err());
+    }
+
+    #[test]
+    fn the_bundled_rufus_mbr_is_the_upstream_array() {
+        // SHA-256 of `mbr_rufus_0x0` from upstream Rufus 4.16 `mbr_rufus.h`.
+        assert_eq!(
+            crate::hex_lower(&Sha256::digest(bios::MBR_RUFUS)),
+            "4fca7dcfac9f90390d00ab42c2e814952fbce41c83aa87c5c696e663efd60259"
+        );
+    }
+
+    fn mbr_sector() -> [u8; 512] {
+        let mut sector = [0u8; 512];
+        sector[0x1b8..0x1bc].copy_from_slice(&[9, 8, 7, 6]);
+        sector[0x1be] = 0x80;
+        sector[0x1c2] = 0x07;
+        sector[0x1c6..0x1ca].copy_from_slice(&126u32.to_le_bytes());
+        sector[0x1ca..0x1ce].copy_from_slice(&200_000u32.to_le_bytes());
+        sector[0x1fe] = 0x55;
+        sector[0x1ff] = 0xaa;
+        sector
+    }
+
+    #[test]
+    fn the_rufus_mbr_is_the_default_and_the_windows_7_mbr_its_opt_out() {
+        // `use_rufus_mbr = TRUE`: no setting means the Rufus MBR.
+        let mut sector = mbr_sector();
+        let table = sector[0x1b8..0x1fe].to_vec();
+        assert_eq!(
+            install_mbr(&mut sector, &BiosBootOptions::default()).expect("Rufus MBR"),
+            "Rufus MBR"
+        );
+        assert_eq!(&sector[..bios::BOOT_CODE_LEN], bios::MBR_RUFUS);
+        // The first partition is marked for BIOS drive 0x80, not masqueraded.
+        assert_eq!(sector[0x1be], 0x80);
+        assert_eq!(&sector[0x1bf..0x1fe], &table[7..], "partition data kept");
+        assert_eq!(&sector[0x1b8..0x1bc], &[9, 8, 7, 6], "disk signature kept");
+        assert_eq!(bios::rufus_mbr_id(&sector), Some(0x80));
+
+        // `DisableRufusMBR`: the Windows 7 MBR, with the table untouched.
+        let options = BiosBootOptions {
+            old_bios_fixes: false,
+            disable_rufus_mbr: true,
+        };
+        let mut sector = mbr_sector();
+        assert_eq!(
+            install_mbr(&mut sector, &options).expect("Windows 7 MBR"),
+            "Windows 7 MBR"
+        );
+        assert_eq!(&sector[..MBR_WIN7.len()], MBR_WIN7);
+        assert_eq!(&sector[0x1b8..0x1fe], &table[..]);
+        assert_eq!(bios::rufus_mbr_id(&sector), None);
+
+        // The old-BIOS fixes do not choose the MBR.
+        let fixes = BiosBootOptions {
+            old_bios_fixes: true,
+            disable_rufus_mbr: false,
+        };
+        let mut sector = mbr_sector();
+        assert_eq!(install_mbr(&mut sector, &fixes).expect("MBR"), "Rufus MBR");
+
+        // No partition for the Rufus MBR to boot is an error, not a blank MBR.
+        assert!(install_mbr(&mut [0u8; 512], &BiosBootOptions::default()).is_err());
+    }
+
+    #[test]
+    fn the_old_bios_layout_adds_the_extra_partition_to_the_mbr_entries() {
+        let geometry = Geometry::new(512, 63);
+        let disk = 100_000 * 63 * 512;
+        let compat = plan_old_bios_layout(disk, geometry, None, false).expect("layout");
+        assert_eq!(compat.data.offset, 126 * 512);
+        assert_eq!(compat.uefi_ntfs, None);
+        assert_eq!(compat.compat.expect("compat").size, 63 * 512);
+        let entries = mbr_entries(&compat, FileSystem::Ntfs, 512).expect("entries");
+        assert_eq!(entries.len(), 2);
+        assert_eq!((entries[0].flag, entries[0].kind), (0x80, 0x07));
+        assert_eq!(entries[0].first_sector, 126);
+        assert_eq!((entries[1].flag, entries[1].kind), (0, 0xea));
+        assert_eq!(entries[1].first_sector, 99_999 * 63);
+        assert_eq!(entries[1].sectors, 63);
+        assert_eq!(
+            u64::from(entries[0].first_sector + entries[0].sectors),
+            compat.compat.expect("compat").offset / 512,
+            "the data partition runs right up to the extra one"
+        );
+
+        let uefi = plan_old_bios_layout(disk, geometry, None, true).expect("layout");
+        let entries = mbr_entries(&uefi, FileSystem::Ntfs, 512).expect("entries");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[1].kind, 0xef,
+            "UEFI:NTFS replaces the compat partition"
+        );
+        assert!(uefi.compat.is_none());
+        let fat = mbr_entries(&compat, FileSystem::Fat32, 512).expect("entries");
+        assert_eq!(fat[0].kind, 0x0c);
+
+        // The layout without the fixes is untouched: one MiB in, nothing extra.
+        let plain = plan_layout(disk, 512, PartitionScheme::Mbr, false).expect("layout");
+        assert_eq!((plain.data.offset, plain.compat), (MIB, None));
+    }
+
+    #[test]
+    fn plans_use_the_old_bios_layout_only_when_asked() {
+        use crate::engine::{plan_iso_media, IsoMedia, IsoOptions, Reporter, WindowsMediaPlan};
+
+        fn windows(
+            media: Result<IsoMedia<'_>, HelperError>,
+        ) -> Result<Box<WindowsMediaPlan<'_>>, HelperError> {
+            media.map(|media| match media {
+                IsoMedia::Windows(plan) => plan,
+                IsoMedia::Linux(_) => panic!("a Windows image"),
+            })
+        }
+        use rufust_core::progress::JobId;
+        use rufust_helper_protocol::FormatSpec;
+
+        let dir = TempDir::new("old-bios");
+        let iso_path = dir.0.join("windows.iso");
+        std::fs::write(
+            &iso_path,
+            fixture::udf(vec![
+                Node::File("bootmgr", 4096),
+                Node::Dir(
+                    "efi",
+                    vec![Node::Dir("boot", vec![Node::File("bootx64.efi", 9000)])],
+                ),
+                Node::Dir(
+                    "sources",
+                    vec![
+                        Node::File("boot.wim", 70_000),
+                        Node::File("install.wim", 3_000_000),
+                    ],
+                ),
+            ]),
+        )
+        .expect("write ISO fixture");
+        let source = File::open(&iso_path).expect("open ISO");
+        let mut sink: crate::EventSink = Box::new(|_| {});
+        let mut report = Reporter {
+            job_id: JobId::new(1),
+            sink: &mut sink,
+            step: 0,
+            total: 9,
+        };
+        let mut format = FormatSpec {
+            scheme: PartitionScheme::Mbr,
+            boot_mode: BootMode::Dual,
+            filesystem: FileSystem::Fat32,
+            label: "WIN".into(),
+            cluster_size: None,
+            persistence_bytes: 0,
+            quick_format: true,
+            bios: BiosBootOptions::default(),
+            extended_label: None,
+        };
+        let geometry = Geometry::new(512, 63);
+        let disk = 4 * GIB / (63 * 512) * (63 * 512);
+        let plain = windows(plan_iso_media(
+            &source,
+            &iso_path,
+            &format,
+            IsoOptions {
+                customization: None,
+                validate: false,
+            },
+            disk,
+            geometry,
+            &mut report,
+        ))
+        .expect("plain plan");
+        assert_eq!(plain.layout.data.offset, MIB);
+        assert_eq!(plain.layout.compat, None);
+
+        format.bios.old_bios_fixes = true;
+        let fixed = windows(plan_iso_media(
+            &source,
+            &iso_path,
+            &format,
+            IsoOptions {
+                customization: None,
+                validate: false,
+            },
+            disk,
+            geometry,
+            &mut report,
+        ))
+        .expect("old-BIOS plan");
+        // Upstream aligns to the cluster size the file system defaults to (4 KB
+        // for FAT32 here), not to 512: two 4096-aligned tracks, 128 sectors.
+        assert_eq!(fixed.layout.data.offset, 65_536);
+        assert_eq!(fixed.layout.data.size % 4096, 0);
+        assert_eq!(fixed.layout.compat.expect("compat").offset, disk - 63 * 512);
+        assert_eq!(fixed.layout.uefi_ntfs, None, "FAT32 needs no UEFI:NTFS");
+
+        // A chosen cluster size is what it aligns to: 512 gives 126 sectors.
+        format.cluster_size = Some(512);
+        let small = windows(plan_iso_media(
+            &source,
+            &iso_path,
+            &format,
+            IsoOptions {
+                customization: None,
+                validate: false,
+            },
+            disk,
+            geometry,
+            &mut report,
+        ))
+        .expect("512-byte cluster plan");
+        assert_eq!(small.layout.data.offset, 126 * 512);
+        format.cluster_size = None;
+
+        // NTFS for BIOS or UEFI keeps UEFI:NTFS, and so drops the extra partition.
+        format.filesystem = FileSystem::Ntfs;
+        let ntfs = windows(plan_iso_media(
+            &source,
+            &iso_path,
+            &format,
+            IsoOptions {
+                customization: None,
+                validate: false,
+            },
+            disk,
+            geometry,
+            &mut report,
+        ))
+        .expect("NTFS plan");
+        assert!(ntfs.layout.uefi_ntfs.is_some());
+        assert_eq!(ntfs.layout.compat, None);
+        // NTFS needs the partition to start on a multiple of its 4096-byte
+        // clusters or Windows refuses to format it.
+        assert_eq!(ntfs.layout.data.offset, 65_536);
+        assert_eq!(ntfs.layout.data.offset % 4096, 0);
+        assert_eq!(ntfs.layout.data.size % 4096, 0);
+
+        // The options only make sense where a BIOS boots the disk.
+        format.boot_mode = BootMode::Uefi;
+        assert!(windows(plan_iso_media(
+            &source,
+            &iso_path,
+            &format,
+            IsoOptions {
+                customization: None,
+                validate: false,
+            },
+            disk,
+            geometry,
+            &mut report,
+        ))
+        .is_err());
     }
 }

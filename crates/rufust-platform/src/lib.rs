@@ -552,15 +552,13 @@ fn probe_linux_capabilities() -> CapabilityReport {
         },
     );
 
-    report.set(
+    // The FreeDOS files and boot records are built in (rufust-boot/assets);
+    // the FAT file system comes from dosfstools.
+    set_tool(
+        &mut report,
         Capability::FreeDos,
-        CapabilityState::Unavailable {
-            missing: vec![MissingRequirement {
-                id: "assets/freedos".into(),
-                explanation: "FreeDOS assets not packaged yet".into(),
-                remedy: Some("package redistributable FreeDOS files under assets/freedos".into()),
-            }],
-        },
+        &["/usr/sbin/mkfs.fat", "/sbin/mkfs.fat", "/usr/bin/mkfs.fat"],
+        "dosfstools",
     );
     set_tool(
         &mut report,

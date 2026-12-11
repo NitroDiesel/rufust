@@ -16,6 +16,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+rufust-boot = { path = "../rufust-boot" }
 rufust-core = { path = "../rufust-core", features = ["serde"] }
 rufust-helper-protocol = { path = "../rufust-helper-protocol" }
 rufust-platform = { path = "../rufust-platform" }

@@ -22,8 +22,10 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::{Duration, Instant};
 
+use rufust_boot::bios::{Geometry, EXTRA_PARTITION_TYPE};
 use rufust_core::plan::{
-    FileSystem, ImageSourceKind, PartitionScheme, VerificationLevel, WriteMode,
+    BadBlockPasses, BiosBootOptions, FileSystem, ImageSourceKind, PartitionScheme,
+    VerificationLevel, WriteMode,
 };
 use rufust_core::progress::{CancellationToken, ProgressStage};
 use rufust_helper_protocol::{
@@ -41,12 +43,15 @@ use windows_sys::Win32::Storage::FileSystem::SetVolumeLabelW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use crate::engine::{
-    self, boot_record_start, copy_windows_files, plan_windows_media, refuse_blocking_risks,
-    verify_windows_files, Meter, RawDisk, Reporter, BAD_BLOCK_CHUNK, MIB, VERIFY_CHUNK,
+    self, boot_record_start, copy_iso_files, plan_iso_media, refuse_blocking_risks,
+    verify_copied_files, IsoMedia, IsoOptions, Meter, RawDisk, Reporter, BAD_BLOCK_CHUNK, MIB,
+    VERIFY_CHUNK,
 };
-use crate::windows_media::{self as winmedia, Span};
+use crate::linux_media::{self, BootDisk, LinuxMediaPlan};
+use crate::windows_media::{self as winmedia, CopiedFile, Span};
 use crate::{check_cancel, emit, fat32, hex_lower, EventSink, ExecutionOptions, HelperError};
 use disk::{AlignedBuffer, Disk, PartitionSpec, VolumeLock, GPT_BASIC_DATA};
+use rufust_boot::dos_locale::DosLocale;
 
 pub use pipe::serve_pipe;
 
@@ -119,12 +124,16 @@ pub fn validate_request(request: &HelperRequest) -> Result<(), HelperError> {
                     }
                 },
                 WriteMode::IsoFileCopy => {
-                    if source.kind != ImageSourceKind::Iso {
+                    if !matches!(
+                        source.kind,
+                        ImageSourceKind::Iso | ImageSourceKind::IsoHybrid
+                    ) {
                         return Err(HelperError::Operation(
                             "file-copy media needs an ISO image".into(),
                         ));
                     }
-                    winmedia::requirements(format.filesystem, format.scheme, format.boot_mode)?;
+                    // Windows media also refuses exFAT for BIOS once the image is listed.
+                    linux_media::requirements(format.filesystem, format.scheme, format.boot_mode)?;
                     format::provider_name(format.filesystem)?;
                 }
                 _ => {
@@ -345,6 +354,7 @@ pub fn execute(
             )?;
         }
         HelperOperation::WriteMedia {
+            source,
             format,
             verification,
             bad_blocks,
@@ -355,10 +365,11 @@ pub fn execute(
             let file = source_file
                 .as_ref()
                 .ok_or_else(|| HelperError::Operation("bound source missing".into()))?;
-            write_windows_media(
+            write_iso_media(
                 &target,
                 file,
                 MediaOptions {
+                    source_path: &source.path,
                     format,
                     verification: *verification,
                     bad_blocks: *bad_blocks,
@@ -370,8 +381,25 @@ pub fn execute(
                 &mut report,
             )?;
         }
-        HelperOperation::FormatMedia { format, bad_blocks } => {
+        HelperOperation::FormatMedia {
+            format,
+            bad_blocks,
+            freedos: None,
+        } => {
             format_media(&target, format, *bad_blocks, &mut report)?;
+        }
+        HelperOperation::FormatMedia {
+            format,
+            bad_blocks,
+            freedos: Some(options),
+        } => {
+            write_freedos_media(
+                &target,
+                format,
+                *bad_blocks,
+                &options.locale()?,
+                &mut report,
+            )?;
         }
         HelperOperation::CaptureImage { .. } => {
             return Err(HelperError::Operation(
@@ -393,6 +421,55 @@ pub fn execute(
     Ok(result)
 }
 
+/// The new volumes whose drive letters were taken away while they were being
+/// formatted, so that Explorer does not offer to format them mid-operation.
+///
+/// A job that ends in an error must give them back, and must not leave a
+/// failed volume locked or dismounted for the next job.
+#[derive(Default)]
+struct HiddenVolumes {
+    entries: Vec<(Volume, Vec<PathBuf>)>,
+}
+
+impl HiddenVolumes {
+    /// Remove the volume's drive letters; returns the first one it had.
+    fn hide(&mut self, volume: &Volume) -> Option<PathBuf> {
+        let letter = disk::hide_volume(volume);
+        self.entries
+            .push((volume.clone(), volume.mount_points.clone()));
+        letter
+    }
+
+    /// End of the job. On success the volumes stay as the job left them; on
+    /// any error, cancellation included, each volume is released (its lock is
+    /// taken once, which also ends a half-finished format's claim on it), gets
+    /// the letter it had back, and the disk is asked to reread its layout.
+    fn finish(
+        &mut self,
+        disk: &Disk,
+        report: &mut Reporter<'_>,
+        outcome: Result<(), HelperError>,
+    ) -> Result<(), HelperError> {
+        let entries = std::mem::take(&mut self.entries);
+        if outcome.is_ok() {
+            return outcome;
+        }
+        for (volume, mounts) in entries {
+            if let Err(error) = disk::cycle_volume(&volume) {
+                report.log(format!(
+                    "The new volume {} is still in use after the failure: {error}",
+                    volume.name
+                ));
+            }
+            if let Some(first) = mounts.first() {
+                disk::show_volume(&volume, Some(first.clone()));
+            }
+        }
+        disk.rescan();
+        outcome
+    }
+}
+
 struct Target<'a> {
     identity: &'a DeviceIdentity,
     cancel: &'a CancellationToken,
@@ -401,6 +478,14 @@ struct Target<'a> {
 impl Target<'_> {
     fn sector(&self) -> u64 {
         u64::from(self.identity.logical_sector_size.max(512))
+    }
+
+    /// The driver's sector size and sectors per track, which the layout of
+    /// the old-BIOS fixes aligns to. A disk that reports no track length is
+    /// treated as 63 sectors per track, like a USB flash drive.
+    fn geometry(&self) -> Geometry {
+        let tracks = platform::sectors_per_track(&self.identity.sysfs_path).unwrap_or(0);
+        Geometry::new(self.identity.logical_sector_size, tracks)
     }
 
     /// Open the revalidated interface path, confirm the handle, then lock.
@@ -431,12 +516,12 @@ fn write_disk_image(
     file: &File,
     spec: &SourceSpec,
     verification: VerificationLevel,
-    bad_blocks: bool,
+    bad_blocks: Option<BadBlockPasses>,
     report: &mut Reporter<'_>,
 ) -> Result<(), HelperError> {
     let (locks, disk) = target.open(report)?;
-    if bad_blocks {
-        test_bad_blocks(&disk, target.cancel, report)?;
+    if let Some(passes) = bad_blocks {
+        test_bad_blocks(passes, &disk, target.cancel, report)?;
     }
     report.stage(ProgressStage::WritingImage, "Writing the image");
     let mut attached = None;
@@ -595,8 +680,10 @@ fn verify_disk(
     )
 }
 
-/// `badblocks -w`: write each pattern over the device, then read it back.
+/// Upstream's bad-block test: each pass writes a pattern over the device, then
+/// reads it back.
 fn test_bad_blocks(
+    passes: BadBlockPasses,
     disk: &Disk,
     cancel: &CancellationToken,
     report: &mut Reporter<'_>,
@@ -604,6 +691,7 @@ fn test_bad_blocks(
     let mut written = AlignedBuffer::new(BAD_BLOCK_CHUNK);
     let mut read = AlignedBuffer::new(BAD_BLOCK_CHUNK);
     engine::test_bad_blocks(
+        passes,
         disk.size,
         written.as_mut_slice(),
         read.as_mut_slice(),
@@ -772,12 +860,12 @@ fn volume_root(volume: &Volume, cancel: &CancellationToken) -> Result<PathBuf, H
 fn format_media(
     target: &Target<'_>,
     format: &FormatSpec,
-    bad_blocks: bool,
+    bad_blocks: Option<BadBlockPasses>,
     report: &mut Reporter<'_>,
 ) -> Result<(), HelperError> {
     let (locks, disk) = target.open(report)?;
-    if bad_blocks {
-        test_bad_blocks(&disk, target.cancel, report)?;
+    if let Some(passes) = bad_blocks {
+        test_bad_blocks(passes, &disk, target.cancel, report)?;
     }
     check_cancel(target.cancel)?;
     report.stage(ProgressStage::Partitioning, partition_label(format.scheme));
@@ -796,20 +884,128 @@ fn format_media(
     };
     disk::create_layout(&disk, format.scheme, &partitions)?;
     drop(locks);
-    let volume = disk::wait_for_volume(&disk, span.offset, target.cancel).map_err(|error| {
-        if format.scheme == PartitionScheme::SuperFloppy {
-            HelperError::Operation(
-                "Windows mounts super-floppy volumes only on removable media; choose MBR or GPT"
-                    .into(),
-            )
-        } else {
-            error
+    let mut hidden = HiddenVolumes::default();
+    let outcome = (|| -> Result<(), HelperError> {
+        let volume = disk::wait_for_volume(&disk, span.offset, target.cancel).map_err(|error| {
+            if format.scheme == PartitionScheme::SuperFloppy {
+                HelperError::Operation(
+                    "Windows mounts super-floppy volumes only on removable media; choose MBR or GPT"
+                        .into(),
+                )
+            } else {
+                error
+            }
+        })?;
+        let letter = hidden.hide(&volume);
+        format_filesystem(&disk, &volume, span, format, target, report)?;
+        if let Some(label) = &format.extended_label {
+            disk.confirm()?;
+            let root = volume_root(&volume, target.cancel)?;
+            engine::add_extended_label(&root, label, &mut Vec::new(), report);
+            disk::flush_volume(&volume)?;
         }
+        disk::show_volume(&volume, letter);
+        Ok(())
+    })();
+    hidden.finish(&disk, report, outcome)
+}
+
+/// FreeDOS media as upstream makes it: one active FAT16/FAT32 partition on
+/// MBR (with the old-BIOS fixes, two tracks in and followed by the 0xEA
+/// partition), the FreeDOS boot record and files written through the locked,
+/// dismounted volume, then the MBR `WriteMBR` falls back to: the Rufus MBR,
+/// or the Windows 7 MBR once the Rufus MBR is disabled.
+fn write_freedos_media(
+    target: &Target<'_>,
+    format: &FormatSpec,
+    bad_blocks: Option<BadBlockPasses>,
+    locale: &DosLocale,
+    report: &mut Reporter<'_>,
+) -> Result<(), HelperError> {
+    engine::require_dos_sectors(target.identity.logical_sector_size)?;
+    let (locks, disk) = target.open(report)?;
+    if let Some(passes) = bad_blocks {
+        test_bad_blocks(passes, &disk, target.cancel, report)?;
+    }
+    check_cancel(target.cancel)?;
+    report.stage(ProgressStage::Partitioning, "MBR");
+    let layout = engine::plan_freedos_layout(format, disk.size, target.geometry(), &mut |line| {
+        report.log(line)
     })?;
-    let letter = disk::hide_volume(&volume);
-    format_filesystem(&disk, &volume, span, format, target, report)?;
-    disk::show_volume(&volume, letter);
-    Ok(())
+    let span = layout.data;
+    let mut partitions = vec![partition(span, mbr_type(format.filesystem), "", 0, true)];
+    if let Some(extra) = layout.compat {
+        partitions.push(partition(
+            extra,
+            EXTRA_PARTITION_TYPE,
+            rufust_boot::bios::COMPAT_PARTITION_NAME,
+            0,
+            false,
+        ));
+    }
+    disk::create_layout(&disk, PartitionScheme::Mbr, &partitions)?;
+    drop(locks);
+    let mut hidden = HiddenVolumes::default();
+    let outcome = (|| -> Result<(), HelperError> {
+        let volume = disk::wait_for_volume(&disk, span.offset, target.cancel)?;
+        let letter = hidden.hide(&volume);
+        format_filesystem(&disk, &volume, span, format, target, report)?;
+        check_cancel(target.cancel)?;
+
+        report.stage(ProgressStage::InstallingBootloader, "Installing FreeDOS");
+        let start = boot_record_start(span.offset, target.sector())?;
+        let kind = {
+            // Locked and dismounted: Windows rereads the file system afterwards
+            // instead of trusting what it cached before the files were added.
+            let lock = VolumeLock::acquire(&volume)?;
+            disk.confirm()?;
+            let mut read_staging = AlignedBuffer::new(MIB as usize);
+            let mut write_staging = AlignedBuffer::new(MIB as usize);
+            let lock_ref = &lock;
+            let mut read = |offset: u64, buffer: &mut [u8]| -> io::Result<()> {
+                for (index, chunk) in buffer.chunks_mut(MIB as usize).enumerate() {
+                    let aligned = &mut read_staging.as_mut_slice()[..chunk.len()];
+                    lock_ref.read_at(offset + (index as u64) * MIB, aligned)?;
+                    chunk.copy_from_slice(aligned);
+                }
+                Ok(())
+            };
+            let mut write = |offset: u64, bytes: &[u8]| -> io::Result<()> {
+                disk.confirm().map_err(io::Error::other)?;
+                for (index, chunk) in bytes.chunks(MIB as usize).enumerate() {
+                    let aligned = &mut write_staging.as_mut_slice()[..chunk.len()];
+                    aligned.copy_from_slice(chunk);
+                    lock_ref.write_at(offset + (index as u64) * MIB, aligned)?;
+                }
+                Ok(())
+            };
+            let mut io = engine::VolumeAt {
+                size: span.size,
+                read: &mut read,
+                write: &mut write,
+            };
+            let kind =
+                engine::install_freedos(&mut io, start, locale, &mut |line| report.log(line))?;
+            // Flushing the dismounted volume handle fails with "device not
+            // ready"; the writes bypass the cache, so flush the disk instead.
+            disk.flush()?;
+            report.stage(ProgressStage::Verifying, "Reading FreeDOS back");
+            engine::verify_freedos(&mut io, locale)?;
+            kind
+        };
+
+        let mut first = AlignedBuffer::new(target.sector() as usize);
+        disk.read_at(0, first.as_mut_slice())?;
+        let mbr = engine::patch_freedos_mbr(first.as_mut_slice(), kind, &format.bios)?;
+        disk.confirm()?;
+        disk.write_at(0, first.as_slice())?;
+        disk.flush()?;
+        report.log(format!("Using the {mbr}"));
+        disk.rescan();
+        disk::show_volume(&volume, letter);
+        Ok(())
+    })();
+    hidden.finish(&disk, report, outcome)
 }
 
 fn partition_label(scheme: PartitionScheme) -> &'static str {
@@ -821,21 +1017,23 @@ fn partition_label(scheme: PartitionScheme) -> &'static str {
 }
 
 struct MediaOptions<'a> {
+    source_path: &'a Path,
     format: &'a FormatSpec,
     verification: VerificationLevel,
-    bad_blocks: bool,
+    bad_blocks: Option<BadBlockPasses>,
     /// Runtime UEFI media validation.
     uefi_validation: bool,
     customization: Option<&'a WindowsCustomization>,
 }
 
-fn write_windows_media(
+fn write_iso_media(
     target: &Target<'_>,
     source: &File,
     options: MediaOptions<'_>,
     report: &mut Reporter<'_>,
 ) -> Result<(), HelperError> {
     let MediaOptions {
+        source_path,
         format,
         verification,
         bad_blocks,
@@ -844,20 +1042,23 @@ fn write_windows_media(
     } = options;
     let cancel = target.cancel;
     // Everything that can be checked is checked before the first write.
-    let mut plan = plan_windows_media(
+    let mut plan = plan_iso_media(
         source,
+        source_path,
         format,
-        customization,
-        uefi_validation,
+        IsoOptions {
+            customization,
+            validate: uefi_validation,
+        },
         target.identity.size_bytes,
-        target.sector(),
+        target.geometry(),
         report,
     )?;
-    let (needs, layout) = (plan.needs, plan.layout);
+    let (needs, layout) = (plan.needs(), plan.layout());
 
     let (locks, disk) = target.open(report)?;
-    if bad_blocks {
-        test_bad_blocks(&disk, cancel, report)?;
+    if let Some(passes) = bad_blocks {
+        test_bad_blocks(passes, &disk, cancel, report)?;
     }
     check_cancel(cancel)?;
 
@@ -870,91 +1071,200 @@ fn write_windows_media(
         0,
         needs.bios_boot,
     )];
-    if let Some(span) = layout.uefi_ntfs {
-        // MBR: FAT12 until the files are in, then 0xEF.
-        partitions.push(partition(
-            span,
-            0x01,
-            winmedia::UEFI_NTFS_NAME,
-            winmedia::GPT_NO_DRIVE_LETTER,
-            false,
-        ));
+    for (span, extra) in layout.extras() {
+        partitions.push(match extra {
+            // MBR: FAT12 until the files are in, then 0xEF.
+            winmedia::ExtraPartition::UefiNtfs => partition(
+                span,
+                0x01,
+                winmedia::UEFI_NTFS_NAME,
+                winmedia::GPT_NO_DRIVE_LETTER,
+                false,
+            ),
+            // Upstream's "BIOS Compatibility" partition, type 0xEA. Windows
+            // does not mount a partition of that type.
+            winmedia::ExtraPartition::Compat => partition(
+                span,
+                EXTRA_PARTITION_TYPE,
+                rufust_boot::bios::COMPAT_PARTITION_NAME,
+                0,
+                false,
+            ),
+        });
     }
     disk::create_layout(&disk, format.scheme, &partitions)?;
     drop(locks);
-    let data = disk::wait_for_volume(&disk, layout.data.offset, cancel)?;
-    let letter = disk::hide_volume(&data);
-    let uefi = match layout.uefi_ntfs {
-        Some(span) => {
-            let volume = disk::wait_for_volume(&disk, span.offset, cancel)?;
-            disk::hide_volume(&volume);
-            Some(volume)
+    let mut hidden = HiddenVolumes::default();
+    let outcome = (|| -> Result<(), HelperError> {
+        let data = disk::wait_for_volume(&disk, layout.data.offset, cancel)?;
+        let letter = hidden.hide(&data);
+        let uefi = match layout.uefi_ntfs {
+            Some(span) => {
+                let volume = disk::wait_for_volume(&disk, span.offset, cancel)?;
+                disk::hide_volume(&volume);
+                Some(volume)
+            }
+            None => None,
+        };
+        check_cancel(cancel)?;
+
+        format_filesystem(&disk, &data, layout.data, format, target, report)?;
+        if let Some(volume) = &uefi {
+            disk.confirm()?;
+            format::format_volume(
+                &volume.name,
+                FileSystem::Fat,
+                winmedia::UEFI_NTFS_LABEL,
+                None,
+                true,
+                target.identity.removable,
+                cancel,
+                &mut |_| {},
+            )?;
+            let root = volume_root(volume, cancel)?;
+            winmedia::write_uefi_ntfs_files(&root)?;
+            disk::flush_volume(volume)?;
+            report.log("Installed the UEFI:NTFS boot partition.");
         }
-        None => None,
-    };
-    check_cancel(cancel)?;
+        check_cancel(cancel)?;
 
-    format_filesystem(&disk, &data, layout.data, format, target, report)?;
-    if let Some(volume) = &uefi {
-        disk.confirm()?;
-        format::format_volume(
-            &volume.name,
-            FileSystem::Fat,
-            winmedia::UEFI_NTFS_LABEL,
-            None,
-            true,
-            target.identity.removable,
-            cancel,
-            &mut |_| {},
-        )?;
-        let root = volume_root(volume, cancel)?;
-        winmedia::write_uefi_ntfs_files(&root)?;
-        disk::flush_volume(volume)?;
-        report.log("Installed the UEFI:NTFS boot partition.");
-    }
-    check_cancel(cancel)?;
-
-    report.stage(ProgressStage::ExtractingFiles, "Copying Windows files");
-    let root = volume_root(&data, cancel)?;
-    disk.confirm()?;
-    let copies = copy_windows_files(&mut plan, &root, cancel, report)?;
-    report.stage(ProgressStage::Syncing, "Flushing the copied files");
-    disk::flush_volume(&data)?;
-    check_cancel(cancel)?;
-
-    if needs.bios_boot {
-        report.stage(
-            ProgressStage::InstallingBootloader,
-            "Writing BIOS boot code",
-        );
-        install_bios_boot_code(&disk, &data, layout.data.offset, format.filesystem)?;
-        report.log("Installed the Windows 7 MBR and the partition boot record.");
-    }
-    if uefi.is_some() && !gpt {
-        disk::set_mbr_type(&disk, 1, 0xef)?;
-    }
-
-    if verification != VerificationLevel::None {
-        report.stage(ProgressStage::Verifying, "Reading the copied files back");
-        // A dismount drops the cache, so the files are read from the device.
-        disk::cycle_volume(&data)?;
+        report.stage(ProgressStage::ExtractingFiles, plan.copy_detail());
         let root = volume_root(&data, cancel)?;
-        verify_windows_files(&copies, &root, &root, cancel, report)?;
-    }
-    disk::show_volume(&data, letter);
-    Ok(())
+        disk.confirm()?;
+        let mut copies = copy_iso_files(&mut plan, &root, cancel, report)?;
+        if let Some(label) = &format.extended_label {
+            engine::add_extended_label(&root, label, &mut copies, report);
+        }
+        report.stage(ProgressStage::Syncing, "Flushing the copied files");
+        disk::flush_volume(&data)?;
+        check_cancel(cancel)?;
+
+        if needs.bios_boot {
+            report.stage(
+                ProgressStage::InstallingBootloader,
+                "Writing BIOS boot code",
+            );
+            match &plan {
+                IsoMedia::Windows(_) => {
+                    let mbr = install_bios_boot_code(
+                        &disk,
+                        &data,
+                        layout.data.offset,
+                        format.filesystem,
+                        &format.bios,
+                    )?;
+                    report.log(format!(
+                        "Installed the {mbr} and the partition boot record."
+                    ));
+                }
+                // Upstream `WriteMBR`: Syslinux and GRUB media get their own
+                // MBR, never the Rufus or Windows 7 one.
+                IsoMedia::Linux(linux) => {
+                    if let Some(ldlinux) =
+                        install_linux_bios(&disk, &data, linux, layout.data.offset, report)?
+                    {
+                        copies.push(CopiedFile::of(root.join("ldlinux.sys"), &ldlinux));
+                    }
+                }
+            }
+        }
+        if uefi.is_some() && !gpt {
+            disk::set_mbr_type(&disk, 1, 0xef)?;
+        }
+
+        if verification != VerificationLevel::None {
+            report.stage(ProgressStage::Verifying, "Reading the copied files back");
+            // A dismount drops the cache, so the files are read from the device.
+            disk::cycle_volume(&data)?;
+            let root = volume_root(&data, cancel)?;
+            verify_copied_files(&copies, &root, &root, cancel, report)?;
+        }
+        disk::show_volume(&data, letter);
+        Ok(())
+    })();
+    hidden.finish(&disk, report, outcome)
 }
 
+/// Syslinux or GRUB 2 for a Linux image. Sectors before the data partition
+/// (the MBR and GRUB's core.img) are written through the disk; the
+/// partition's own sectors (Syslinux's boot record and `ldlinux.sys`)
+/// through the locked, still-mounted volume, as the Windows boot records
+/// are. Returns the patched `ldlinux.sys` contents for verification.
+fn install_linux_bios(
+    disk: &Disk,
+    data: &Volume,
+    plan: &LinuxMediaPlan,
+    data_offset: u64,
+    report: &mut Reporter<'_>,
+) -> Result<Option<Vec<u8>>, HelperError> {
+    if disk.sector != 512 {
+        return Err(HelperError::Operation(
+            "BIOS boot loaders are installed on 512-byte-sector drives only".into(),
+        ));
+    }
+    let lock = VolumeLock::acquire_mounted(data)?;
+    let mut read = |offset: u64, buf: &mut [u8]| -> Result<(), HelperError> {
+        let mut staged = AlignedBuffer::new(buf.len());
+        if offset < data_offset {
+            if offset + buf.len() as u64 > data_offset {
+                return Err(HelperError::Operation(
+                    "boot code read crosses the partition".into(),
+                ));
+            }
+            disk.read_at(offset, staged.as_mut_slice())?;
+        } else {
+            lock.read_at(offset - data_offset, staged.as_mut_slice())?;
+        }
+        buf.copy_from_slice(staged.as_slice());
+        Ok(())
+    };
+    let mut write = |offset: u64, buf: &[u8]| -> Result<(), HelperError> {
+        let mut staged = AlignedBuffer::new(buf.len());
+        staged.as_mut_slice().copy_from_slice(buf);
+        disk.confirm()?;
+        if offset < data_offset {
+            if offset + buf.len() as u64 > data_offset {
+                return Err(HelperError::Operation(
+                    "boot code write crosses the partition".into(),
+                ));
+            }
+            disk.write_at(offset, staged.as_slice())
+        } else {
+            Ok(lock.write_at(offset - data_offset, staged.as_slice())?)
+        }
+    };
+    let mut lines = Vec::new();
+    let ldlinux = plan.install_bios(
+        &mut BootDisk {
+            read: &mut read,
+            write: &mut write,
+        },
+        data_offset,
+        &mut |line| lines.push(line),
+    )?;
+    lock.flush()?;
+    disk.flush()?;
+    drop(lock);
+    disk.rescan();
+    for line in lines {
+        report.log(line);
+    }
+    Ok(ldlinux)
+}
+
+/// Write the MBR (Windows 7 or Rufus) and the partition boot record, and
+/// return which MBR it was.
 fn install_bios_boot_code(
     disk: &Disk,
     data: &Volume,
     data_offset: u64,
     filesystem: FileSystem,
-) -> Result<(), HelperError> {
+    bios: &BiosBootOptions,
+) -> Result<&'static str, HelperError> {
     let sector = u64::from(disk.sector);
     let mut first = AlignedBuffer::new(sector as usize);
     disk.read_at(0, first.as_mut_slice())?;
-    winmedia::patch_mbr(&mut first.as_mut_slice()[..512])?;
+    let mbr = winmedia::install_mbr(first.as_mut_slice(), bios)?;
     disk.write_at(0, first.as_slice())?;
     disk.flush()?;
 
@@ -973,7 +1283,7 @@ fn install_bios_boot_code(
     lock.flush()?;
     drop(lock);
     disk.rescan();
-    Ok(())
+    Ok(mbr)
 }
 
 #[cfg(test)]

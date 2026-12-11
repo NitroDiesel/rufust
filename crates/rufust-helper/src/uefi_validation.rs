@@ -79,8 +79,10 @@ fn loader_path(arch: &str) -> String {
 /// What validation needs from the image, decided before anything is written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Plan {
-    /// The loaders to install: the architectures whose `efi/boot/boot<arch>.efi`
-    /// the image has.
+    /// The architectures whose `efi/boot/boot<arch>.efi` the image's own files
+    /// have. Which loaders get a validator is decided when the media is
+    /// finished, from the files that are on it (a Linux image may get its
+    /// loaders from its FAT boot image).
     pub(crate) archs: Vec<&'static str>,
     /// The image has its own root `md5sum.txt`, which is kept (with its
     /// bootloader lines renamed) instead of generating one.
@@ -91,15 +93,24 @@ pub(crate) struct Plan {
     order: HashMap<String, usize>,
 }
 
+/// A file the copy writes in pieces instead: the image path and the paths of
+/// its parts, in order (a FAT32 split `install.wim`).
+pub(crate) type Split = (String, Vec<String>);
+
 /// Check that the image can carry validation. Upstream's UI disables the
-/// option for an image with no UEFI loader; the engines refuse instead.
-pub(crate) fn plan(listing: &IsoListing) -> Result<Plan, HelperError> {
+/// option for an image with no UEFI loader (`IS_EFI_BOOTABLE`, which counts a
+/// FAT boot image: `efi_image`); the engines refuse instead.
+pub(crate) fn plan(
+    listing: &IsoListing,
+    split: Option<Split>,
+    efi_image: bool,
+) -> Result<Plan, HelperError> {
     let archs: Vec<&'static str> = LOADERS
         .iter()
         .map(|(arch, _)| *arch)
         .filter(|arch| listing.has_file(&loader_path(arch)))
         .collect();
-    if archs.is_empty() {
+    if archs.is_empty() && !efi_image {
         return Err(HelperError::Operation(
             "runtime UEFI media validation needs a UEFI boot loader (efi/boot/boot<arch>.efi) \
              in the image; it has none Rufust can validate"
@@ -117,7 +128,7 @@ pub(crate) fn plan(listing: &IsoListing) -> Result<Plan, HelperError> {
     Ok(Plan {
         archs,
         own_list: listing.has_file(MD5SUM_NAME),
-        order: traversal_order(listing),
+        order: traversal_order(listing, split.as_ref()),
     })
 }
 
@@ -126,7 +137,9 @@ pub(crate) fn plan(listing: &IsoListing) -> Result<Plan, HelperError> {
 /// subdirectory's files where the subdirectory is (`udf_extract_files` and
 /// `iso_extract_files` recurse as they meet it). The listing keeps each
 /// directory's entries together, in directory order, but not the nesting.
-fn traversal_order(listing: &IsoListing) -> HashMap<String, usize> {
+///
+/// A split file takes the place of the original, one rank per part.
+fn traversal_order(listing: &IsoListing, split: Option<&Split>) -> HashMap<String, usize> {
     let mut children: HashMap<&str, Vec<&IsoEntry>> = HashMap::new();
     for entry in &listing.entries {
         let parent = entry.path.rsplit_once('/').map_or("", |(parent, _)| parent);
@@ -141,6 +154,11 @@ fn traversal_order(listing: &IsoListing) -> HashMap<String, usize> {
         if entry.is_dir {
             if let Some(inside) = children.get(entry.path.as_str()) {
                 pending.extend(inside.iter().rev().copied());
+            }
+        } else if let Some((_, parts)) = split.filter(|(path, _)| *path == entry.path) {
+            for part in parts {
+                let rank = order.len();
+                order.insert(part.clone(), rank);
             }
         } else {
             let rank = order.len();
@@ -190,6 +208,19 @@ fn moved_name(listed_as: &str) -> String {
 /// Writes a validator at a path, adding its record.
 type LoaderWriter<'a> =
     dyn FnMut(&Path, &[u8], &mut Vec<CopiedFile>) -> Result<(), HelperError> + 'a;
+
+/// Whether the media has a copied file at `relative`, matched without regard to case.
+fn has_record(root: &Path, relative: &str, copies: &[CopiedFile]) -> bool {
+    let Ok(wanted) = winmedia::destination(root, relative) else {
+        return false;
+    };
+    copies.iter().any(|copy| {
+        copy.path
+            .to_str()
+            .zip(wanted.to_str())
+            .is_some_and(|(have, want)| have.eq_ignore_ascii_case(want))
+    })
+}
 
 /// Install one validation bootloader: the media's own loader moves to
 /// `boot<arch>_original.efi` and the validator takes its name. The move is
@@ -451,9 +482,11 @@ pub(crate) fn finalize(
                 .unwrap_or(usize::MAX)
         })
         .collect();
+    // The loaders on the media now: the image's, and any extracted from its
+    // FAT boot image, as upstream's PathFileExists finds them.
     let mut installed = Vec::new();
     for (arch, bytes) in LOADERS {
-        if plan.archs.contains(arch) {
+        if has_record(root, &loader_path(arch), copies) {
             install_loader(
                 root,
                 arch,
@@ -464,6 +497,13 @@ pub(crate) fn finalize(
             )?;
             installed.push(*arch);
         }
+    }
+    if installed.is_empty() {
+        return Err(HelperError::Operation(
+            "runtime UEFI media validation needs a UEFI boot loader (efi/boot/boot<arch>.efi) \
+             on the media; it has none Rufust can validate"
+                .into(),
+        ));
     }
     match existing {
         Some(at) => {
@@ -566,9 +606,14 @@ mod tests {
 
     fn copy(iso: &mut File, listing: &IsoListing, root: &Path, md5: bool) -> Vec<CopiedFile> {
         let cancel = CancellationToken::new();
+        let whole = winmedia::CopyPlan {
+            split: None,
+            total_bytes: listing.total_file_bytes(),
+        };
         winmedia::copy_listing_with(
             iso,
             listing,
+            &whole,
             root,
             &cancel,
             winmedia::CopyOptions { md5 },
@@ -668,12 +713,12 @@ mod tests {
     fn planning_needs_a_loader_and_a_free_original_name() {
         let dir = TempDir::new("plan");
         let (_, listing) = image(&dir, windows_nodes());
-        let planned = plan(&listing).expect("plan");
+        let planned = plan(&listing, None, false).expect("plan");
         assert_eq!(planned.archs, ["ia32", "x64"]);
         assert!(!planned.own_list);
 
         let (_, bare) = image(&dir, vec![Node::File("bootmgr", 10)]);
-        let error = plan(&bare).expect_err("no loader").to_string();
+        let error = plan(&bare, None, false).expect_err("no loader").to_string();
         assert!(error.contains("UEFI boot loader"), "{error}");
 
         let (_, taken) = image(
@@ -689,7 +734,7 @@ mod tests {
                 )],
             )],
         );
-        assert!(plan(&taken).is_err());
+        assert!(plan(&taken, None, false).is_err());
 
         let (_, own) = image(
             &dir,
@@ -701,7 +746,7 @@ mod tests {
                 ),
             ],
         );
-        let planned = plan(&own).expect("case-insensitive plan");
+        let planned = plan(&own, None, false).expect("case-insensitive plan");
         assert_eq!(planned.archs, ["aa64"]);
         assert!(planned.own_list);
     }
@@ -713,7 +758,7 @@ mod tests {
         let root = dir.0.join("volume");
         std::fs::create_dir(&root).expect("volume");
         let mut copies = copy(&mut iso, &listing, &root, true);
-        let planned = plan(&listing).expect("plan");
+        let planned = plan(&listing, None, false).expect("plan");
         let mut log = Vec::new();
         finalize(&root, &planned, &mut copies, &mut |line| log.push(line)).expect("finalize");
 
@@ -806,7 +851,7 @@ mod tests {
         let mut copies = copy(&mut iso, &listing, &root, true);
         finalize(
             &root,
-            &plan(&listing).expect("plan"),
+            &plan(&listing, None, false).expect("plan"),
             &mut copies,
             &mut |_| {},
         )
@@ -864,7 +909,7 @@ mod tests {
             .expect("customize");
         finalize(
             &root,
-            &plan(&listing).expect("plan"),
+            &plan(&listing, None, false).expect("plan"),
             &mut copies,
             &mut |_| {},
         )
@@ -958,7 +1003,7 @@ mod tests {
         let root = dir.0.join("volume");
         std::fs::create_dir(&root).expect("volume");
         let mut copies = copy(&mut iso, &listing, &root, true);
-        let planned = plan(&listing).expect("plan");
+        let planned = plan(&listing, None, false).expect("plan");
         assert!(planned.own_list);
         // A step that rewrites a listed file after the copy.
         let at = copies
@@ -1012,7 +1057,7 @@ mod tests {
         let mut log = Vec::new();
         finalize(
             &root,
-            &plan(&listing).expect("plan"),
+            &plan(&listing, None, false).expect("plan"),
             &mut copies,
             &mut |line| log.push(line),
         )
@@ -1036,7 +1081,7 @@ mod tests {
         let mut copies = copy(&mut iso, &listing, &root, false);
         let error = finalize(
             &root,
-            &plan(&listing).expect("plan"),
+            &plan(&listing, None, false).expect("plan"),
             &mut copies,
             &mut |_| {},
         )
@@ -1052,7 +1097,7 @@ mod tests {
         let root = dir.0.join("volume");
         std::fs::create_dir(&root).expect("volume");
         let mut copies = copy(&mut iso, &listing, &root, true);
-        let mut planned = plan(&listing).expect("plan");
+        let mut planned = plan(&listing, None, false).expect("plan");
         planned.archs = vec!["x64"];
         let original = std::fs::read(root.join("efi/boot/bootx64.efi")).expect("original");
         std::fs::create_dir(root.join("efi/boot/bootx64_original.efi")).expect("blocker");

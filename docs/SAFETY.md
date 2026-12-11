@@ -53,7 +53,7 @@ Additional confirmations are required for:
 
 - a fixed disk or non-USB removable disk;
 - multiple existing partitions;
-- a bad-block/fake-capacity test;
+- a bad-block/fake-capacity test (the confirmation names its passes);
 - full zeroing or fast zeroing;
 - a Windows installer configured to erase a destination silently.
 
@@ -71,6 +71,14 @@ The silent installer retains three separate acknowledgements: other destination 
 7. On cancellation, stop at a safe boundary, flush, and explain that the device may be unusable.
 8. `fsync` written descriptors, request the kernel block flush, reread the partition table, then close.
 9. Report success only after flushing has completed. Verification failures are failures, not warnings.
+
+Image contents are untrusted input. The ISO and WIM readers in
+`rufust-image` bound every count, length, offset, and decompressed size
+against the data before allocating or reading, decompress only into buffers
+of the recorded size, and check each WIM resource against its recorded
+SHA-1. Names taken from an image are refused unless they are plain file
+names. Everything an option needs from `sources/boot.wim` is read before
+the target is touched.
 
 ## Downloads and trust
 
@@ -92,6 +100,8 @@ The silent installer retains three separate acknowledgements: other destination 
 
 Logs include the operation plan, stable device identity, tools/versions, stage transitions, byte counts, warnings, and error causes. They exclude authorization tokens, user passwords, full network credentials, and unrelated device contents. Persistent logging is opt-in.
 
+The desktop writes its log to disk in exactly two cases, both chosen by the user: the Log window's Save button, which writes the log shown to a file picked in the native save dialog, and the persistent log (Ctrl+P, off by default), which appends each session's log to `rufust.log` beside `settings.conf` when the window closes, rotating at 1 MiB. Upstream Rufus rewrites `rufus.log` on every exit; Rufust deliberately does not. Both write from the unprivileged desktop process as the desktop user. The log is the Log window's text, so it also holds what the user chose (the image path, the local account name for the Windows User Experience dialog, device identity) but never a password, token, or device contents, because none is ever logged. Settings persistence never stores a choice that gates a safety confirmation: the silent install, quick format, the verification and bad-block checks, and the USB-hard-disk and fixed-disk listing always start from their defaults. Dropping an image on the window runs the same inspection as Select and is ignored during an operation or any dialog.
+
 ## udisks2 path
 
 No code of ours runs as root. The desktop never opens a block device node
@@ -104,7 +114,41 @@ them on an active local session without a password; the in-app destructive
 confirmation is the guard there, exactly as for desktop disk utilities.
 The same revalidation, source-on-target, size, and identity checks as the
 helper run immediately before the first destructive call. Mounts made for
-file copies are always released through udisks2, including on failure.
+file copies are always released through udisks2, including on failure. The
+extended label files are written through the same kind of mount, as the user.
+
+The pkexec helper has one mount of its own, for the extended label files of
+a plain format: after it formats the partition, it mounts that partition
+at a fresh `0700` directory under `/run` with `nosuid,nodev,noexec`, using the
+fixed-path `mount` and `umount` with a cleared environment (`mount` gets a
+fixed `PATH` like the formatters), writes `autorun.inf` and `autorun.ico`
+(fixed content plus a label the protocol bounds and rejects control
+characters in, so it cannot add INF keys), and unmounts and removes the
+directory again before the request ends. A volume that will not
+mount or take the files is only logged; one that will not unmount is an error.
+The request carries the bad-block choice as a closed enum, so no free text
+reaches the `badblocks` arguments, which are fixed apart from its pattern
+number.
+
+FreeDOS media adds no privileged surface: the request carries only a
+keyboard code and code page, checked against the bundled FreeDOS tables, and
+every engine writes the boot record and files with its existing raw access
+to the target (`OpenDevice` on udisks2, the locked whole-disk descriptor in
+the native helper, the locked and dismounted volume on Windows). Nothing is
+mounted by root and no file path crosses the boundary.
+
+The old-BIOS fixes add no new privileged surface. Because udisks2 aligns the
+partitions it creates, the engine instead writes the MBR partition table (four
+typed entries computed in `rufust-boot`, never taken from the request) to
+sector 0 of the selected disk through the same `OpenDevice` descriptor that
+the BIOS boot code uses, after the same identity checks, and then requires the
+kernel to report every partition at exactly the planned offset and size before
+anything is formatted. The native helper, which makes FreeDOS media only,
+writes the same table (after an empty `parted mklabel`) to the target it
+already holds open and locked, then rereads it. Windows hands the same layout
+to the disk IOCTLs. The Rufus MBR is the same 440 bytes of boot code in every
+request (a bundled asset pinned by digest) with the first partition's boot flag
+set to 0x80; the request carries only the typed flag that disables it.
 
 ## Polkit policy
 
