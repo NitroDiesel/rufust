@@ -179,8 +179,9 @@ From an elevated PowerShell, `scripts\windows\vhd-tests.ps1` runs the
 end-to-end tests on throwaway VHDX disks (see [Windows](WINDOWS.md)).
 `scripts\windows\accessibility-tests.ps1 target\release\rufust.exe` runs
 unelevated in a desktop session: it reads the window through UI Automation, as
-Narrator does, while it opens and closes dialogs. CI runs the same steps on
-`windows-2022`.
+Narrator does, while it opens and closes dialogs. CI runs the other steps on
+`windows-2022`; it cannot run this one, because its runners have no OpenGL for
+the window.
 
 The release workflow's Windows job publishes the bare executable as the
 portable `rufust-<version>-windows-x86_64.exe`, as upstream Rufus does. It

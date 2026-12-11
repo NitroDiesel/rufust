@@ -168,7 +168,8 @@ and goes away while the app keeps running. These dialogs take focus the same
 way the Start confirmation and Windows User Experience dialogs do. Slint
 1.9.2 aborted at the first one with "Focused id ... is not in the node list".
 The script sends no keystrokes and keeps its settings in a temporary
-`%APPDATA%`.
+`%APPDATA%`. CI cannot run it: GitHub's Windows runners have no OpenGL
+driver for the window, so run it on a desktop before a release.
 
 The end-to-end tests need an elevated PowerShell;
 they create and attach throwaway VHDX disks and refuse every disk that is not
