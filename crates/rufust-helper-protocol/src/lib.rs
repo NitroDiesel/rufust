@@ -5,17 +5,20 @@
 
 use std::path::PathBuf;
 
+use rufust_boot::dos_locale::DosLocale;
 use rufust_core::device::{DeviceFingerprint, DeviceNumber};
 pub use rufust_core::plan::BiosBootOptions;
 use rufust_core::plan::{
-    BootMode, FileSystem, ImageSourceKind, PartitionScheme, VerificationLevel, WriteMode,
+    BadBlockPasses, BootMode, FileSystem, ImageSourceKind, PartitionScheme, VerificationLevel,
+    WriteMode,
 };
 use rufust_core::progress::{Cancellability, JobId, ProgressStage, ProgressUnit};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Bump on any incompatible wire change.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Bump on any incompatible wire change. Version 2 replaced the bad-block
+/// flag with the passes to run and added the extended label.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Hard ceiling for one request or event. Protocol messages are normally only
 /// a few kilobytes; the bound prevents an untrusted peer from growing memory
@@ -56,6 +59,42 @@ pub struct FormatSpec {
     /// Older desktops omit it, which means no fixes and the Rufus MBR.
     #[serde(default)]
     pub bios: BiosBootOptions,
+    /// The label as typed, before it was shortened for the file system. When
+    /// set, the engine adds an `autorun.inf` and an `autorun.ico` that give the
+    /// volume this label and the Rufus icon, unless the volume already has an
+    /// `autorun.inf`: upstream's "Create extended label and icon files".
+    #[serde(default)]
+    pub extended_label: Option<String>,
+}
+
+/// Longest extended label: upstream's 128-character buffer, less its NUL.
+pub const MAX_EXTENDED_LABEL_CHARS: usize = 127;
+
+impl FormatSpec {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if let Some(label) = &self.extended_label {
+            // The label becomes a line of an INF file, so a line break would
+            // let it add keys of its own.
+            if label.chars().count() > MAX_EXTENDED_LABEL_CHARS
+                || label.chars().any(char::is_control)
+            {
+                return Err(ProtocolError::InvalidRequest(
+                    "invalid extended label".into(),
+                ));
+            }
+            // Windows reads autorun.inf; upstream turns the option off for
+            // the file systems it cannot use on, as these.
+            if matches!(
+                self.filesystem,
+                FileSystem::Ext2 | FileSystem::Ext3 | FileSystem::Ext4 | FileSystem::Refs
+            ) {
+                return Err(ProtocolError::InvalidRequest(
+                    "extended label files need a FAT, exFAT, NTFS, or UDF volume".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Longest local account name accepted, as upstream's `MAX_USERNAME_LENGTH`.
@@ -159,6 +198,33 @@ impl WindowsCustomization {
     }
 }
 
+/// The DOS keyboard layout and code page for FreeDOS media, chosen by the
+/// desktop from the system locale (upstream `SetDOSLocale`). The helper
+/// renders `AUTOEXEC.BAT` and `CONFIG.SYS` from these typed values.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FreeDosOptions {
+    /// A FreeDOS keyboard layout code such as `gr`.
+    pub keyboard: String,
+    /// A code page FreeDOS has a font for, such as 858.
+    pub codepage: u16,
+}
+
+impl FreeDosOptions {
+    pub fn from_locale(locale: &DosLocale) -> Self {
+        Self {
+            keyboard: locale.keyboard().to_owned(),
+            codepage: locale.codepage(),
+        }
+    }
+
+    /// The validated locale; only layouts and code pages the bundled
+    /// FreeDOS files can load are accepted.
+    pub fn locale(&self) -> Result<DosLocale, ProtocolError> {
+        DosLocale::new(&self.keyboard, self.codepage)
+            .map_err(|error| ProtocolError::InvalidRequest(error.to_string()))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum HelperOperation {
     /// Write an image (DD or ISO file-copy) after partitioning/formatting.
@@ -167,7 +233,8 @@ pub enum HelperOperation {
         source: SourceSpec,
         format: FormatSpec,
         verification: VerificationLevel,
-        bad_blocks: bool,
+        /// Test the whole device first, with these passes and patterns.
+        bad_blocks: Option<BadBlockPasses>,
         install_bootloader: Option<String>,
         /// Windows User Experience choices for Windows installer media.
         #[serde(default)]
@@ -176,7 +243,11 @@ pub enum HelperOperation {
     /// Format only.
     FormatMedia {
         format: FormatSpec,
-        bad_blocks: bool,
+        /// Test the whole device first, with these passes and patterns.
+        bad_blocks: Option<BadBlockPasses>,
+        /// Make the volume boot FreeDOS with this keyboard and code page.
+        #[serde(default)]
+        freedos: Option<FreeDosOptions>,
     },
     /// Capture the device to a raw image file (user-owned path via fd in future).
     CaptureImage {
@@ -219,6 +290,13 @@ impl HelperRequest {
                 windows_customization,
                 ..
             } => {
+                format.validate()?;
+                // A disk image brings its own partitions and files.
+                if *write_mode == WriteMode::DdImage && format.extended_label.is_some() {
+                    return Err(ProtocolError::InvalidRequest(
+                        "extended label files do not apply to a disk-image write".into(),
+                    ));
+                }
                 if !source.path.is_absolute() {
                     return Err(ProtocolError::InvalidRequest(
                         "source path must be absolute".into(),
@@ -242,12 +320,32 @@ impl HelperRequest {
                     ));
                 }
             }
-            HelperOperation::FormatMedia { format, .. } => {
-                // Upstream disables the fixes for "Non bootable".
-                if format.bios.old_bios_fixes {
-                    return Err(ProtocolError::InvalidRequest(
-                        "the old-BIOS fixes need bootable media".into(),
-                    ));
+            HelperOperation::FormatMedia {
+                format, freedos, ..
+            } => {
+                format.validate()?;
+                match freedos {
+                    Some(options) => {
+                        options.locale()?;
+                        if format.scheme != PartitionScheme::Mbr
+                            || format.boot_mode != BootMode::Bios
+                            || !matches!(format.filesystem, FileSystem::Fat | FileSystem::Fat32)
+                        {
+                            return Err(ProtocolError::InvalidRequest(
+                                "FreeDOS media needs MBR, BIOS, and FAT16 or FAT32".into(),
+                            ));
+                        }
+                        // FreeDOS media is bootable on an MBR disk, so upstream
+                        // enables the old-BIOS fixes for it.
+                        format.validate_bios()?;
+                    }
+                    // Upstream disables the fixes for "Non bootable".
+                    None if format.bios.old_bios_fixes => {
+                        return Err(ProtocolError::InvalidRequest(
+                            "the old-BIOS fixes need bootable media".into(),
+                        ));
+                    }
+                    None => {}
                 }
             }
         }
@@ -419,9 +517,10 @@ mod tests {
                     persistence_bytes: 0,
                     quick_format: true,
                     bios: BiosBootOptions::default(),
+                    extended_label: None,
                 },
                 verification: VerificationLevel::FullReadback,
-                bad_blocks: false,
+                bad_blocks: None,
                 install_bootloader: None,
                 windows_customization: None,
             },
@@ -535,7 +634,8 @@ mod tests {
         if let HelperOperation::WriteMedia { format, .. } = req.operation.clone() {
             req.operation = HelperOperation::FormatMedia {
                 format,
-                bad_blocks: false,
+                bad_blocks: None,
+                freedos: None,
             };
         }
         assert!(req.validate().is_err());
@@ -567,7 +667,8 @@ mod tests {
                     boot_mode: BootMode::NonBootable,
                     ..format
                 },
-                bad_blocks: false,
+                bad_blocks: None,
+                freedos: None,
             };
         }
         assert!(req.validate().is_ok(), "plain formats accept the setting");
@@ -629,6 +730,225 @@ mod tests {
         assert!(!json.contains("windows_customization"));
         let decoded: HelperRequest = decode_line(json.as_bytes()).expect("decode");
         assert_eq!(decoded, sample_request());
+    }
+
+    #[test]
+    fn freedos_requests_carry_only_loadable_locales_and_bios_fat_layouts() {
+        let mut req = sample_request();
+        let format = FormatSpec {
+            scheme: PartitionScheme::Mbr,
+            boot_mode: BootMode::Bios,
+            filesystem: FileSystem::Fat32,
+            label: "FREEDOS".into(),
+            cluster_size: None,
+            persistence_bytes: 0,
+            quick_format: true,
+            bios: BiosBootOptions::default(),
+            extended_label: None,
+        };
+        req.operation = HelperOperation::FormatMedia {
+            format: format.clone(),
+            bad_blocks: None,
+            freedos: Some(FreeDosOptions {
+                keyboard: "gr".into(),
+                codepage: 858,
+            }),
+        };
+        let decoded: HelperRequest =
+            decode_line(&encode_line(&req).expect("encode")).expect("decode");
+        assert_eq!(decoded, req);
+        assert!(decoded.validate().is_ok());
+
+        let with = |keyboard: &str, codepage: u16, format: FormatSpec| {
+            let mut req = req.clone();
+            req.operation = HelperOperation::FormatMedia {
+                format,
+                bad_blocks: None,
+                freedos: Some(FreeDosOptions {
+                    keyboard: keyboard.into(),
+                    codepage,
+                }),
+            };
+            req.validate()
+        };
+        assert!(with("gr\r\n", 858, format.clone()).is_err());
+        assert!(with("gr", 65001, format.clone()).is_err());
+        for bad in [
+            FormatSpec {
+                scheme: PartitionScheme::Gpt,
+                ..format.clone()
+            },
+            FormatSpec {
+                boot_mode: BootMode::Dual,
+                ..format.clone()
+            },
+            FormatSpec {
+                filesystem: FileSystem::Ntfs,
+                ..format.clone()
+            },
+        ] {
+            assert!(with("us", 437, bad).is_err());
+        }
+
+        // Plain format requests from older desktops still decode.
+        req.operation = HelperOperation::FormatMedia {
+            format,
+            bad_blocks: None,
+            freedos: None,
+        };
+        let json = String::from_utf8(encode_line(&req).expect("encode"))
+            .expect("UTF-8")
+            .replace(",\"freedos\":null", "");
+        assert!(!json.contains("freedos"));
+        assert_eq!(
+            decode_line::<HelperRequest>(json.as_bytes()).expect("decode"),
+            req
+        );
+    }
+
+    #[test]
+    fn bad_block_passes_and_extended_label_round_trip() {
+        let mut req = sample_request();
+        if let HelperOperation::WriteMedia {
+            write_mode,
+            bad_blocks,
+            format,
+            ..
+        } = &mut req.operation
+        {
+            *write_mode = WriteMode::IsoFileCopy;
+            *bad_blocks = Some(BadBlockPasses::FourTlc);
+            format.extended_label = Some("My stick – 日本語".into());
+        }
+        let bytes = encode_line(&req).expect("encode");
+        let json = String::from_utf8(bytes.clone()).expect("UTF-8");
+        assert!(json.contains("\"bad_blocks\":\"FourTlc\""), "{json}");
+        let decoded: HelperRequest = decode_line(&bytes).expect("decode");
+        assert_eq!(decoded, req);
+        decoded.validate().expect("valid");
+
+        // Only the listed choices exist.
+        assert!(
+            decode_line::<HelperRequest>(json.replace("FourTlc", "FiveHundred").as_bytes())
+                .is_err()
+        );
+        assert!(
+            decode_line::<HelperRequest>(json.replace("\"FourTlc\"", "true").as_bytes()).is_err()
+        );
+    }
+
+    #[test]
+    fn requests_without_an_extended_label_still_decode() {
+        let json = String::from_utf8(encode_line(&sample_request()).expect("encode"))
+            .expect("UTF-8")
+            .replace(",\"extended_label\":null", "");
+        assert!(!json.contains("extended_label"));
+        let decoded: HelperRequest = decode_line(json.as_bytes()).expect("decode");
+        assert_eq!(decoded, sample_request());
+    }
+
+    #[test]
+    fn an_extended_label_cannot_add_inf_keys_or_grow_without_bound() {
+        let check = |label: &str| {
+            let mut req = sample_request();
+            if let HelperOperation::WriteMedia {
+                write_mode, format, ..
+            } = &mut req.operation
+            {
+                *write_mode = WriteMode::IsoFileCopy;
+                format.extended_label = Some(label.into());
+            }
+            req.validate()
+        };
+        assert!(check("").is_ok());
+        assert!(check(&"ü".repeat(MAX_EXTENDED_LABEL_CHARS)).is_ok());
+        assert!(check(&"ü".repeat(MAX_EXTENDED_LABEL_CHARS + 1)).is_err());
+        for hostile in [
+            "a\nopen = evil.exe",
+            "a\r\nb",
+            "tab\there",
+            "nul\0",
+            "\u{85}",
+        ] {
+            assert!(check(hostile).is_err(), "{hostile:?}");
+        }
+        // Format-only requests are checked too.
+        let mut req = sample_request();
+        let HelperOperation::WriteMedia { format, .. } = req.operation.clone() else {
+            unreachable!("sample is a write")
+        };
+        let format_only = |format: FormatSpec| HelperOperation::FormatMedia {
+            format,
+            bad_blocks: None,
+            freedos: None,
+        };
+        req.operation = format_only(FormatSpec {
+            extended_label: Some("a\nb".into()),
+            ..format.clone()
+        });
+        assert!(req.validate().is_err());
+        req.operation = format_only(FormatSpec {
+            extended_label: Some("Fine".into()),
+            ..format.clone()
+        });
+        req.validate().expect("a format with an extended label");
+    }
+
+    #[test]
+    fn an_extended_label_needs_a_file_system_windows_can_read_and_a_file_copy() {
+        let mut req = sample_request();
+        let HelperOperation::WriteMedia { format, .. } = req.operation.clone() else {
+            unreachable!("sample is a write")
+        };
+        let format = FormatSpec {
+            extended_label: Some("Label".into()),
+            ..format
+        };
+        // A disk image brings its own partitions and files.
+        assert!(req.validate().is_ok());
+        if let HelperOperation::WriteMedia {
+            format: slot,
+            write_mode,
+            ..
+        } = &mut req.operation
+        {
+            *slot = format.clone();
+            assert_eq!(*write_mode, WriteMode::DdImage);
+        }
+        assert!(req.validate().is_err());
+        for filesystem in [
+            FileSystem::Ext2,
+            FileSystem::Ext3,
+            FileSystem::Ext4,
+            FileSystem::Refs,
+        ] {
+            req.operation = HelperOperation::FormatMedia {
+                format: FormatSpec {
+                    filesystem,
+                    ..format.clone()
+                },
+                bad_blocks: None,
+                freedos: None,
+            };
+            assert!(req.validate().is_err(), "{filesystem:?}");
+        }
+        for filesystem in [
+            FileSystem::Fat,
+            FileSystem::Fat32,
+            FileSystem::ExFat,
+            FileSystem::Ntfs,
+            FileSystem::Udf,
+        ] {
+            req.operation = HelperOperation::FormatMedia {
+                format: FormatSpec {
+                    filesystem,
+                    ..format.clone()
+                },
+                bad_blocks: None,
+                freedos: None,
+            };
+            assert!(req.validate().is_ok(), "{filesystem:?}");
+        }
     }
 
     #[test]

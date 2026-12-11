@@ -58,6 +58,8 @@ pub const COMPAT_PARTITION_NAME: &str = "BIOS Compatibility";
 /// Sectors per track when nothing better is known: what Windows reports for
 /// USB flash drives, and what BIOSes translate to.
 pub const DEFAULT_SECTORS_PER_TRACK: u32 = 63;
+/// Room the data partition of Windows installer media needs at least.
+pub const WINDOWS_MEDIA_MIN_DATA: u64 = 64 * 1024 * 1024;
 /// The size of the embedded `uefi-ntfs.img` (`res/uefi/uefi-ntfs.img`).
 pub const UEFI_NTFS_IMAGE_BYTES: u64 = 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
@@ -302,6 +304,24 @@ pub fn old_bios_layout(
     cluster_size: Option<u32>,
     uefi_ntfs: bool,
 ) -> Result<OldBiosLayout, BootError> {
+    old_bios_layout_for(
+        disk_size,
+        geometry,
+        cluster_size,
+        uefi_ntfs,
+        WINDOWS_MEDIA_MIN_DATA,
+    )
+}
+
+/// [`old_bios_layout`] for media whose data partition may be smaller than
+/// Windows installer media's: at least `min_data` bytes must be left for it.
+pub fn old_bios_layout_for(
+    disk_size: u64,
+    geometry: Geometry,
+    cluster_size: Option<u32>,
+    uefi_ntfs: bool,
+    min_data: u64,
+) -> Result<OldBiosLayout, BootError> {
     let sector = u64::from(geometry.sector_size);
     if disk_size / sector > u64::from(u32::MAX) {
         return Err(BootError::Incompatible(
@@ -323,9 +343,9 @@ pub fn old_bios_layout(
     if cluster % sector == 0 {
         main_size = floor_align(main_size, cluster);
     }
-    if main_size < 64 * MIB {
+    if main_size < min_data {
         return Err(BootError::Incompatible(
-            "the device is too small for Windows installer media".into(),
+            "the device is too small for this media with the old-BIOS fixes".into(),
         ));
     }
     let extra = Extent {

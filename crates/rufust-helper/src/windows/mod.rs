@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 
 use rufust_boot::bios::{Geometry, EXTRA_PARTITION_TYPE};
 use rufust_core::plan::{
-    BiosBootOptions, FileSystem, ImageSourceKind, PartitionScheme, VerificationLevel, WriteMode,
+    BadBlockPasses, BiosBootOptions, FileSystem, ImageSourceKind, PartitionScheme,
+    VerificationLevel, WriteMode,
 };
 use rufust_core::progress::{CancellationToken, ProgressStage};
 use rufust_helper_protocol::{
@@ -48,6 +49,7 @@ use crate::engine::{
 use crate::windows_media::{self as winmedia, Span};
 use crate::{check_cancel, emit, fat32, hex_lower, EventSink, ExecutionOptions, HelperError};
 use disk::{AlignedBuffer, Disk, PartitionSpec, VolumeLock, GPT_BASIC_DATA};
+use rufust_boot::dos_locale::DosLocale;
 
 pub use pipe::serve_pipe;
 
@@ -369,8 +371,25 @@ pub fn execute(
                 &mut report,
             )?;
         }
-        HelperOperation::FormatMedia { format, bad_blocks } => {
+        HelperOperation::FormatMedia {
+            format,
+            bad_blocks,
+            freedos: None,
+        } => {
             format_media(&target, format, *bad_blocks, &mut report)?;
+        }
+        HelperOperation::FormatMedia {
+            format,
+            bad_blocks,
+            freedos: Some(options),
+        } => {
+            write_freedos_media(
+                &target,
+                format,
+                *bad_blocks,
+                &options.locale()?,
+                &mut report,
+            )?;
         }
         HelperOperation::CaptureImage { .. } => {
             return Err(HelperError::Operation(
@@ -487,12 +506,12 @@ fn write_disk_image(
     file: &File,
     spec: &SourceSpec,
     verification: VerificationLevel,
-    bad_blocks: bool,
+    bad_blocks: Option<BadBlockPasses>,
     report: &mut Reporter<'_>,
 ) -> Result<(), HelperError> {
     let (locks, disk) = target.open(report)?;
-    if bad_blocks {
-        test_bad_blocks(&disk, target.cancel, report)?;
+    if let Some(passes) = bad_blocks {
+        test_bad_blocks(passes, &disk, target.cancel, report)?;
     }
     report.stage(ProgressStage::WritingImage, "Writing the image");
     let mut attached = None;
@@ -651,8 +670,10 @@ fn verify_disk(
     )
 }
 
-/// `badblocks -w`: write each pattern over the device, then read it back.
+/// Upstream's bad-block test: each pass writes a pattern over the device, then
+/// reads it back.
 fn test_bad_blocks(
+    passes: BadBlockPasses,
     disk: &Disk,
     cancel: &CancellationToken,
     report: &mut Reporter<'_>,
@@ -660,6 +681,7 @@ fn test_bad_blocks(
     let mut written = AlignedBuffer::new(BAD_BLOCK_CHUNK);
     let mut read = AlignedBuffer::new(BAD_BLOCK_CHUNK);
     engine::test_bad_blocks(
+        passes,
         disk.size,
         written.as_mut_slice(),
         read.as_mut_slice(),
@@ -828,12 +850,12 @@ fn volume_root(volume: &Volume, cancel: &CancellationToken) -> Result<PathBuf, H
 fn format_media(
     target: &Target<'_>,
     format: &FormatSpec,
-    bad_blocks: bool,
+    bad_blocks: Option<BadBlockPasses>,
     report: &mut Reporter<'_>,
 ) -> Result<(), HelperError> {
     let (locks, disk) = target.open(report)?;
-    if bad_blocks {
-        test_bad_blocks(&disk, target.cancel, report)?;
+    if let Some(passes) = bad_blocks {
+        test_bad_blocks(passes, &disk, target.cancel, report)?;
     }
     check_cancel(target.cancel)?;
     report.stage(ProgressStage::Partitioning, partition_label(format.scheme));
@@ -866,6 +888,110 @@ fn format_media(
         })?;
         let letter = hidden.hide(&volume);
         format_filesystem(&disk, &volume, span, format, target, report)?;
+        if let Some(label) = &format.extended_label {
+            disk.confirm()?;
+            let root = volume_root(&volume, target.cancel)?;
+            engine::add_extended_label(&root, label, &mut Vec::new(), report);
+            disk::flush_volume(&volume)?;
+        }
+        disk::show_volume(&volume, letter);
+        Ok(())
+    })();
+    hidden.finish(&disk, report, outcome)
+}
+
+/// FreeDOS media as upstream makes it: one active FAT16/FAT32 partition on
+/// MBR (with the old-BIOS fixes, two tracks in and followed by the 0xEA
+/// partition), the FreeDOS boot record and files written through the locked,
+/// dismounted volume, then the MBR `WriteMBR` falls back to: the Rufus MBR,
+/// or the Windows 7 MBR once the Rufus MBR is disabled.
+fn write_freedos_media(
+    target: &Target<'_>,
+    format: &FormatSpec,
+    bad_blocks: Option<BadBlockPasses>,
+    locale: &DosLocale,
+    report: &mut Reporter<'_>,
+) -> Result<(), HelperError> {
+    engine::require_dos_sectors(target.identity.logical_sector_size)?;
+    let (locks, disk) = target.open(report)?;
+    if let Some(passes) = bad_blocks {
+        test_bad_blocks(passes, &disk, target.cancel, report)?;
+    }
+    check_cancel(target.cancel)?;
+    report.stage(ProgressStage::Partitioning, "MBR");
+    let layout = engine::plan_freedos_layout(format, disk.size, target.geometry(), &mut |line| {
+        report.log(line)
+    })?;
+    let span = layout.data;
+    let mut partitions = vec![partition(span, mbr_type(format.filesystem), "", 0, true)];
+    if let Some(extra) = layout.compat {
+        partitions.push(partition(
+            extra,
+            EXTRA_PARTITION_TYPE,
+            rufust_boot::bios::COMPAT_PARTITION_NAME,
+            0,
+            false,
+        ));
+    }
+    disk::create_layout(&disk, PartitionScheme::Mbr, &partitions)?;
+    drop(locks);
+    let mut hidden = HiddenVolumes::default();
+    let outcome = (|| -> Result<(), HelperError> {
+        let volume = disk::wait_for_volume(&disk, span.offset, target.cancel)?;
+        let letter = hidden.hide(&volume);
+        format_filesystem(&disk, &volume, span, format, target, report)?;
+        check_cancel(target.cancel)?;
+
+        report.stage(ProgressStage::InstallingBootloader, "Installing FreeDOS");
+        let start = boot_record_start(span.offset, target.sector())?;
+        let kind = {
+            // Locked and dismounted: Windows rereads the file system afterwards
+            // instead of trusting what it cached before the files were added.
+            let lock = VolumeLock::acquire(&volume)?;
+            disk.confirm()?;
+            let mut read_staging = AlignedBuffer::new(MIB as usize);
+            let mut write_staging = AlignedBuffer::new(MIB as usize);
+            let lock_ref = &lock;
+            let mut read = |offset: u64, buffer: &mut [u8]| -> io::Result<()> {
+                for (index, chunk) in buffer.chunks_mut(MIB as usize).enumerate() {
+                    let aligned = &mut read_staging.as_mut_slice()[..chunk.len()];
+                    lock_ref.read_at(offset + (index as u64) * MIB, aligned)?;
+                    chunk.copy_from_slice(aligned);
+                }
+                Ok(())
+            };
+            let mut write = |offset: u64, bytes: &[u8]| -> io::Result<()> {
+                disk.confirm().map_err(io::Error::other)?;
+                for (index, chunk) in bytes.chunks(MIB as usize).enumerate() {
+                    let aligned = &mut write_staging.as_mut_slice()[..chunk.len()];
+                    aligned.copy_from_slice(chunk);
+                    lock_ref.write_at(offset + (index as u64) * MIB, aligned)?;
+                }
+                Ok(())
+            };
+            let mut io = engine::VolumeAt {
+                size: span.size,
+                read: &mut read,
+                write: &mut write,
+            };
+            let kind =
+                engine::install_freedos(&mut io, start, locale, &mut |line| report.log(line))?;
+            // Flushing the dismounted volume handle fails with "device not
+            // ready"; the writes bypass the cache, so flush the disk instead.
+            disk.flush()?;
+            report.stage(ProgressStage::Verifying, "Reading FreeDOS back");
+            engine::verify_freedos(&mut io, locale)?;
+            kind
+        };
+
+        let mut first = AlignedBuffer::new(target.sector() as usize);
+        disk.read_at(0, first.as_mut_slice())?;
+        let mbr = engine::patch_freedos_mbr(first.as_mut_slice(), kind, &format.bios)?;
+        disk.confirm()?;
+        disk.write_at(0, first.as_slice())?;
+        disk.flush()?;
+        report.log(format!("Using the {mbr}"));
+        disk.rescan();
         disk::show_volume(&volume, letter);
         Ok(())
     })();
@@ -883,7 +1009,7 @@ fn partition_label(scheme: PartitionScheme) -> &'static str {
 struct MediaOptions<'a> {
     format: &'a FormatSpec,
     verification: VerificationLevel,
-    bad_blocks: bool,
+    bad_blocks: Option<BadBlockPasses>,
     customization: Option<&'a WindowsCustomization>,
 }
 
@@ -912,8 +1038,8 @@ fn write_windows_media(
     let (needs, layout) = (plan.needs, plan.layout);
 
     let (locks, disk) = target.open(report)?;
-    if bad_blocks {
-        test_bad_blocks(&disk, cancel, report)?;
+    if let Some(passes) = bad_blocks {
+        test_bad_blocks(passes, &disk, cancel, report)?;
     }
     check_cancel(cancel)?;
 
@@ -986,7 +1112,10 @@ fn write_windows_media(
         report.stage(ProgressStage::ExtractingFiles, "Copying Windows files");
         let root = volume_root(&data, cancel)?;
         disk.confirm()?;
-        let copies = copy_windows_files(&mut plan, &root, cancel, report)?;
+        let mut copies = copy_windows_files(&mut plan, &root, cancel, report)?;
+        if let Some(label) = &format.extended_label {
+            engine::add_extended_label(&root, label, &mut copies, report);
+        }
         report.stage(ProgressStage::Syncing, "Flushing the copied files");
         disk::flush_volume(&data)?;
         check_cancel(cancel)?;

@@ -197,6 +197,72 @@ pub struct PartitionPlan {
     pub bios: BiosBootOptions,
 }
 
+/// The choices of upstream Rufus's number-of-passes list next to "Check device
+/// for bad blocks" (`IDC_NB_PASSES`), with the test patterns of
+/// `BADBLOCK_PATTERN_*` in upstream's `rufus.h`. A pass writes one pattern
+/// over the whole device and reads it back; the NAND choices use four
+/// patterns meant to expose flash that stores fewer levels per cell than it
+/// claims.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum BadBlockPasses {
+    /// One pass: 0x55 (upstream's default).
+    #[default]
+    One,
+    /// Two passes: 0x55, 0xaa.
+    Two,
+    /// Four passes for SLC NAND: 0x00, 0xff, 0x55, 0xaa.
+    FourSlc,
+    /// Four passes for MLC NAND: 0x00, 0xff, 0x33, 0xcc.
+    FourMlc,
+    /// Four passes for TLC NAND: 0x00, 0xff, 0x1c71c7, 0xe38e38.
+    FourTlc,
+}
+
+impl BadBlockPasses {
+    /// Every choice, in the order upstream lists them.
+    pub const ALL: [Self; 5] = [
+        Self::One,
+        Self::Two,
+        Self::FourSlc,
+        Self::FourMlc,
+        Self::FourTlc,
+    ];
+
+    /// One pattern per pass, written over the device and then read back. A
+    /// pattern is repeated big-endian without leading zero bytes, so
+    /// `0x1c71c7` fills the device with `1c 71 c7 1c 71 c7 ...`.
+    pub const fn patterns(self) -> &'static [u32] {
+        match self {
+            Self::One => &[0x55],
+            Self::Two => &[0x55, 0xaa],
+            Self::FourSlc => &[0x00, 0xff, 0x55, 0xaa],
+            Self::FourMlc => &[0x00, 0xff, 0x33, 0xcc],
+            Self::FourTlc => &[0x00, 0xff, 0x001c_71c7, 0x00e3_8e38],
+        }
+    }
+
+    pub const fn passes(self) -> usize {
+        self.patterns().len()
+    }
+
+    /// The list entry's text, as upstream's `MSG_034`, `MSG_035`, and `MSG_087`
+    /// compose it.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::One => "1 pass",
+            Self::Two => "2 passes",
+            Self::FourSlc => "4 passes for SLC NAND",
+            Self::FourMlc => "4 passes for MLC NAND",
+            Self::FourTlc => "4 passes for TLC NAND",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|choice| choice.label() == label)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum VerificationLevel {
@@ -423,6 +489,31 @@ pub fn build_steps(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bad_block_choices_follow_upstream() {
+        use super::BadBlockPasses::*;
+        assert_eq!(BadBlockPasses::default(), One);
+        let table: [(BadBlockPasses, &str, &[u32]); 5] = [
+            (One, "1 pass", &[0x55]),
+            (Two, "2 passes", &[0x55, 0xaa]),
+            (FourSlc, "4 passes for SLC NAND", &[0x00, 0xff, 0x55, 0xaa]),
+            (FourMlc, "4 passes for MLC NAND", &[0x00, 0xff, 0x33, 0xcc]),
+            (
+                FourTlc,
+                "4 passes for TLC NAND",
+                &[0x00, 0xff, 0x1c71c7, 0xe38e38],
+            ),
+        ];
+        assert_eq!(table.map(|row| row.0), BadBlockPasses::ALL);
+        for (choice, label, patterns) in table {
+            assert_eq!(choice.label(), label);
+            assert_eq!(choice.patterns(), patterns);
+            assert_eq!(choice.passes(), patterns.len());
+            assert_eq!(BadBlockPasses::from_label(label), Some(choice));
+        }
+        assert_eq!(BadBlockPasses::from_label("3 passes"), None);
+    }
+
     #[test]
     fn volume_labels_fit_each_filesystem_like_upstream() {
         use super::FileSystem::*;

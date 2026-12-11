@@ -361,14 +361,14 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use rufust_core::plan::{BootMode, FileSystem, PartitionScheme};
+    use rufust_core::plan::{BadBlockPasses, BootMode, FileSystem, PartitionScheme};
     use rufust_core::progress::{JobId, ProgressStage};
     use rufust_helper_protocol::{
         FormatSpec, HelperOperation, HelperResult, TargetIdentity, PROTOCOL_VERSION,
     };
     use rufust_platform::windows as platform;
 
-    fn format_request(bad_blocks: bool) -> Option<HelperRequest> {
+    fn format_request(bad_blocks: Option<BadBlockPasses>) -> Option<HelperRequest> {
         let number: u32 = std::env::var("RUFUST_TEST_DISK").ok()?.parse().ok()?;
         let identity = rufust_platform::discover_devices(true)
             .expect("discovery")
@@ -407,8 +407,10 @@ mod tests {
                     persistence_bytes: 0,
                     quick_format: true,
                     bios: rufust_core::plan::BiosBootOptions::default(),
+                    extended_label: None,
                 },
                 bad_blocks,
+                freedos: None,
             },
             action_name: "test".into(),
         })
@@ -449,7 +451,7 @@ mod tests {
     #[test]
     #[ignore = "needs an elevated shell, rufust-helper.exe, and RUFUST_TEST_DISK"]
     fn worker_formats_through_the_pipes() {
-        let Some(request) = format_request(false) else {
+        let Some(request) = format_request(None) else {
             return;
         };
         let (sender, receiver) = mpsc::channel();
@@ -460,7 +462,7 @@ mod tests {
     #[test]
     #[ignore = "needs an elevated shell, rufust-helper.exe, and RUFUST_TEST_DISK"]
     fn cancel_reaches_the_worker() {
-        let Some(request) = format_request(true) else {
+        let Some(request) = format_request(Some(BadBlockPasses::FourTlc)) else {
             return;
         };
         let (sender, receiver) = mpsc::channel();
