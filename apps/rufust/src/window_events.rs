@@ -16,7 +16,7 @@ use std::sync::mpsc::Sender;
 use i_slint_backend_winit::winit::event::{ElementState, WindowEvent};
 use i_slint_backend_winit::winit::keyboard::Key;
 use i_slint_backend_winit::winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-use i_slint_backend_winit::{WinitWindowAccessor, WinitWindowEventResult};
+use i_slint_backend_winit::{EventResult, WinitWindowAccessor};
 
 use crate::shortcuts::{self, Context, Modifiers, Shortcut};
 
@@ -40,26 +40,26 @@ pub fn install(window: &slint::Window, sender: Sender<WindowAction>) {
                 alt: state.alt_key(),
                 meta: state.super_key(),
             });
-            WinitWindowEventResult::Propagate
+            EventResult::Propagate
         }
         WindowEvent::DroppedFile(path) => {
             let _ = sender.send(WindowAction::DroppedFile(path.clone()));
-            WinitWindowEventResult::PreventDefault
+            EventResult::PreventDefault
         }
         WindowEvent::KeyboardInput { event, .. } => {
             let Key::Character(key) = event.key_without_modifiers() else {
-                return WinitWindowEventResult::Propagate;
+                return EventResult::Propagate;
             };
             let Some(shortcut) = shortcuts::lookup(key.as_str(), modifiers.get()) else {
-                return WinitWindowEventResult::Propagate;
+                return EventResult::Propagate;
             };
             if event.state == ElementState::Pressed && !event.repeat {
                 let _ = sender.send(WindowAction::Shortcut(shortcut));
             }
             // A chord is never also typed into a field or pressed on a button.
-            WinitWindowEventResult::PreventDefault
+            EventResult::PreventDefault
         }
-        _ => WinitWindowEventResult::Propagate,
+        _ => EventResult::Propagate,
     });
 }
 

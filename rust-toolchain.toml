@@ -1,3 +1,6 @@
 [toolchain]
-channel = "1.85.0"
+channel = "1.88.0"
 profile = "minimal"
+# CI's toolchain action installs rustfmt and clippy for its own default
+# toolchain, not this one; listing them makes rustup install them here too.
+components = ["rustfmt", "clippy"]

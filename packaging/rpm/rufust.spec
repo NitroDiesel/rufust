@@ -6,7 +6,8 @@ License:        GPL-3.0-or-later
 URL:            https://github.com/NitroDiesel/rufust
 Source0:        %{name}-%{version}.tar.gz
 
-BuildRequires:  cargo rust pkgconf fontconfig-devel freetype-devel
+BuildRequires:  cargo pkgconf fontconfig-devel freetype-devel
+BuildRequires:  rust >= 1.88
 BuildRequires:  libxkbcommon-devel wayland-devel libX11-devel libxcb-devel
 BuildRequires:  systemd-rpm-macros
 Requires:       udisks2 polkit util-linux parted dosfstools exfatprogs ntfsprogs e2fsprogs udftools

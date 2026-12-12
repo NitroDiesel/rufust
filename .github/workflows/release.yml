@@ -225,7 +225,7 @@ jobs:
                 fontconfig-devel freetype-devel libxkbcommon-devel \
                 wayland-devel libX11-devel libxcb-devel
               curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs |
-                sh -s -- -y --profile minimal --default-toolchain 1.85.0
+                sh -s -- -y --profile minimal --default-toolchain 1.88.0
               export PATH=/tmp/cargo/bin:$PATH
               cargo build --release --locked -p rufust
               install -m0755 /tmp/rufust-target/release/rufust \

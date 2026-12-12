@@ -111,7 +111,7 @@ jobs:
       matrix:
         include:
           - distro: Debian
-            image: rust:1.85-bookworm
+            image: rust:1.88-bookworm
             script: scripts/ci/debian.sh
           - distro: Fedora
             image: fedora:42

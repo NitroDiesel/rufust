@@ -1051,7 +1051,7 @@ pub fn execute(
                     },
                     step,
                     Some(stages_total),
-                    Some(format!("write mode {:?}", write_mode)),
+                    Some(format!("write mode {write_mode:?}")),
                 ),
             );
             step += 1;
@@ -1121,7 +1121,7 @@ pub fn execute(
                         ProgressStage::Verifying,
                         step,
                         Some(stages_total),
-                        Some(format!("{:?}", verification)),
+                        Some(format!("{verification:?}")),
                     ),
                 );
                 if !options.dry_run && *verification == VerificationLevel::FullReadback {
