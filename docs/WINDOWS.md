@@ -129,6 +129,20 @@ Hot-plug polls disk interfaces and volume names twice a second.
   and patched `ldlinux.sys` through the locked, still-mounted volume, like
   the Windows boot records; BIOS loaders need 512-byte sectors. The old-BIOS layout and the extended label files are
   shared with Windows media; the MBR stays Syslinux's or GRUB's.
+- **Files on the media.** Every file is created and given its final length
+  (`File::set_len`, which is `SetEndOfFile`, upstream's
+  `CreatePreallocatedFile`) before its data is written, so NTFS stores it in
+  one run of clusters. The AMI UEFI NTFS driver returns wrong data for a file
+  with several runs when a read ends on a run boundary
+  (<https://github.com/pbatard/AmiNtfsBug>), which would make runtime UEFI
+  media validation report good files as corrupt.
+- **Runtime UEFI media validation.** The shared `uefi_validation.rs`, run
+  after the copy and the customization (the CA 2023 files included), on the
+  mounted data volume, for Windows and Linux ISO media alike: it moves
+  `efi/boot/boot<arch>.efi` to `boot<arch>_original.efi`, writes the bundled
+  uefi-md5sum loader in its place, and writes `md5sum.txt` from the MD5 sums
+  taken while copying. The files go through the same read-back verification as
+  the rest.
 - **Verification.** Image writes are read back from the disk and hashed;
   copied files are read back after a dismount so the cache is not trusted.
 - **Bad-block test.** The shared test of `engine.rs` over the locked disk's
@@ -193,7 +207,9 @@ powershell -ExecutionPolicy Bypass -File scripts\windows\vhd-tests.ps1
 They format with every provider and scheme, write raw, gzip, and VHDX images
 with read-back verification, build Windows installer media (MBR BIOS+UEFI with
 UEFI:NTFS, GPT UEFI, FAT32, and FAT32 with a synthetic `install.wim` split
-into `.swm` parts under a lowered size limit) from a synthetic ISO, build FreeDOS
+into `.swm` parts under a lowered size limit) from a synthetic ISO, build media
+with runtime UEFI media validation (checking `md5sum.txt` against every file on
+the volume, and on NTFS that each file is in at most one run of clusters), build FreeDOS
 media on FAT16 and FAT32 and read it back through Windows' FAT driver, run large
 FAT32 on a sparse 40 GiB disk, and drive the window's pipe launcher through a format and a
 cancellation. CI runs them on every push.

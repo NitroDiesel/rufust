@@ -360,6 +360,18 @@ These are known follow-ups, not claims that the current release is broken:
   formatting, raw writing, Windows media, verification, cancellation, and
   disconnect during write. Automated tests, loop-backed udisks2 tests, and
   QEMU boots do not replace this gate.
+- Runtime UEFI media validation (upstream's uefi-md5sum) works for Windows
+  installer media and Linux ISOs in file-copy mode, on both platforms:
+  `crates/rufust-helper/src/uefi_validation.rs` with the loaders in
+  `assets/uefi-md5sum/`, MD5 sums taken while copying
+  (`windows_media::CopyOptions`), and files created at their final length for
+  the AMI NTFS bug. The request carries `uefi_media_validation`; the option
+  persists as `uefi_media_validation` in `settings.conf`. Every step that
+  writes or replaces a file must keep its `CopiedFile` true to the final bytes:
+  use `CopiedFile::rewrite`, not a new record, for a file patched in place, so
+  it keeps its place in `md5sum.txt`; `uefi_validation::finalize` runs after the
+  last such step (`engine::install_validation`). Boot-testing validated media
+  on real firmware (including AMI NTFS) is open.
 - Linux ISO file-copy follow-ups (first slice landed: UEFI, Syslinux 4/6 on
   FAT32, GRUB 2.16 on MBR, label patching, the ISOHybrid ISO/DD choice):
   Syslinux on NTFS, GRUB4DOS, ReactOS/KolibriOS, Rock Ridge long names and
@@ -380,7 +392,8 @@ These are known follow-ups, not claims that the current release is broken:
   (`crates/rufust-image/testdata/wim/`), but media made with it have not
   been boot-tested on a PC that trusts only the 2023 certificate. Runtime
   UEFI media validation must take its replaced files into account (Rufus
-  4.16 fixed exactly that); `ca2023::Replacement` lists them.
+  4.16 fixed exactly that); `ca2023::Replacement` lists them, and `replace_file`
+  rewrites their records so `md5sum.txt` covers their final bytes.
 - Desktop theme startup uses `RUFUST_THEME`, else the saved manual choice
   (`theme=` in `settings.conf`: system, light, or dark), else `GTK_THEME` on
   Linux or the app-mode setting on Windows. Portal-backed system theme

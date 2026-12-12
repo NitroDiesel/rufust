@@ -88,6 +88,13 @@ the target is touched.
 - Fail closed on a missing, malformed, unknown, expired, or invalid signature.
 - Preserve UEFI revoked-bootloader warnings and distinguish “not revoked,” “revoked,” and “could not determine.”
 - Never use MD5 or SHA-1 as a trust decision; those hashes exist only for user comparison with legacy published values.
+  Runtime UEFI media validation follows the same rule: its `md5sum.txt` detects
+  corruption of the media, not tampering, and the written files are still
+  verified with SHA-256 read-back. The option puts bundled third-party
+  bootloaders (uefi-md5sum, from upstream Rufus, digests pinned by a test) in
+  front of the image's own UEFI loaders only when the user turns it on. It adds
+  no privileged surface: the files are written through the same mounted volume
+  as every other file of the image.
 
 ## Logging and privacy
 

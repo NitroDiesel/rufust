@@ -65,6 +65,9 @@ export component AppWindow inherits Window {
     in-out property <bool> verify-write: true;
     in-out property <bool> list-usb-hdd: false;
     in-out property <bool> list-fixed-disks: false;
+    // Runtime UEFI media validation: shown ticked only where it applies.
+    in-out property <bool> uefi-media-validation: false;
+    in-out property <bool> uefi-validation-available: false;
     // Advanced drive properties: "Add fixes for old BIOSes", enabled only
     // where upstream enables it.
     in property <bool> old-bios-fixes-enabled: false;
@@ -144,6 +147,7 @@ export component AppWindow inherits Window {
     callback compute-checksums();
     callback persistence-changed(float);
     callback option-changed();
+    callback uefi-validation-changed(bool);
     callback volume-label-edited(string);
     callback close-clicked();
 
@@ -397,6 +401,15 @@ export component AppWindow inherits Window {
                             toggled => { root.option-changed(); }
                         }
                         HelperLabel { message: root.old-bios-fixes-note; }
+                        CheckRow {
+                            text: "Enable runtime UEFI media validation";
+                            checked <=> root.uefi-media-validation;
+                            enabled: root.can-configure && root.uefi-validation-available;
+                            toggled => { root.uefi-validation-changed(root.uefi-media-validation); }
+                        }
+                        HelperLabel {
+                            message: "Install a UEFI bootloader that checks the media's files against md5sum.txt before starting the original. Applies to ISO file-copy media with a UEFI boot loader.";
+                        }
                     }
 
                     // Status / write track

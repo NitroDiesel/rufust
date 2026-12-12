@@ -18,7 +18,7 @@ use rufust_helper_protocol::WindowsCustomization;
 use super::*;
 use crate::engine::{
     self, boot_record_start, copy_iso_files, plan_iso_media, verify_copied_files, IsoMedia,
-    RawDisk, Reporter, BAD_BLOCK_CHUNK, MIB, VERIFY_CHUNK,
+    IsoOptions, RawDisk, Reporter, BAD_BLOCK_CHUNK, MIB, VERIFY_CHUNK,
 };
 use crate::linux_media::{self, BootDisk, LinuxMediaPlan};
 use crate::udisks::{ObjectPath, Udisks};
@@ -53,6 +53,8 @@ fn validate_with(request: &HelperRequest, udisks: &Udisks) -> Result<(), HelperE
             windows_customization,
             ..
         } => {
+            // (The protocol already refuses UEFI media validation for any
+            // other write mode.)
             if windows_customization.is_some() && *write_mode != WriteMode::IsoFileCopy {
                 return Err(HelperError::Operation(
                     "Windows customization needs Windows installer media".into(),
@@ -369,6 +371,7 @@ pub fn execute_with_udisks(
             verification,
             bad_blocks,
             windows_customization,
+            uefi_media_validation,
             ..
         } => {
             let file = source_file
@@ -382,6 +385,7 @@ pub fn execute_with_udisks(
                     format,
                     verification: *verification,
                     bad_blocks: *bad_blocks,
+                    uefi_validation: *uefi_media_validation,
                     customization: windows_customization
                         .as_deref()
                         .filter(|options| !options.is_empty()),
@@ -819,6 +823,8 @@ struct MediaOptions<'a> {
     format: &'a FormatSpec,
     verification: VerificationLevel,
     bad_blocks: Option<BadBlockPasses>,
+    /// Runtime UEFI media validation.
+    uefi_validation: bool,
     customization: Option<&'a WindowsCustomization>,
 }
 
@@ -833,6 +839,7 @@ fn write_iso_media(
         format,
         verification,
         bad_blocks,
+        uefi_validation,
         customization,
     } = options;
     let udisks = target.udisks;
@@ -842,7 +849,10 @@ fn write_iso_media(
         source,
         source_path,
         format,
-        customization,
+        IsoOptions {
+            customization,
+            validate: uefi_validation,
+        },
         target.identity.size_bytes,
         // sysfs does not report a track length; USB drives translate to 63.
         Geometry::new(
@@ -1322,6 +1332,26 @@ mod tests {
         }
     }
 
+    /// Check a runtime validation `md5sum.txt` on a mounted volume: every sum is
+    /// of the file now on the volume, and the header totals the listed files.
+    /// Returns the listed names with their sums, in order.
+    fn assert_md5sum_list(root: &Path) -> Vec<(String, String)> {
+        use md5::Md5;
+        let list = std::fs::read_to_string(root.join("md5sum.txt")).expect("md5sum.txt");
+        let mut lines = list.lines();
+        let header = lines.next().expect("header");
+        let (mut total, mut listed) = (0u64, Vec::new());
+        for line in lines {
+            let (sum, name) = line.split_once("  ./").expect("md5sum line");
+            let bytes = std::fs::read(root.join(name)).expect("listed file");
+            assert_eq!(sum, crate::hex_lower(&Md5::digest(&bytes)), "{name}");
+            total += bytes.len() as u64;
+            listed.push((name.to_owned(), sum.to_owned()));
+        }
+        assert_eq!(header, format!("# md5sum_totalbytes = 0x{total:x}"));
+        listed
+    }
+
     fn windows_fixture(dir: &Path) -> PathBuf {
         use rufust_image::isofs::fixture::{self, Node};
         let path = dir.join("windows.iso");
@@ -1481,6 +1511,7 @@ mod tests {
                 format: &format,
                 verification: VerificationLevel::FullReadback,
                 bad_blocks: None,
+                uefi_validation: true,
                 customization: Some(&customization),
             },
             &mut report,
@@ -1545,8 +1576,10 @@ mod tests {
                 .clone()
         };
         for (media, wim) in [
+            // With validation on, the 2023-signed loader is the one that moved
+            // to _original.efi; the validator is where it was.
             (
-                "efi/boot/bootx64.efi",
+                "efi/boot/bootx64_original.efi",
                 "Windows/Boot/EFI_EX/bootmgfw_EX.efi",
             ),
             ("bootmgr.efi", "Windows/Boot/EFI_EX/bootmgr_EX.efi"),
@@ -1565,6 +1598,51 @@ mod tests {
                 "{media}"
             );
         }
+        // Runtime UEFI media validation through the real daemon: every sum in
+        // md5sum.txt is of the file now on the volume, the answer file and
+        // the backups are not listed, and setup.dll closes the list. The CA
+        // 2023 files are listed with their final bytes and names (Rufus
+        // 4.16): the 2023 loader as bootx64_original.efi, bootmgr.efi as
+        // replaced.
+        let listed = assert_md5sum_list(&mounted.path);
+        assert_eq!(
+            listed.last().map(|(name, _)| name.as_str()),
+            Some("setup.dll")
+        );
+        for name in [
+            "bootmgr",
+            "bootmgr.efi",
+            "efi/boot/bootx64_original.efi",
+            "sources/appraiserres.dll",
+            "setup.exe",
+        ] {
+            assert!(listed.iter().any(|(listed, _)| listed == name), "{name}");
+        }
+        let sum_of = |name: &str| {
+            listed
+                .iter()
+                .find(|(listed, _)| listed == name)
+                .map(|(_, sum)| sum.clone())
+                .expect(name)
+        };
+        assert_eq!(
+            sum_of("efi/boot/bootx64_original.efi"),
+            crate::hex_lower(&md5::Md5::digest(signed(
+                "Windows/Boot/EFI_EX/bootmgfw_EX.efi"
+            )))
+        );
+        assert_eq!(
+            sum_of("bootmgr.efi"),
+            crate::hex_lower(&md5::Md5::digest(signed(
+                "Windows/Boot/EFI_EX/bootmgr_EX.efi"
+            )))
+        );
+        assert!(!listed.iter().any(|(name, _)| name.ends_with(".bak")));
+        assert!(!listed.iter().any(|(name, _)| name == "autounattend.xml"));
+        assert_eq!(
+            std::fs::read(mounted.path.join("efi/boot/bootx64.efi")).expect("validator"),
+            crate::uefi_validation::LOADERS[1].1
+        );
         mounted.unmount().expect("unmount data");
         drop(disk);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1783,6 +1861,7 @@ mod tests {
                 format: &format,
                 verification: VerificationLevel::FullReadback,
                 bad_blocks: None,
+                uefi_validation: false,
                 customization: None,
             },
             &mut report,
@@ -1929,6 +2008,7 @@ mod tests {
                 format: &format,
                 verification: VerificationLevel::None,
                 bad_blocks: None,
+                uefi_validation: false,
                 customization: Some(&customization),
             },
             &mut report,
@@ -2016,6 +2096,7 @@ mod tests {
                 format: &format,
                 verification: VerificationLevel::FullReadback,
                 bad_blocks: None,
+                uefi_validation: true,
                 customization: None,
             },
             &mut report,
@@ -2028,7 +2109,10 @@ mod tests {
             &source,
             &iso_path,
             &format,
-            None,
+            IsoOptions {
+                customization: None,
+                validate: false,
+            },
             identity.size_bytes,
             Geometry::new(512, DEFAULT_SECTORS_PER_TRACK),
             &mut report,
@@ -2054,6 +2138,27 @@ mod tests {
         // The extended label goes on Linux media too, as upstream `SetAutorun`.
         assert!(mounted.path.join("autorun.inf").is_file());
         assert!(mounted.path.join("autorun.ico").is_file());
+        // Runtime UEFI media validation on Linux media: the list holds the
+        // image's files with the patched configuration's final sum and the
+        // loader under its new name; nothing Rufust made is listed.
+        let listed = assert_md5sum_list(&mounted.path);
+        let sum_of = |name: &str| {
+            listed
+                .iter()
+                .find(|(listed, _)| listed == name)
+                .map(|(_, sum)| sum.clone())
+                .unwrap_or_else(|| panic!("{name} is not listed: {listed:?}"))
+        };
+        assert_eq!(
+            sum_of("isolinux/isolinux.cfg"),
+            crate::hex_lower(&md5::Md5::digest(isolinux.as_bytes()))
+        );
+        assert!(listed
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("efi/boot/bootx64_original.efi")));
+        assert!(!listed
+            .iter()
+            .any(|(name, _)| name.starts_with("autorun") || name.contains("ldlinux")));
         mounted.unmount().expect("unmount data");
         unmount_all(&udisks, &disk.block).expect("unmount");
         let ldlinux = install_linux_bios(&disk_file, &plan, offset, &mut report)
@@ -2189,6 +2294,7 @@ mod tests {
                     format: &format,
                     verification: VerificationLevel::FullReadback,
                     bad_blocks: None,
+                    uefi_validation: false,
                     customization: None,
                 },
                 &mut report,

@@ -889,13 +889,7 @@ pub(super) fn probe_capabilities() -> CapabilityReport {
     report.set(Capability::WindowsIsoDownload, CapabilityState::Available);
     report.set(Capability::UefiShellDownload, CapabilityState::Available);
     report.set(Capability::ImageChecksums, CapabilityState::Available);
-    report.set(
-        Capability::UefiMediaValidation,
-        unavailable(
-            "uefi-validation-payload",
-            "verified UEFI validation payload is not packaged",
-        ),
-    );
+    report.set(Capability::UefiMediaValidation, CapabilityState::Available);
     // The bad-block test is built into the disk engine.
     report.set(Capability::BadBlocksCheck, CapabilityState::Available);
     report

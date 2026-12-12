@@ -3384,6 +3384,7 @@ dependencies = [
  "fs2",
  "libc",
  "lzma-rust2",
+ "md-5",
  "rufust-boot",
  "rufust-core",
  "rufust-helper-protocol",

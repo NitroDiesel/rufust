@@ -32,6 +32,10 @@ const BIOS_TARGET: &str = "BIOS (CSM)";
 const MAX_LOG_LINES: usize = 500;
 /// Upstream's name for a whole-device filesystem without a partition table.
 pub const SUPER_FLOPPY_LABEL: &str = "Super Floppy Disk";
+/// What the destructive confirmation says about runtime UEFI media validation.
+const UEFI_VALIDATION_SUMMARY: &str = "Runtime UEFI media validation: md5sum.txt is added and \
+each UEFI boot loader is replaced by a validator that checks the files, then starts the original \
+(kept as boot<arch>_original.efi).";
 const REFS_UNAVAILABLE: &str = if cfg!(windows) {
     "ReFS creation is not available on Windows."
 } else {
@@ -998,6 +1002,10 @@ impl AppState {
                 "\n\nFixes for old BIOSes: an extra hidden partition and an aligned layout.",
             );
         }
+        if plan.write_mode == WriteMode::IsoFileCopy && self.uefi_validation_checked() {
+            body.push_str("\n\n");
+            body.push_str(UEFI_VALIDATION_SUMMARY);
+        }
         for extra in policy.extra_confirmations(dev, &snapshot, 1) {
             body.push_str("\n\n");
             body.push_str(extra);
@@ -1009,6 +1017,44 @@ impl AppState {
             ));
         }
         Ok(body)
+    }
+
+    /// Upstream's `EnableUefiValidation`: runtime UEFI media validation
+    /// applies to ISO file-copy media whose image has a UEFI boot loader
+    /// (`IS_EFI_BOOTABLE`, which counts a FAT boot image), and not to
+    /// Windows media that only boots BIOS. An ISOHybrid that can still be
+    /// written in ISO mode keeps the option, as upstream does; Start asks.
+    /// Windows To Go, raw images, DD-only images, and format-only never reach
+    /// the file-copy mode.
+    pub fn uefi_validation_available(&self) -> bool {
+        self.boot_selection == BootSelection::DiskOrIso
+            && self.iso_mode_possible()
+            && self.file_copy_unavailable_reason().is_none()
+            && self.image_report.as_ref().is_some_and(|report| {
+                let uefi_bootable = report.has_efi
+                    || report
+                        .linux
+                        .as_ref()
+                        .is_some_and(rufust_image::linux::LinuxBoot::uefi_bootable);
+                uefi_bootable
+                    && !(report.windows_installer && self.parse_boot_mode() == BootMode::Bios)
+            })
+    }
+
+    /// Whether the next write validates its media at boot: the stored choice,
+    /// where it applies. Where it does not, the checkbox shows unchecked but
+    /// the stored choice is kept, as upstream does.
+    pub fn uefi_validation_checked(&self) -> bool {
+        self.settings.uefi_media_validation && self.uefi_validation_available()
+    }
+
+    /// The user ticked or cleared the checkbox. Only a choice made while the
+    /// option applies is stored.
+    pub fn set_uefi_validation(&mut self, enabled: bool) {
+        if self.uefi_validation_available() {
+            self.settings.uefi_media_validation = enabled;
+            self.settings.save();
+        }
     }
 
     /// Whether "Create extended label and icon files" can apply: as upstream,
@@ -1337,6 +1383,8 @@ impl AppState {
                     bad_blocks,
                     install_bootloader: None,
                     windows_customization: customization.map(Box::new),
+                    uefi_media_validation: other == WriteMode::IsoFileCopy
+                        && self.uefi_validation_checked(),
                 }
             }
         };
@@ -2039,6 +2087,162 @@ mod tests {
             .windows_media_unavailable_reason()
             .expect("native helper cannot copy files")
             .contains("udisks2"));
+    }
+
+    fn validation_flag(st: &AppState) -> bool {
+        let request = st.build_helper_request().expect("request");
+        request.validate().expect("valid request");
+        let HelperOperation::WriteMedia {
+            uefi_media_validation,
+            ..
+        } = request.operation
+        else {
+            panic!("write request");
+        };
+        uefi_media_validation
+    }
+
+    #[test]
+    fn uefi_media_validation_applies_like_upstream_and_keeps_the_stored_choice() {
+        let mut st = AppState::new();
+        st.settings = Settings::default();
+        st.backend = Ok(Backend::Udisks {
+            version: "2.11.2".into(),
+        });
+        st.devices = vec![sample_device()];
+        st.selected_device = Some(0);
+        inspect(&mut st, windows_report());
+        st.filesystem_label = "NTFS".into();
+        st.recompute();
+
+        // Off until chosen; the request says so and the confirmation is quiet.
+        assert!(st.uefi_validation_available());
+        assert!(!st.uefi_validation_checked());
+        assert!(!validation_flag(&st));
+        assert!(!st
+            .build_confirm()
+            .expect("confirmation")
+            .contains("Runtime UEFI media validation"));
+
+        st.set_uefi_validation(true);
+        assert!(st.settings.uefi_media_validation);
+        assert!(st.uefi_validation_checked());
+        assert!(validation_flag(&st));
+        let body = st.build_confirm().expect("confirmation");
+        assert!(body.contains("Runtime UEFI media validation"), "{body}");
+        assert!(body.contains("_original.efi"), "{body}");
+
+        // Windows media that only boots BIOS has nothing to validate; the
+        // checkbox is unchecked and disabled, the stored choice is kept.
+        st.select_partition_scheme("MBR");
+        st.target_system_label = "BIOS (CSM)".into();
+        assert!(!st.uefi_validation_available());
+        assert!(!st.uefi_validation_checked());
+        assert!(!validation_flag(&st));
+        st.set_uefi_validation(false);
+        assert!(
+            st.settings.uefi_media_validation,
+            "not applicable, so not changed"
+        );
+        // BIOS or UEFI is UEFI-bootable again, with the choice restored.
+        st.target_system_label = "BIOS or UEFI".into();
+        assert!(st.uefi_validation_checked());
+        assert!(validation_flag(&st));
+
+        // An image with no UEFI loader cannot carry it.
+        st.select_partition_scheme("GPT");
+        let mut bios_only = windows_report();
+        bios_only.has_efi = false;
+        inspect(&mut st, bios_only);
+        assert!(!st.uefi_validation_available());
+        // Formatting has no files to validate.
+        inspect(&mut st, windows_report());
+        assert!(st.uefi_validation_checked());
+        st.select_boot(BootSelection::NonBootable);
+        assert!(!st.uefi_validation_available());
+        assert!(!st.uefi_validation_checked());
+        st.select_boot(BootSelection::DiskOrIso);
+        // A raw image is written byte for byte.
+        let mut raw = windows_report();
+        raw.kind = ImageSourceKind::Raw;
+        raw.isohybrid = true;
+        inspect(&mut st, raw);
+        assert!(!st.uefi_validation_available());
+    }
+
+    /// Linux (and other) ISOs in file-copy mode get the option too, wherever
+    /// upstream's `IS_EFI_BOOTABLE` image can be written in ISO mode, and the
+    /// request asks for it only once ISO mode is the mode.
+    #[test]
+    fn uefi_media_validation_reaches_linux_file_copy_media() {
+        let mut st = udisks_state();
+        st.settings = Settings::default();
+        inspect(&mut st, linux_report((0x0407, ""), false));
+        st.filesystem_label = "FAT32".into();
+        st.recompute();
+        assert_eq!(st.write_mode(), WriteMode::IsoFileCopy);
+        assert!(st.uefi_validation_available());
+        // BIOS-only Linux media is fine: its UEFI files are still there.
+        st.select_partition_scheme("MBR");
+        st.target_system_label = "BIOS (CSM)".into();
+        assert!(st.uefi_validation_available());
+        st.target_system_label = "BIOS or UEFI".into();
+        st.set_uefi_validation(true);
+        assert!(validation_flag(&st));
+        assert!(st
+            .build_confirm()
+            .expect("confirmation")
+            .contains("Runtime UEFI media validation"));
+
+        // An ISOHybrid keeps the option while it is still DD mode; the
+        // request carries it once ISO mode is chosen.
+        let mut st = udisks_state();
+        st.settings = Settings::default();
+        inspect(&mut st, linux_report((0x0604, "/pre1"), true));
+        st.filesystem_label = "FAT32".into();
+        st.recompute();
+        st.set_uefi_validation(true);
+        assert_eq!(st.write_mode(), WriteMode::DdImage);
+        assert!(st.uefi_validation_available());
+        let request = st.build_helper_request().expect("DD request");
+        let HelperOperation::WriteMedia {
+            uefi_media_validation,
+            ..
+        } = request.operation
+        else {
+            panic!("write request");
+        };
+        assert!(!uefi_media_validation, "DD mode has no files to list");
+        st.hybrid_iso_mode = true;
+        st.recompute();
+        assert!(validation_flag(&st));
+
+        // An ISOHybrid upstream writes in DD mode only, and an image that
+        // ISO mode cannot build with these options, do not offer it.
+        let mut report = linux_report((0x0604, "/pre1"), true);
+        if let Some(linux) = report.linux.as_mut() {
+            linux.dd_only = Some("Manjaro images boot only when written in DD mode.".into());
+        }
+        let mut st = udisks_state();
+        inspect(&mut st, report);
+        assert!(!st.uefi_validation_available());
+        let mut st = udisks_state();
+        inspect(&mut st, linux_report((0x0407, ""), false));
+        st.filesystem_label = "NTFS".into();
+        st.select_partition_scheme("MBR");
+        assert!(st.file_copy_unavailable_reason().is_some());
+        assert!(!st.uefi_validation_available());
+
+        // No UEFI loader at all (BIOS-only image): nothing to put it in
+        // front of.
+        let mut report = linux_report((0x0407, ""), false);
+        report.has_efi = false;
+        if let Some(linux) = report.linux.as_mut() {
+            linux.efi_loaders.clear();
+        }
+        let mut st = udisks_state();
+        inspect(&mut st, report);
+        assert!(!st.uefi_validation_available());
     }
 
     fn windows_11_report() -> ImageReport {

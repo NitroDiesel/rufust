@@ -243,6 +243,12 @@ pub enum HelperOperation {
         /// Windows User Experience choices for Windows installer media.
         #[serde(default)]
         windows_customization: Option<Box<WindowsCustomization>>,
+        /// Runtime UEFI media validation (upstream's `uefi-md5sum`): write an
+        /// `md5sum.txt` of every copied file and put the validation
+        /// bootloaders in front of the image's own UEFI loaders. ISO
+        /// file-copy media only.
+        #[serde(default)]
+        uefi_media_validation: bool,
     },
     /// Format only.
     FormatMedia {
@@ -292,6 +298,7 @@ impl HelperRequest {
                 source,
                 format,
                 windows_customization,
+                uefi_media_validation,
                 ..
             } => {
                 format.validate()?;
@@ -304,6 +311,11 @@ impl HelperRequest {
                 if !source.path.is_absolute() {
                     return Err(ProtocolError::InvalidRequest(
                         "source path must be absolute".into(),
+                    ));
+                }
+                if *uefi_media_validation && *write_mode != WriteMode::IsoFileCopy {
+                    return Err(ProtocolError::InvalidRequest(
+                        "UEFI media validation applies to ISO file-copy media only".into(),
                     ));
                 }
                 // A disk image brings its own boot code and partitions.
@@ -527,6 +539,7 @@ mod tests {
                 bad_blocks: None,
                 install_bootloader: None,
                 windows_customization: None,
+                uefi_media_validation: false,
             },
             action_name: "Write image".into(),
         }
@@ -724,6 +737,37 @@ mod tests {
         let mut bad = customization;
         bad.local_account = Some("a\nb".into());
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn uefi_media_validation_needs_file_copy_media_and_defaults_off() {
+        let mut req = sample_request();
+        let json = String::from_utf8(encode_line(&req).expect("encode")).expect("UTF-8");
+        assert!(json.contains("\"uefi_media_validation\":false"));
+        // An older sender that does not know the field still decodes.
+        let older = json.replace(",\"uefi_media_validation\":false", "");
+        assert!(!older.contains("uefi_media_validation"));
+        let decoded: HelperRequest = decode_line(older.as_bytes()).expect("decode");
+        assert_eq!(decoded, req);
+
+        if let HelperOperation::WriteMedia {
+            write_mode,
+            uefi_media_validation,
+            ..
+        } = &mut req.operation
+        {
+            *uefi_media_validation = true;
+            // The sample writes a raw image, which has no files to list.
+            assert_eq!(*write_mode, WriteMode::DdImage);
+        }
+        assert!(req.validate().is_err());
+        if let HelperOperation::WriteMedia { write_mode, .. } = &mut req.operation {
+            *write_mode = WriteMode::IsoFileCopy;
+        }
+        let round: HelperRequest =
+            decode_line(&encode_line(&req).expect("encode")).expect("decode");
+        assert_eq!(round, req);
+        assert!(round.validate().is_ok());
     }
 
     #[test]

@@ -71,6 +71,11 @@ pub struct Settings {
     pub speed_unit: SpeedUnit,
     /// Windows User Experience choices, like upstream's `WUEOptions`.
     pub wue_options: Vec<WueOption>,
+    /// "Enable runtime UEFI media validation", upstream's
+    /// `EnableRuntimeValidation`. This is the user's choice; whether it
+    /// applies to the selected image is decided separately, and an option that
+    /// does not apply keeps its stored value.
+    pub uefi_media_validation: bool,
     /// Upstream's `SETTING_DISABLE_RUFUS_MBR` (`DisableRufusMBR`), which its
     /// Alt-A chord toggles: write the Windows 7 MBR instead of the Rufus MBR.
     /// Off by default, as upstream's `use_rufus_mbr = TRUE`.
@@ -94,6 +99,7 @@ impl Default for Settings {
             size_unit: SizeUnit::Auto,
             speed_unit: SpeedUnit::MBps,
             wue_options: crate::wue::default_selection(),
+            uefi_media_validation: false,
             disable_rufus_mbr: false,
             show_advanced: false,
             expert_mode: false,
@@ -149,6 +155,7 @@ impl Settings {
                         .filter_map(|key| WueOption::from_key(key.trim()))
                         .collect();
                 }
+                "uefi_media_validation" => set_flag(&mut settings.uefi_media_validation, value),
                 "disable_rufus_mbr" => set_flag(&mut settings.disable_rufus_mbr, value),
                 "show_advanced" => set_flag(&mut settings.show_advanced, value),
                 "expert_mode" => set_flag(&mut settings.expert_mode, value),
@@ -171,7 +178,7 @@ impl Settings {
             .collect();
         format!(
             "size_unit={}\nspeed_unit={}\nwue_options={}\nshow_advanced={}\nexpert_mode={}\n\
-             persistent_log={}\ntheme={}\ndisable_rufus_mbr={}\n",
+             persistent_log={}\ntheme={}\ndisable_rufus_mbr={}\nuefi_media_validation={}\n",
             self.size_unit.label(),
             self.speed_unit.label(),
             wue.join(","),
@@ -180,6 +187,7 @@ impl Settings {
             u8::from(self.persistent_log),
             self.theme.key(),
             u8::from(self.disable_rufus_mbr),
+            u8::from(self.uefi_media_validation),
         )
     }
 }
@@ -248,6 +256,7 @@ mod tests {
             size_unit: SizeUnit::Gb,
             speed_unit: SpeedUnit::Mbps,
             wue_options: vec![WueOption::LocalAccount, WueOption::QualityOfLife],
+            uefi_media_validation: true,
             disable_rufus_mbr: true,
             show_advanced: true,
             expert_mode: true,
@@ -255,6 +264,11 @@ mod tests {
             theme: ThemePreference::Dark,
         };
         assert_eq!(Settings::parse(&settings.serialize()), settings);
+        // Off by default, and only an explicit 1 or true turns it on.
+        assert!(!Settings::default().uefi_media_validation);
+        assert!(!Settings::parse("uefi_media_validation=maybe\n").uefi_media_validation);
+        assert!(Settings::parse("uefi_media_validation=true\n").uefi_media_validation);
+        assert!(!Settings::parse("size_unit=GB\n").uefi_media_validation);
         assert_eq!(
             Settings::parse("speed_unit=furlongs\nfuture=1\nsize_unit = MB\n"),
             Settings {
@@ -324,6 +338,7 @@ mod tests {
             |s: &mut Settings| s.theme = ThemePreference::Light,
             |s: &mut Settings| s.theme = ThemePreference::Dark,
             |s: &mut Settings| s.disable_rufus_mbr = true,
+            |s: &mut Settings| s.uefi_media_validation = true,
         ] {
             let mut settings = Settings::default();
             change(&mut settings);
@@ -349,7 +364,10 @@ mod tests {
                 "expert_mode",
                 "persistent_log",
                 "theme",
-                "disable_rufus_mbr"
+                "disable_rufus_mbr",
+                // Upstream remembers it (EnableRuntimeValidation) and it
+                // gates no confirmation: it only adds files to the media.
+                "uefi_media_validation"
             ]
         );
         // The Windows silent install is never written, even when chosen.
