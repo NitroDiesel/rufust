@@ -350,6 +350,24 @@ pub(crate) fn wait_for_volume(
     }
 }
 
+/// Wait, up to 10 s, until Windows lists no volume on `disk`: after the
+/// partition table is emptied, the old volumes are on their way out. Past the
+/// deadline the layout goes ahead anyway, as it did before this wait existed.
+fn wait_for_no_volumes(disk: &Disk) -> Result<(), HelperError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        disk.confirm()?;
+        if !platform::volumes()
+            .iter()
+            .any(|volume| volume.on_disk(disk.number))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
 /// Remove a new volume's drive letters so Explorer does not offer to format
 /// it mid-operation. Returns the first letter it had.
 pub(crate) fn hide_volume(volume: &Volume) -> Option<PathBuf> {
@@ -425,9 +443,16 @@ fn bytes_of<T>(value: &T) -> &[u8] {
 }
 
 /// Replace the partition table: wipe both ends, create an empty MBR, GPT, or
-/// raw (super-floppy) disk, then add `partitions` and let Windows re-read it.
+/// raw (super-floppy) disk, release `locks` on the old volumes and let
+/// Windows remove them, then add `partitions` and let Windows re-read it.
+///
+/// A new partition that lands exactly where an old one was (rewriting the
+/// same kind of media) can get no volume while the old volume is still being
+/// removed, and raw writes to its sectors then fail, so the old volumes must
+/// be gone first.
 pub(crate) fn create_layout(
     disk: &Disk,
+    locks: Vec<VolumeLock>,
     scheme: PartitionScheme,
     partitions: &[PartitionSpec],
 ) -> Result<(), HelperError> {
@@ -466,6 +491,8 @@ pub(crate) fn create_layout(
     ioctl(handle, IOCTL_DISK_CREATE_DISK, bytes_of(&create), &mut [])
         .map_err(|e| fail("create", e))?;
     disk.rescan();
+    drop(locks);
+    wait_for_no_volumes(disk)?;
     if scheme == PartitionScheme::SuperFloppy {
         return Ok(());
     }
