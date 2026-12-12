@@ -310,21 +310,62 @@ pub(crate) fn wait_for_volume(
     loop {
         check_cancel(cancel)?;
         disk.confirm()?;
-        if let Some(volume) = platform::volumes().into_iter().find(|volume| {
+        let volumes = platform::volumes();
+        if let Some(volume) = volumes.iter().find(|volume| {
             volume.extents.len() == 1
                 && volume.on_disk(disk.number)
                 && volume.extents[0].offset == offset
         }) {
             disk.confirm()?;
-            return Ok(volume);
+            return Ok(volume.clone());
         }
         if Instant::now() >= deadline {
-            return Err(HelperError::Operation(
-                "Windows did not create a volume for the new partition".into(),
-            ));
+            // Say what Windows did create, so a timeout can be told apart
+            // from a volume at another offset or on another disk.
+            let seen = volumes
+                .iter()
+                .filter(|volume| volume.on_disk(disk.number))
+                .map(|volume| {
+                    let extents = volume
+                        .extents
+                        .iter()
+                        .map(|extent| format!("{}+{}", extent.offset, extent.length))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!("{} at {extents}", volume.name)
+                })
+                .collect::<Vec<_>>();
+            let seen = if seen.is_empty() {
+                "none".to_owned()
+            } else {
+                seen.join("; ")
+            };
+            return Err(HelperError::Operation(format!(
+                "Windows did not create a volume for the new partition at byte {offset} \
+                 of disk {} within 20 s (volumes on that disk: {seen})",
+                disk.number
+            )));
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+/// Wait, up to 10 s, until Windows lists no volume on `disk`: after the
+/// partition table is emptied, the old volumes are on their way out. Past the
+/// deadline the layout goes ahead anyway, as it did before this wait existed.
+fn wait_for_no_volumes(disk: &Disk) -> Result<(), HelperError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        disk.confirm()?;
+        if !platform::volumes()
+            .iter()
+            .any(|volume| volume.on_disk(disk.number))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
 }
 
 /// Remove a new volume's drive letters so Explorer does not offer to format
@@ -402,9 +443,16 @@ fn bytes_of<T>(value: &T) -> &[u8] {
 }
 
 /// Replace the partition table: wipe both ends, create an empty MBR, GPT, or
-/// raw (super-floppy) disk, then add `partitions` and let Windows re-read it.
+/// raw (super-floppy) disk, release `locks` on the old volumes and let
+/// Windows remove them, then add `partitions` and let Windows re-read it.
+///
+/// A new partition that lands exactly where an old one was (rewriting the
+/// same kind of media) can get no volume while the old volume is still being
+/// removed, and raw writes to its sectors then fail, so the old volumes must
+/// be gone first.
 pub(crate) fn create_layout(
     disk: &Disk,
+    locks: Vec<VolumeLock>,
     scheme: PartitionScheme,
     partitions: &[PartitionSpec],
 ) -> Result<(), HelperError> {
@@ -443,6 +491,8 @@ pub(crate) fn create_layout(
     ioctl(handle, IOCTL_DISK_CREATE_DISK, bytes_of(&create), &mut [])
         .map_err(|e| fail("create", e))?;
     disk.rescan();
+    drop(locks);
+    wait_for_no_volumes(disk)?;
     if scheme == PartitionScheme::SuperFloppy {
         return Ok(());
     }

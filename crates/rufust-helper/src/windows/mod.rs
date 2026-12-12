@@ -882,8 +882,7 @@ fn format_media(
     } else {
         vec![partition(span, mbr_type(format.filesystem), "", 0, false)]
     };
-    disk::create_layout(&disk, format.scheme, &partitions)?;
-    drop(locks);
+    disk::create_layout(&disk, locks, format.scheme, &partitions)?;
     let mut hidden = HiddenVolumes::default();
     let outcome = (|| -> Result<(), HelperError> {
         let volume = disk::wait_for_volume(&disk, span.offset, target.cancel).map_err(|error| {
@@ -943,8 +942,7 @@ fn write_freedos_media(
             false,
         ));
     }
-    disk::create_layout(&disk, PartitionScheme::Mbr, &partitions)?;
-    drop(locks);
+    disk::create_layout(&disk, locks, PartitionScheme::Mbr, &partitions)?;
     let mut hidden = HiddenVolumes::default();
     let outcome = (|| -> Result<(), HelperError> {
         let volume = disk::wait_for_volume(&disk, span.offset, target.cancel)?;
@@ -1092,8 +1090,7 @@ fn write_iso_media(
             ),
         });
     }
-    disk::create_layout(&disk, format.scheme, &partitions)?;
-    drop(locks);
+    disk::create_layout(&disk, locks, format.scheme, &partitions)?;
     let mut hidden = HiddenVolumes::default();
     let outcome = (|| -> Result<(), HelperError> {
         let data = disk::wait_for_volume(&disk, layout.data.offset, cancel)?;
