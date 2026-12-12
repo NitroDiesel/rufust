@@ -100,7 +100,7 @@ The authoritative feature truth is
 BIOS boot of Linux ISOs that need a Syslinux 5+ or GRUB version Rufust does
 not embed (no downloads), FAT32 Windows media with a file over
 4 GB other than a splittable `install.wim`, Windows To Go, parent-dependent/4Kn/journal-replay VHD/VHDX, persistence,
-bootloader installation, Windows CA 2023 bootloaders, Secure Boot revocation
+bootloader installation, Secure Boot revocation
 checks, and drive capture. Keep these disabled with a reason until an
 end-to-end implementation and its fixtures, integration tests, and boot tests
 exist. Supported standalone 512-byte-sector VHD/VHDX images convert when
@@ -366,13 +366,21 @@ These are known follow-ups, not claims that the current release is broken:
   symlinks (the reader uses Joliet), QEMU boot tests of real distributions,
   then persistence. Code: `rufust-image` `linux.rs`/`fat.rs`, helper
   `linux_media.rs`/`syslinux.rs`, dispatched from `engine::plan_iso_media`.
-- Windows media follow-ups, in `PARITY.md` order: the Windows CA 2023
-  bootloader option (needs a WIM/LZX extractor for `boot.wim`). FAT32 media
+- Windows media follow-ups: FAT32 media
   splits a `sources/install.wim` over 4 GB into `.swm` parts
   (`rufust-image/src/wim_split.rs`); boot-testing Setup from split media is
   still open. Rufust does not rewrite `boot.wim`, so the hardware bypass
   always uses upstream's `RunSynchronous` fallback from the root
   `autounattend.xml`.
+- The Windows CA 2023 bootloader option (unreleased) reads `boot.wim` with
+  the pure-Rust, read-only WIM reader in `rufust-image` (`wim_read.rs`,
+  `lzx.rs`, `xpress.rs`, `ca2023.rs`), ported from wimlib as bundled
+  upstream; it reuses `wim_split.rs` for the header, the blob table, and
+  positional reads from the ISO. It is tested against hand-built streams and wimlib-built WIMs
+  (`crates/rufust-image/testdata/wim/`), but media made with it have not
+  been boot-tested on a PC that trusts only the 2023 certificate. Runtime
+  UEFI media validation must take its replaced files into account (Rufus
+  4.16 fixed exactly that); `ca2023::Replacement` lists them.
 - Desktop theme startup uses `RUFUST_THEME`, else the saved manual choice
   (`theme=` in `settings.conf`: system, light, or dark), else `GTK_THEME` on
   Linux or the app-mode setting on Windows. Portal-backed system theme

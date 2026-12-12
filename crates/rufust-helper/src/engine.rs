@@ -17,7 +17,7 @@ use rufust_boot::freedos;
 use rufust_core::device::{BlockDevice, DeviceRisk};
 use rufust_core::plan::{BadBlockPasses, BiosBootOptions, BootMode};
 use rufust_helper_protocol::{FormatSpec, HelperEvent, WindowsCustomization};
-use rufust_image::isofs;
+use rufust_image::{ca2023, isofs};
 use sha2::{Digest, Sha256};
 
 use crate::linux_media;
@@ -139,12 +139,22 @@ impl Meter {
     }
 }
 
+/// The Windows User Experience choices, prepared before anything is written.
+pub(crate) struct CustomizationPlan {
+    pub(crate) answer: unattend::AnswerFile,
+    /// The Windows build of the install image.
+    pub(crate) build: u32,
+    /// The 'Windows UEFI CA 2023' signed files, already read from
+    /// `sources/boot.wim`, when that option is chosen.
+    pub(crate) ca2023: Option<ca2023::Bootloaders>,
+}
+
 /// Read the image's Windows details and refuse customization it cannot take.
 pub(crate) fn customization_plan(
     iso: &mut File,
     listing: &isofs::IsoListing,
     options: &WindowsCustomization,
-) -> Result<(unattend::AnswerFile, u32), HelperError> {
+) -> Result<CustomizationPlan, HelperError> {
     let windows = rufust_image::windows::inspect(iso, listing)
         .filter(|windows| windows.is_windows_10_or_later())
         .ok_or_else(|| {
@@ -172,10 +182,27 @@ pub(crate) fn customization_plan(
         HelperError::Operation("the Windows architecture of this image is unknown".into())
     })?;
     let language = windows.setup_language.as_deref().unwrap_or("en-US");
-    Ok((
-        unattend::answer_file(options, arch, language),
-        windows.build,
-    ))
+    let ca2023 = if options.use_ca2023_bootloaders {
+        // Upstream offers the option for these images only.
+        if !(windows.is_windows_11() && windows.build >= ca2023::MIN_BUILD) {
+            return Err(HelperError::Operation(format!(
+                "the Windows CA 2023 bootloaders need Windows 11 media of build {} or later",
+                ca2023::MIN_BUILD
+            )));
+        }
+        // Read them now, so that an unreadable boot.wim stops the operation
+        // before the target is touched.
+        Some(ca2023::extract(iso, listing).map_err(|error| {
+            HelperError::Operation(format!("Could not open '{}': {error}", ca2023::BOOT_WIM))
+        })?)
+    } else {
+        None
+    };
+    Ok(CustomizationPlan {
+        answer: unattend::answer_file(options, arch, language),
+        build: windows.build,
+        ca2023,
+    })
 }
 
 /// Bytes per bad-block write and read; both buffers must be this long.
@@ -569,7 +596,7 @@ pub(crate) struct WindowsMediaPlan<'a> {
     iso: File,
     listing: isofs::IsoListing,
     copy: winmedia::CopyPlan,
-    customization: Option<((unattend::AnswerFile, u32), &'a WindowsCustomization)>,
+    customization: Option<(CustomizationPlan, &'a WindowsCustomization)>,
 }
 
 /// ISO file-copy media as planned before anything is written: Windows
@@ -834,22 +861,27 @@ fn copy_windows_files(
             &mut on_progress,
         )?
     };
-    if let Some(((answer, build), options)) = &plan.customization {
+    if let Some((customization, options)) = &plan.customization {
         report.stage(
             ProgressStage::ApplyingCustomization,
             "Applying Windows customization",
         );
-        for line in &answer.log {
+        for line in &customization.answer.log {
             report.log(line.clone());
         }
         winmedia::apply_customization(
             root,
-            answer,
+            &customization.answer,
             options.bypass_requirements,
-            *build,
+            customization.build,
             &mut copies,
             &mut |line| report.log(line),
         )?;
+        if let Some(bootloaders) = &customization.ca2023 {
+            winmedia::apply_ca2023_bootloaders(root, bootloaders, &mut copies, &mut |line| {
+                report.log(line)
+            })?;
+        }
     }
     Ok(copies)
 }

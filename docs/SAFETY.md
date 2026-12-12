@@ -72,6 +72,14 @@ The silent installer retains three separate acknowledgements: other destination 
 8. `fsync` written descriptors, request the kernel block flush, reread the partition table, then close.
 9. Report success only after flushing has completed. Verification failures are failures, not warnings.
 
+Image contents are untrusted input. The ISO and WIM readers in
+`rufust-image` bound every count, length, offset, and decompressed size
+against the data before allocating or reading, decompress only into buffers
+of the recorded size, and check each WIM resource against its recorded
+SHA-1. Names taken from an image are refused unless they are plain file
+names. Everything an option needs from `sources/boot.wim` is read before
+the target is touched.
+
 ## Downloads and trust
 
 - Require HTTPS with normal certificate and hostname validation.

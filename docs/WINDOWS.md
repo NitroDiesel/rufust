@@ -111,7 +111,8 @@ Hot-plug polls disk interfaces and volume names twice a second.
   512-byte-sector VHD/VHDX images are attached read-only through
   `virtdisk.dll` and copied from their disk; differencing disks are refused.
 - **Windows installer media.** The shared `windows_media.rs` layout, copy,
-  customization, boot-record, and FAT32 `install.wim` split code. On MBR,
+  customization (including the CA 2023 boot files read from `boot.wim`),
+  boot-record, and FAT32 `install.wim` split code. On MBR,
   the UEFI:NTFS partition is created as FAT12 for its files and switched to
   type 0xEF afterwards.
 - **FreeDOS media.** One active FAT16/FAT32 partition on MBR, formatted by

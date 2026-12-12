@@ -9,3 +9,6 @@ crates/rufust-boot/assets/freedos/*.SYS binary
 crates/rufust-boot/assets/freedos/*.EXE binary
 crates/rufust-boot/assets/freedos/*.CPX binary
 crates/rufust-boot/assets/ms-sys/*.bin binary
+
+# Test WIMs are binary.
+*.wim binary

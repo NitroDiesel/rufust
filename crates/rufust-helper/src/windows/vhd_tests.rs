@@ -578,6 +578,128 @@ fn builds_linux_iso_file_copy_media() {
     }
 }
 
+/// Windows 11 25H2 media whose `boot.wim` is a wimlib-built fixture with
+/// the CA 2023 signed boot files: the option replaces the loaders, adds the
+/// missing font, and the result passes read-back verification.
+#[test]
+#[ignore = "needs an elevated shell and an attached VHD in RUFUST_TEST_DISK"]
+fn builds_windows_media_with_ca2023_bootloaders() {
+    let Some(identity) = target("RUFUST_TEST_DISK") else {
+        return;
+    };
+    let install = rufust_image::wim::fixture(
+        r#"<WIM><IMAGE INDEX="1"><NAME>Windows 11 Pro</NAME><DISPLAYNAME>Windows 11 Pro</DISPLAYNAME>
+<WINDOWS><ARCH>9</ARCH><VERSION><MAJOR>10</MAJOR><MINOR>0</MINOR><BUILD>26200</BUILD></VERSION></WINDOWS></IMAGE></WIM>"#,
+    );
+    let iso = scratch("windows-25h2.iso");
+    std::fs::write(
+        &iso,
+        fixture::udf(vec![
+            Node::File("bootmgr", 50_000),
+            Node::File("bootmgr.efi", 40_000),
+            Node::Dir(
+                "efi",
+                vec![
+                    Node::Dir("boot", vec![Node::File("bootx64.efi", 30_000)]),
+                    Node::Dir(
+                        "microsoft",
+                        vec![Node::Dir(
+                            "boot",
+                            vec![Node::Dir("fonts", vec![Node::File("wgl4_boot.ttf", 500)])],
+                        )],
+                    ),
+                ],
+            ),
+            Node::Dir(
+                "sources",
+                vec![
+                    Node::Bytes(
+                        "boot.wim",
+                        rufust_image::wim_read::fixture::BOOT_LZX.to_vec(),
+                    ),
+                    Node::Bytes("install.wim", install),
+                ],
+            ),
+        ]),
+    )
+    .expect("ISO fixture");
+    let size = std::fs::metadata(&iso).expect("size").len();
+    let signed = rufust_image::wim_read::fixture::setup_files(true);
+    let signed = |path: &str| {
+        signed
+            .iter()
+            .find(|(name, _)| *name == path)
+            .expect("fixture file")
+            .1
+            .clone()
+    };
+    for (scheme, boot_mode, filesystem) in [
+        (PartitionScheme::Gpt, BootMode::Uefi, FileSystem::Ntfs),
+        (PartitionScheme::Mbr, BootMode::Dual, FileSystem::Fat32),
+    ] {
+        let mut spec = format(scheme, filesystem, "CCCOMA_X64FRE");
+        spec.boot_mode = boot_mode;
+        let events = run(
+            &identity,
+            HelperOperation::WriteMedia {
+                write_mode: WriteMode::IsoFileCopy,
+                source: SourceSpec {
+                    path: iso.clone(),
+                    kind: ImageSourceKind::Iso,
+                    size_bytes: size,
+                    decompressed_size_bytes: None,
+                    expected_sha256: None,
+                },
+                format: spec,
+                verification: VerificationLevel::FullReadback,
+                bad_blocks: None,
+                install_bootloader: None,
+                windows_customization: Some(Box::new(
+                    rufust_helper_protocol::WindowsCustomization {
+                        use_ca2023_bootloaders: true,
+                        ..Default::default()
+                    },
+                )),
+            },
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                HelperEvent::Log { line, .. } if line.starts_with("Replaced 4 EFI bootloader files")
+            )),
+            "{events:#?}"
+        );
+        let (_, _, root) = describe(&identity, MIB);
+        for (media, wim) in [
+            (
+                "efi/boot/bootx64.efi",
+                "Windows/Boot/EFI_EX/bootmgfw_EX.efi",
+            ),
+            ("bootmgr.efi", "Windows/Boot/EFI_EX/bootmgr_EX.efi"),
+            (
+                "efi/microsoft/boot/fonts/wgl4_boot.ttf",
+                "Windows/Boot/Fonts_EX/wgl4_boot_EX.ttf",
+            ),
+            (
+                "efi/microsoft/boot/fonts/segmono_boot.ttf",
+                "Windows/Boot/Fonts_EX/segmono_boot_EX.ttf",
+            ),
+        ] {
+            let mut path = root.clone();
+            path.extend(media.split('/'));
+            assert_eq!(std::fs::read(&path).expect(media), signed(wim), "{media}");
+        }
+        // The 2011-signed originals are not kept anywhere on the media.
+        let mut loader_dir = root.clone();
+        loader_dir.extend(["efi", "boot"]);
+        assert_eq!(
+            std::fs::read_dir(loader_dir).expect("efi/boot").count(),
+            1,
+            "only bootx64.efi"
+        );
+    }
+}
+
 fn winmedia_mbr() -> Vec<u8> {
     let mut sector = vec![0u8; 512];
     winmedia::patch_mbr(&mut sector).expect("patch");

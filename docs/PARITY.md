@@ -52,7 +52,7 @@ remains the authority on what a release enables.
 | Split install.wim > 4 GB on FAT32 | done | Pure-Rust port of upstream's `WimSplitFile` (wimlib `wimlib_split`, 4094 MiB parts) into `install.swm`, `install2.swm`, ...; resources are copied as stored. Each part counts its whole file, blob table included, against the part size, so no part exceeds 4 GiB. Solid (ESD/LZMS), pipable, and already-split WIMs stay blocked, as in wimlib. Parts are read back like every copied file. |
 | Windows User Experience dialog: bypass TPM/Secure Boot/RAM, no online account, local account, regional options, no data collection, no BitLocker, QoL improvements, SkuSiPolicy.p7b, S-Mode | done | 1.0.0. Shown on Start for Windows 10/11 media with upstream's options per build; choices persist. The answer file is `autounattend.xml` at the media root with upstream's `RunSynchronous` bypass (upstream's own fallback), since Rufust does not rewrite `boot.wim`. Includes upstream's empty `appraiserres.dll` and signed Setup wrapper for in-place upgrades. S-Mode appears while Advanced is open, like upstream's expert mode. |
 | Silent erase-and-install option | done | 1.0.0, with the edition choice, the three acknowledgements, and the ` (SILENT)` label. |
-| Windows CA 2023 signed bootloaders | planned | Next: needs extracting `EFI_EX`/`Fonts_EX` from the LZX-compressed `boot.wim`. |
+| Windows CA 2023 signed bootloaders | done | Unreleased. Offered for Windows 11 build 26200+ like upstream. A pure-Rust WIM reader (LZX, XPRESS; LZMS/solid refused) extracts `EFI_EX`/`Fonts_EX` from `boot.wim` image 2 and replaces the fonts, `efi/boot/boot*.efi`, and `bootmgr.efi` with upstream's log lines. The replaced files are listed by `rufust_image::ca2023` for the planned runtime UEFI media validation. |
 | Windows To Go | planned | |
 | VHD/VHDX/FFU write | partial | VHD/VHDX done; FFU blocked. |
 
@@ -81,7 +81,7 @@ remains the authority on what a release enables.
 1. ~~Windows installer media with UEFI:NTFS and BIOS boot records~~ (0.1.6)
    and ~~FAT32 with split WIM~~.
 2. ~~Windows User Experience options through `autounattend.xml`~~ (1.0.0);
-   the Windows CA 2023 bootloader option remains.
+   ~~the Windows CA 2023 bootloader option~~ (unreleased).
 3. ~~Plug-and-play AppImage through udisks2~~ (0.1.6).
 4. ~~Non-hybrid Linux ISO file-copy with Syslinux/GRUB~~ (first slice: UEFI, Syslinux 4/6 on FAT32, GRUB 2.16, with the old-BIOS fixes and the extended label); remaining: Syslinux on NTFS, GRUB4DOS, ReactOS/KolibriOS, Rock Ridge names, boot tests; then persistence.
 5. ~~FreeDOS, bad-block passes, extended label/icon, old-BIOS fixes, Rufus MBR~~

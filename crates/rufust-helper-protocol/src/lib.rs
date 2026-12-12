@@ -120,6 +120,10 @@ pub struct WindowsCustomization {
     pub disable_bitlocker: bool,
     /// Don't force Copilot, OneDrive, Outlook, Fast Startup, and so on.
     pub quality_of_life: bool,
+    /// Replace the media's UEFI boot files with the 'Windows UEFI CA 2023'
+    /// signed ones that `sources/boot.wim` carries.
+    #[serde(default)]
+    pub use_ca2023_bootloaders: bool,
     /// Copy SkuSiPolicy.p7b to the ESP on first logon (KB5042562).
     pub apply_skusipolicy: bool,
     /// Erase the first disk and install this image index without asking.
