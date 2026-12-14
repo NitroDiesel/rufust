@@ -15,16 +15,17 @@ use rufust_boot::dos_locale::DosLocale;
 use rufust_boot::fat::{DosTimestamp, FatKind, VolumeIo};
 use rufust_boot::freedos;
 use rufust_core::device::{BlockDevice, DeviceRisk};
-use rufust_core::plan::{BadBlockPasses, BiosBootOptions, BootMode};
+use rufust_core::plan::{BadBlockPasses, BiosBootOptions, BootMode, FileSystem};
 use rufust_helper_protocol::{FormatSpec, HelperEvent, WindowsCustomization};
+use rufust_image::windows::InstallSplit;
 use rufust_image::{ca2023, isofs};
 use sha2::{Digest, Sha256};
 
 use crate::linux_media;
 use crate::windows_media::{self as winmedia, CopiedFile};
 use crate::{
-    check_cancel, emit, progress, unattend, Cancellability, CancellationToken, EventSink,
-    HelperError, JobId, ProgressStage, ProgressUnit,
+    check_cancel, emit, progress, uefi_validation, unattend, Cancellability, CancellationToken,
+    EventSink, HelperError, JobId, ProgressStage, ProgressUnit,
 };
 
 pub(crate) const MIB: u64 = 1024 * 1024;
@@ -597,6 +598,11 @@ pub(crate) struct WindowsMediaPlan<'a> {
     listing: isofs::IsoListing,
     copy: winmedia::CopyPlan,
     customization: Option<(CustomizationPlan, &'a WindowsCustomization)>,
+    /// Runtime UEFI media validation, when asked for.
+    validation: Option<uefi_validation::Plan>,
+    /// The data volume's file system: only NTFS has the contiguity problem
+    /// preallocation works around.
+    filesystem: FileSystem,
 }
 
 /// ISO file-copy media as planned before anything is written: Windows
@@ -647,6 +653,16 @@ fn lists_windows(listing: &isofs::IsoListing) -> bool {
     .any(|path| listing.has_file(path))
 }
 
+/// What the request asks of ISO file-copy media besides the layout.
+#[derive(Clone, Copy)]
+pub(crate) struct IsoOptions<'a> {
+    /// The Windows User Experience choices, for Windows installer media.
+    pub(crate) customization: Option<&'a WindowsCustomization>,
+    /// Runtime UEFI media validation: it needs a UEFI loader to put the
+    /// validator in front of.
+    pub(crate) validate: bool,
+}
+
 /// Check the image and the target and plan the layout, before the first
 /// write: Windows installer media or a Linux (or other) image. `geometry` is
 /// the engine's logical sector size and sectors per track, which the layout of
@@ -656,7 +672,7 @@ pub(crate) fn plan_iso_media<'a>(
     source: &File,
     source_path: &Path,
     format: &FormatSpec,
-    customization: Option<&'a WindowsCustomization>,
+    options: IsoOptions<'a>,
     disk_size: u64,
     geometry: Geometry,
     report: &mut Reporter<'_>,
@@ -665,18 +681,10 @@ pub(crate) fn plan_iso_media<'a>(
     let listing = isofs::list(&mut iso)?
         .ok_or_else(|| HelperError::Operation("the ISO file system could not be read".into()))?;
     if lists_windows(&listing) {
-        return plan_windows_media(
-            iso,
-            listing,
-            format,
-            customization,
-            disk_size,
-            geometry,
-            report,
-        )
-        .map(|plan| IsoMedia::Windows(Box::new(plan)));
+        return plan_windows_media(iso, listing, format, options, disk_size, geometry, report)
+            .map(|plan| IsoMedia::Windows(Box::new(plan)));
     }
-    if customization.is_some() {
+    if options.customization.is_some() {
         return Err(HelperError::Operation(
             "Windows User Experience options need Windows installer media".into(),
         ));
@@ -689,9 +697,12 @@ pub(crate) fn plan_iso_media<'a>(
         iso,
         listing,
         format,
+        linux_media::Source {
+            name: &name,
+            validate: options.validate,
+        },
         disk_size,
         geometry,
-        &name,
         &mut |line| report.log(line),
     )?;
     Ok(IsoMedia::Linux(Box::new(plan)))
@@ -752,11 +763,15 @@ fn plan_windows_media<'a>(
     mut iso: File,
     listing: isofs::IsoListing,
     format: &FormatSpec,
-    customization: Option<&'a WindowsCustomization>,
+    options: IsoOptions<'a>,
     disk_size: u64,
     geometry: Geometry,
     report: &mut Reporter<'_>,
 ) -> Result<WindowsMediaPlan<'a>, HelperError> {
+    let IsoOptions {
+        customization,
+        validate,
+    } = options;
     let needs = winmedia::requirements(format.filesystem, format.scheme, format.boot_mode)?;
     let has = |path: &str| listing.has_file(path);
     if needs.bios_boot && !has("bootmgr") {
@@ -785,6 +800,22 @@ fn plan_windows_media<'a>(
         Some(options) => Some((customization_plan(&mut iso, &listing, options)?, options)),
         None => None,
     };
+    // Upstream disables the option for Windows media that only boots BIOS.
+    let validation = if validate {
+        if format.boot_mode == BootMode::Bios {
+            return Err(HelperError::Operation(
+                "runtime UEFI media validation needs a UEFI target system".into(),
+            ));
+        }
+        Some(plan_validation(
+            &listing,
+            copy.split.as_ref(),
+            false,
+            &mut |line| report.log(line),
+        )?)
+    } else {
+        None
+    };
     report.log(format!(
         "Windows media: {} files, {} MiB, {}{}",
         listing.entries.iter().filter(|entry| !entry.is_dir).count(),
@@ -810,7 +841,70 @@ fn plan_windows_media<'a>(
         listing,
         copy,
         customization,
+        validation,
+        filesystem: format.filesystem,
     })
+}
+
+/// Plan runtime UEFI media validation for `listing` and say what it will do.
+/// `efi_image` is set when the media gets UEFI loaders from the image's FAT
+/// boot image, which the listing does not show. A split `install.wim` is
+/// listed as its parts.
+pub(crate) fn plan_validation(
+    listing: &isofs::IsoListing,
+    split: Option<&InstallSplit>,
+    efi_image: bool,
+    log: &mut dyn FnMut(String),
+) -> Result<uefi_validation::Plan, HelperError> {
+    let parts = split.map(|split| {
+        (
+            split.entry.path.clone(),
+            (0..split.plan.part_count())
+                .map(|index| split.part_path(index))
+                .collect(),
+        )
+    });
+    let plan = uefi_validation::plan(listing, parts, efi_image)?;
+    if plan.archs.is_empty() {
+        log(
+            "Runtime UEFI media validation: the boot loaders come from the image's EFI boot image"
+                .into(),
+        );
+    } else {
+        log(format!(
+            "Runtime UEFI media validation: {} boot loader{} ({})",
+            plan.archs.len(),
+            if plan.archs.len() == 1 { "" } else { "s" },
+            plan.archs.join(", ")
+        ));
+    }
+    for arch in uefi_validation::unsupported(listing) {
+        log(format!(
+            "WARNING: there is no validation boot loader for {arch}; boot{arch}.efi is left as it is"
+        ));
+    }
+    Ok(plan)
+}
+
+/// Install runtime UEFI media validation once every file is on the volume at
+/// `root`: the loaders move aside, the validators take their place, and
+/// `md5sum.txt` covers the files as they now are. Does nothing without a plan.
+pub(crate) fn install_validation(
+    validation: Option<&uefi_validation::Plan>,
+    root: &Path,
+    copies: &mut Vec<CopiedFile>,
+    cancel: &CancellationToken,
+    report: &mut Reporter<'_>,
+) -> Result<(), HelperError> {
+    let Some(validation) = validation else {
+        return Ok(());
+    };
+    check_cancel(cancel)?;
+    report.stage(
+        ProgressStage::InstallingBootloader,
+        "Installing the UEFI media validation boot loaders",
+    );
+    uefi_validation::finalize(root, validation, copies, &mut |line| report.log(line))
 }
 
 /// Copy the image's files into the mounted data volume at `root`, then
@@ -836,7 +930,9 @@ pub(crate) fn copy_iso_files(
             for line in lines {
                 report.log(line);
             }
-            copies
+            let mut copies = copies?;
+            install_validation(plan.validation(), root, &mut copies, cancel, report)?;
+            Ok(copies)
         }
     }
 }
@@ -848,19 +944,27 @@ fn copy_windows_files(
     report: &mut Reporter<'_>,
 ) -> Result<Vec<CopiedFile>, HelperError> {
     let mut meter = Meter::new(plan.copy.total_bytes);
-    let mut copies = {
+    let (mut copies, copy_report) = {
         let mut on_progress = |done: u64, detail: &str| {
             report.bytes(ProgressStage::ExtractingFiles, &mut meter, done, detail)
         };
-        winmedia::copy_listing(
+        winmedia::copy_listing_with(
             &mut plan.iso,
             &plan.listing,
             &plan.copy,
             root,
             cancel,
+            winmedia::CopyOptions {
+                md5: plan.validation.is_some(),
+            },
             &mut on_progress,
         )?
     };
+    if plan.filesystem == FileSystem::Ntfs {
+        if let Some(line) = copy_report.summary() {
+            report.log(format!("WARNING: {line}"));
+        }
+    }
     if let Some((customization, options)) = &plan.customization {
         report.stage(
             ProgressStage::ApplyingCustomization,
@@ -883,6 +987,7 @@ fn copy_windows_files(
             })?;
         }
     }
+    install_validation(plan.validation.as_ref(), root, &mut copies, cancel, report)?;
     Ok(copies)
 }
 
@@ -1397,6 +1502,153 @@ mod tests {
         assert_eq!(boot_record_start(MIB, 512).expect("start"), 2048);
         assert_eq!(boot_record_start(MIB, 4096).expect("start"), 256);
         assert!(boot_record_start(u64::from(u32::MAX) * 512 + 512, 512).is_err());
+    }
+
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "rufust-engine-{name}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&path).expect("scratch directory");
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn windows_image(dir: &Scratch, with_loader: bool) -> File {
+        use rufust_image::isofs::fixture::{self, Node};
+        let mut nodes = vec![
+            Node::File("bootmgr", 1000),
+            Node::Dir("sources", vec![Node::File("install.wim", 70_000)]),
+        ];
+        if with_loader {
+            nodes.push(Node::Dir(
+                "efi",
+                vec![Node::Dir("boot", vec![Node::File("bootx64.efi", 4096)])],
+            ));
+        }
+        let path = dir.0.join("windows.iso");
+        std::fs::write(&path, fixture::udf(nodes)).expect("write fixture");
+        File::open(path).expect("open fixture")
+    }
+
+    fn uefi_format(boot_mode: BootMode) -> FormatSpec {
+        FormatSpec {
+            scheme: rufust_core::plan::PartitionScheme::Gpt,
+            boot_mode,
+            filesystem: FileSystem::Ntfs,
+            label: "WIN".into(),
+            cluster_size: None,
+            persistence_bytes: 0,
+            quick_format: true,
+            bios: BiosBootOptions::default(),
+            extended_label: None,
+        }
+    }
+
+    /// Plan ISO media for a fixture, as an engine does.
+    fn plan_for<'a>(
+        image: &File,
+        format: &FormatSpec,
+        validate: bool,
+        report: &mut Reporter<'_>,
+    ) -> Result<IsoMedia<'a>, HelperError> {
+        plan_iso_media(
+            image,
+            Path::new("windows.iso"),
+            format,
+            IsoOptions {
+                customization: None,
+                validate,
+            },
+            8 * 1024 * MIB,
+            Geometry::new(512, 63),
+            report,
+        )
+    }
+
+    #[test]
+    fn validation_is_refused_before_writing_when_the_image_cannot_carry_it() {
+        let dir = Scratch::new("refuse");
+        let mut sink: EventSink = Box::new(|_| {});
+        let mut report = Reporter {
+            job_id: JobId::new(1),
+            sink: &mut sink,
+            step: 0,
+            total: 9,
+        };
+        // Windows media that only boots BIOS (MBR) has no UEFI loader to put
+        // the validator in front of; upstream disables the option there.
+        let image = windows_image(&dir, true);
+        let mut bios = uefi_format(BootMode::Bios);
+        bios.scheme = rufust_core::plan::PartitionScheme::Mbr;
+        let error = plan_for(&image, &bios, true, &mut report)
+            .err()
+            .expect("BIOS-only target")
+            .to_string();
+        assert!(error.contains("UEFI target system"), "{error}");
+        // The same media is fine without the option, and with a UEFI target.
+        assert!(plan_for(&image, &bios, false, &mut report).is_ok());
+        assert!(plan_for(&image, &uefi_format(BootMode::Uefi), true, &mut report).is_ok());
+    }
+
+    #[test]
+    fn media_with_validation_lists_what_was_copied_and_still_verifies() {
+        let dir = Scratch::new("validate");
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collected = events.clone();
+        let mut sink: EventSink = Box::new(move |event| {
+            if let HelperEvent::Log { line, .. } = event {
+                collected.lock().expect("log").push(line);
+            }
+        });
+        let mut report = Reporter {
+            job_id: JobId::new(1),
+            sink: &mut sink,
+            step: 0,
+            total: 9,
+        };
+        let image = windows_image(&dir, true);
+        let mut plan =
+            plan_for(&image, &uefi_format(BootMode::Uefi), true, &mut report).expect("plan");
+        let root = dir.0.join("volume");
+        std::fs::create_dir(&root).expect("volume");
+        let cancel = CancellationToken::new();
+        let copies =
+            copy_iso_files(&mut plan, &root, &cancel, &mut report).expect("copy and finalize");
+
+        let list = std::fs::read_to_string(root.join("md5sum.txt")).expect("md5sum.txt");
+        let mut lines = list.lines();
+        assert_eq!(
+            lines.next(),
+            Some(format!("# md5sum_totalbytes = 0x{:x}", 1000 + 70_000 + 4096).as_str())
+        );
+        let names: Vec<_> = lines
+            .map(|line| line.split_once("  ./").expect("md5sum line").1)
+            .collect();
+        assert!(names.contains(&"efi/boot/bootx64_original.efi"));
+        assert!(!names.contains(&"efi/boot/bootx64.efi"));
+        assert_eq!(names.len(), 3);
+        assert!(root.join("efi/boot/bootx64_original.efi").is_file());
+        verify_copied_files(&copies, &root, &root, &cancel, &mut report).expect("verify");
+        let log = events.lock().expect("log").join("\n");
+        assert!(
+            log.contains("Runtime UEFI media validation: 1 boot loader (x64)"),
+            "{log}"
+        );
+        assert!(log.contains("Created md5sum.txt"), "{log}");
     }
 
     #[test]

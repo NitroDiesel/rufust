@@ -44,7 +44,8 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 use crate::engine::{
     self, boot_record_start, copy_iso_files, plan_iso_media, refuse_blocking_risks,
-    verify_copied_files, IsoMedia, Meter, RawDisk, Reporter, BAD_BLOCK_CHUNK, MIB, VERIFY_CHUNK,
+    verify_copied_files, IsoMedia, IsoOptions, Meter, RawDisk, Reporter, BAD_BLOCK_CHUNK, MIB,
+    VERIFY_CHUNK,
 };
 use crate::linux_media::{self, BootDisk, LinuxMediaPlan};
 use crate::windows_media::{self as winmedia, CopiedFile, Span};
@@ -358,6 +359,7 @@ pub fn execute(
             verification,
             bad_blocks,
             windows_customization,
+            uefi_media_validation,
             ..
         } => {
             let file = source_file
@@ -371,6 +373,7 @@ pub fn execute(
                     format,
                     verification: *verification,
                     bad_blocks: *bad_blocks,
+                    uefi_validation: *uefi_media_validation,
                     customization: windows_customization
                         .as_deref()
                         .filter(|options| !options.is_empty()),
@@ -1016,6 +1019,8 @@ struct MediaOptions<'a> {
     format: &'a FormatSpec,
     verification: VerificationLevel,
     bad_blocks: Option<BadBlockPasses>,
+    /// Runtime UEFI media validation.
+    uefi_validation: bool,
     customization: Option<&'a WindowsCustomization>,
 }
 
@@ -1030,6 +1035,7 @@ fn write_iso_media(
         format,
         verification,
         bad_blocks,
+        uefi_validation,
         customization,
     } = options;
     let cancel = target.cancel;
@@ -1038,7 +1044,10 @@ fn write_iso_media(
         source,
         source_path,
         format,
-        customization,
+        IsoOptions {
+            customization,
+            validate: uefi_validation,
+        },
         target.identity.size_bytes,
         target.geometry(),
         report,

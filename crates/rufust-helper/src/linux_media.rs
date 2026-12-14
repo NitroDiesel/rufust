@@ -26,6 +26,7 @@ use rufust_image::isofs::IsoListing;
 use rufust_image::linux::{self, LinuxBoot};
 
 use crate::syslinux::{self, Ldlinux};
+use crate::uefi_validation;
 use crate::windows_media::{self as winmedia, CopiedFile, Layout, Requirements};
 use crate::{check_cancel, HelperError};
 
@@ -60,6 +61,10 @@ pub(crate) struct LinuxMediaPlan {
     usb_label: String,
     /// Apply upstream's Red Hat 8+ `inst.stage2` -> `inst.repo` fix.
     red_hat_repo: bool,
+    /// Runtime UEFI media validation, when asked for.
+    validation: Option<uefi_validation::Plan>,
+    /// The data volume's file system, for what the log says about the copy.
+    filesystem: FileSystem,
 }
 
 /// The general shape of file-copy media: a bootable FAT32, NTFS, or exFAT
@@ -210,18 +215,30 @@ fn red_hat_derivative(label: &str) -> bool {
         || digit_after("MIRACLE-LINUX-", b"89")
 }
 
+/// The image the plan is for, besides its files.
+#[derive(Clone, Copy)]
+pub(crate) struct Source<'a> {
+    /// The image file name, which upstream consults for netinstall media.
+    pub(crate) name: &'a str,
+    /// Runtime UEFI media validation was asked for.
+    pub(crate) validate: bool,
+}
+
 /// Check a non-Windows image against the target and plan the layout,
-/// before anything is written. `source_name` is the image file name, which
-/// upstream consults for netinstall media.
+/// before anything is written.
 pub(crate) fn plan(
     mut iso: File,
     listing: IsoListing,
     format: &rufust_helper_protocol::FormatSpec,
+    source: Source<'_>,
     disk_size: u64,
     geometry: Geometry,
-    source_name: &str,
     log: &mut dyn FnMut(String),
 ) -> Result<LinuxMediaPlan, HelperError> {
+    let Source {
+        name: source_name,
+        validate,
+    } = source;
     let needs = requirements(format.filesystem, format.scheme, format.boot_mode)?;
     let sector = u64::from(geometry.sector_size);
     let iso_label = rufust_image::iso_volume_label(&mut iso).map_err(|error| {
@@ -274,6 +291,20 @@ pub(crate) fn plan(
     }
     let red_hat_repo =
         iso_label.as_deref().is_some_and(red_hat_derivative) && !source_name.contains("netinst");
+    // Upstream offers the option for any image a UEFI firmware can boot; the
+    // loaders may come from the image's FAT boot image rather than its tree.
+    let validation = if validate {
+        Some(crate::engine::plan_validation(
+            &listing,
+            None,
+            boot.efi_image
+                .as_ref()
+                .is_some_and(|image| !image.loaders.is_empty()),
+            log,
+        )?)
+    } else {
+        None
+    };
     log(format!(
         "ISO file copy: {} files, {} MiB, {}{}",
         listing.entries.iter().filter(|entry| !entry.is_dir).count(),
@@ -292,6 +323,8 @@ pub(crate) fn plan(
         iso_label,
         usb_label: format.filesystem.volume_label(&format.label),
         red_hat_repo,
+        validation,
+        filesystem: format.filesystem,
     })
 }
 
@@ -340,6 +373,11 @@ impl LinuxMediaPlan {
         self.copy.total_bytes
     }
 
+    /// The plan for runtime UEFI media validation, when it was asked for.
+    pub(crate) fn validation(&self) -> Option<&uefi_validation::Plan> {
+        self.validation.as_ref()
+    }
+
     /// Copy the image into the mounted data volume at `root`, then add what
     /// the boot loaders need. Returns every file written, for verification;
     /// `ldlinux.sys` is recorded later, once it has been patched.
@@ -367,8 +405,22 @@ impl LinuxMediaPlan {
                 .collect(),
             udf: self.listing.udf,
         };
-        let mut copies =
-            winmedia::copy_listing(&mut self.iso, &listing, &self.copy, root, cancel, progress)?;
+        let (mut copies, report) = winmedia::copy_listing_with(
+            &mut self.iso,
+            &listing,
+            &self.copy,
+            root,
+            cancel,
+            winmedia::CopyOptions {
+                md5: self.validation.is_some(),
+            },
+            progress,
+        )?;
+        if self.filesystem == FileSystem::Ntfs {
+            if let Some(line) = report.summary() {
+                log(format!("WARNING: {line}"));
+            }
+        }
         check_cancel(cancel)?;
         if self.boot.efi_image.is_some() {
             self.extract_efi_image(root, &mut copies, log)?;
@@ -445,6 +497,11 @@ impl LinuxMediaPlan {
             std::fs::rename(&path, &original)?;
             for copy in copies.iter_mut().filter(|copy| copy.path == path) {
                 copy.path = original.clone();
+                // A generated md5sum.txt lists the file under its new name:
+                // the file Rufust adds at syslinux.cfg is not the image's.
+                if copy.list_as.is_some() {
+                    copy.list_as = Some("syslinux.org".into());
+                }
             }
         }
         if !path.exists() {
@@ -558,7 +615,8 @@ impl LinuxMediaPlan {
                     .open(&copy.path)?;
                 output.write_all(patched.as_bytes())?;
                 output.sync_all()?;
-                *copy = CopiedFile::of(copy.path.clone(), patched.as_bytes());
+                // Keep the record's place in md5sum.txt, with the patched sum.
+                copy.rewrite(patched.as_bytes());
             }
         }
         Ok(())
@@ -859,6 +917,15 @@ mod tests {
         image: Vec<u8>,
         format: &rufust_helper_protocol::FormatSpec,
     ) -> Result<LinuxMediaPlan, HelperError> {
+        planned_with(dir, image, format, false)
+    }
+
+    fn planned_with(
+        dir: &TempDir,
+        image: Vec<u8>,
+        format: &rufust_helper_protocol::FormatSpec,
+        validate: bool,
+    ) -> Result<LinuxMediaPlan, HelperError> {
         let path = dir.0.join("live.iso");
         std::fs::write(&path, image).expect("write fixture");
         let mut iso = File::open(&path).expect("open fixture");
@@ -869,9 +936,12 @@ mod tests {
             iso,
             listing,
             format,
+            Source {
+                name: "live.iso",
+                validate,
+            },
             2 * 1024 * 1024 * 1024,
             Geometry::new(512, 63),
-            "live.iso",
             &mut |_| {},
         )
     }
@@ -1061,6 +1131,69 @@ mod tests {
         assert!(grub.contains("CDLABEL=LIVE\\x20MEDIA"), "{grub}");
         assert!(log.iter().any(|line| line.contains("Patched")), "{log:?}");
         // The records describe what is on the volume now.
+        winmedia::verify_copies(&copies, &root, &root, &cancel, &mut |_| {}).expect("verify");
+    }
+
+    /// Runtime UEFI media validation on Linux media: the sums are of the
+    /// bytes written, a boot configuration patched for the USB label is
+    /// listed with its patched sum, and only the image's own files are listed
+    /// (not the Syslinux files Rufust adds).
+    #[test]
+    fn runtime_validation_lists_the_patched_configs_at_their_final_sums() {
+        use md5::{Digest as _, Md5};
+
+        let dir = TempDir::new("validate");
+        let dual = spec(
+            FileSystem::Fat32,
+            PartitionScheme::Mbr,
+            BootMode::Dual,
+            "LIVE MEDIA",
+        );
+        let mut plan = planned_with(&dir, live_image("4.07", "2.12"), &dual, true).expect("plan");
+        assert!(plan.validation().is_some());
+        let root = dir.0.join("volume");
+        std::fs::create_dir(&root).expect("volume");
+        let cancel = CancellationToken::new();
+        let mut copies = plan
+            .copy_files(&root, &cancel, &mut |_, _| {}, &mut |_| {})
+            .expect("copy");
+        let mut log = Vec::new();
+        uefi_validation::finalize(
+            &root,
+            plan.validation().expect("validation"),
+            &mut copies,
+            &mut |line| log.push(line),
+        )
+        .expect("finalize");
+
+        let list = std::fs::read_to_string(root.join("md5sum.txt")).expect("md5sum.txt");
+        let mut lines = list.lines();
+        let header = lines.next().expect("header");
+        let (mut total, mut names) = (0u64, Vec::new());
+        for line in lines {
+            let (sum, name) = line.split_once("  ./").expect("md5sum line");
+            let bytes = std::fs::read(root.join(name)).expect("listed file");
+            assert_eq!(sum, crate::hex_lower(&Md5::digest(&bytes)), "{name}");
+            total += bytes.len() as u64;
+            names.push(name.to_owned());
+        }
+        assert_eq!(header, format!("# md5sum_totalbytes = 0x{total:x}"));
+        // The patched configuration is listed with the patched bytes.
+        let isolinux = std::fs::read(root.join("isolinux/isolinux.cfg")).expect("isolinux.cfg");
+        assert!(String::from_utf8_lossy(&isolinux).contains("LIVE\\x20MEDIA"));
+        assert!(names.iter().any(|name| name == "isolinux/isolinux.cfg"));
+        // The loader moved aside is listed as moved, and the validator is not.
+        assert!(names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("efi/boot/bootx64_original.efi")));
+        assert!(!names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("efi/boot/bootx64.efi")));
+        // What Rufust made is not the image's to list.
+        assert!(!names
+            .iter()
+            .any(|name| name == "ldlinux.sys" || name == "syslinux.cfg" || name == "md5sum.txt"));
+        assert!(log.iter().any(|line| line.contains("Created md5sum.txt")));
         winmedia::verify_copies(&copies, &root, &root, &cancel, &mut |_| {}).expect("verify");
     }
 

@@ -122,6 +122,12 @@ dialog, and UAC. The Windows zip ships `LICENSE.txt` and this file.
   Setup wrapper (`res/setup/setup_x64.exe`, `setup_arm64.exe`) and its source
   `setup.c` (GPL-3.0-or-later), unchanged. Digests are in `PROVENANCE.md`
   there; a unit test pins them.
+- `crates/rufust-helper/assets/uefi-md5sum/`: the unchanged contents of
+  upstream Rufus `res/md5/`: the uefi-md5sum 1.1 validation bootloaders
+  (GPL-2.0) for the optional runtime UEFI media validation. aa64, ia32, and
+  x64 are Secure Boot signed. Source: <https://github.com/pbatard/uefi-md5sum>.
+  Digests are in `PROVENANCE.md` there; a unit test pins them. They are copied
+  onto the media Rufust writes, never linked into Rufust.
 - `crates/rufust-boot/assets/freedos/`: the unchanged contents of upstream
   Rufus `res/freedos/`, which upstream took from FreeDOS 1.4
   (`FD14-FullUSB.zip`): `KERNEL.SYS` (kernel, with upstream's FORCELBA
