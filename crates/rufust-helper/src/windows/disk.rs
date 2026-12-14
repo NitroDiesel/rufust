@@ -25,9 +25,9 @@ use windows_sys::Win32::System::Ioctl::{
     CREATE_DISK, CREATE_DISK_0, CREATE_DISK_GPT, CREATE_DISK_MBR, DRIVE_LAYOUT_INFORMATION_EX_0,
     DRIVE_LAYOUT_INFORMATION_GPT, DRIVE_LAYOUT_INFORMATION_MBR, FSCTL_ALLOW_EXTENDED_DASD_IO,
     FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, FSCTL_UNLOCK_VOLUME, IOCTL_DISK_CREATE_DISK,
-    IOCTL_DISK_SET_DRIVE_LAYOUT_EX, IOCTL_DISK_UPDATE_PROPERTIES, PARTITION_INFORMATION_EX,
-    PARTITION_INFORMATION_EX_0, PARTITION_INFORMATION_GPT, PARTITION_INFORMATION_MBR,
-    PARTITION_STYLE_GPT, PARTITION_STYLE_MBR, PARTITION_STYLE_RAW,
+    IOCTL_DISK_DELETE_DRIVE_LAYOUT, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, IOCTL_DISK_UPDATE_PROPERTIES,
+    PARTITION_INFORMATION_EX, PARTITION_INFORMATION_EX_0, PARTITION_INFORMATION_GPT,
+    PARTITION_INFORMATION_MBR, PARTITION_STYLE_GPT, PARTITION_STYLE_MBR, PARTITION_STYLE_RAW,
 };
 
 use crate::{check_cancel, HelperError};
@@ -177,6 +177,17 @@ impl Disk {
         let _ = ioctl(&self.file, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
     }
 
+    /// Remove every partition and let Windows re-read the empty table.
+    /// Returns whether the table was removed.
+    fn clear_layout(&self) -> bool {
+        if self.confirm().is_err() {
+            return false;
+        }
+        let cleared = ioctl(&self.file, IOCTL_DISK_DELETE_DRIVE_LAYOUT, &[], &mut []).is_ok();
+        self.rescan();
+        cleared
+    }
+
     /// Zero the first and last MiB: old partition tables, the backup GPT,
     /// and stale file system signatures.
     fn wipe_ends(&self) -> Result<(), HelperError> {
@@ -301,12 +312,20 @@ pub(crate) fn cycle_volume(volume: &Volume) -> Result<(), HelperError> {
 ///
 /// The disk number is read from the open handle on every poll. A device that
 /// inherited the number after the target was removed does not match.
+///
+/// Halfway through, Windows is asked once more to re-read the partition
+/// table, as upstream refreshes the layout before it waits. A partition that
+/// still gets no volume blocks raw writes to its sectors (error 433) for as
+/// long as it exists, so on timeout the partition table is emptied and the
+/// next attempt starts from a disk with no partitions.
 pub(crate) fn wait_for_volume(
     disk: &Disk,
     offset: u64,
     cancel: &CancellationToken,
 ) -> Result<Volume, HelperError> {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(20);
+    let mut rescanned = false;
     loop {
         check_cancel(cancel)?;
         disk.confirm()?;
@@ -340,11 +359,20 @@ pub(crate) fn wait_for_volume(
             } else {
                 seen.join("; ")
             };
+            let cleared = if disk.clear_layout() {
+                "; its partitions were removed"
+            } else {
+                ""
+            };
             return Err(HelperError::Operation(format!(
                 "Windows did not create a volume for the new partition at byte {offset} \
-                 of disk {} within 20 s (volumes on that disk: {seen})",
+                 of disk {} within 20 s (volumes on that disk: {seen}){cleared}",
                 disk.number
             )));
+        }
+        if !rescanned && start.elapsed() >= Duration::from_secs(10) {
+            disk.rescan();
+            rescanned = true;
         }
         std::thread::sleep(Duration::from_millis(250));
     }
