@@ -29,7 +29,7 @@ packaging/debian/changelog|^rufust \(@V@-1\)
 packaging/metainfo/io.github.nitrodiesel.rufust.metainfo.xml|<release version="@V@"
 docs/CAPABILITIES.md|^## Changes in @V@
 docs/PROJECT_CONTEXT.md|^## Current baseline: @V@
-.github/workflows/release.yml|New in @V@:
+.github/workflows/release.yml|## What's new in @V@
 LIST
 }
 

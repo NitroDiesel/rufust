@@ -20,7 +20,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  PACKAGE_VERSION: 1.2.2
+  PACKAGE_VERSION: 1.3.0
 
 jobs:
   debian:
@@ -423,53 +423,53 @@ jobs:
             test "$GITHUB_REF_NAME" = "release/$tag"
           fi
           version="${tag#v}"
+          # GitHub shows every line break in release notes: keep each
+          # paragraph and list item on one line.
           cat > /tmp/release-notes.md <<'EOF'
-          Rufust is a stable Linux and Windows release within its documented
-          capability set. It is an independent port and is not produced,
-          endorsed, or supported by the upstream Rufus project.
+          Rufust is an independent Linux and Windows port inspired by Rufus. It is not produced, endorsed, or supported by the upstream Rufus project.
 
-          New in 1.2.2: Windows hardening. Rufust loads DLLs from System32
-          only, needs no Visual C++ runtime, rechecks the target disk before
-          every write, and never erases the drive it runs from. A
-          settings.conf beside rufust.exe makes a portable copy, and local
-          account names may contain dots again.
+          ## What's new in 1.3.0
 
-          Since 1.2.1: an ordinary USB flash drive is no longer flagged as
-          unusual. The device warning appears only for unusual targets, such
-          as an internal disk, an external hard disk or SSD, or a read-only
-          drive, and names the reason.
+          ### More kinds of boot drives
+          - **FreeDOS** boot drives, with the keyboard layout and code page of your locale.
+          - **Linux and other ISOs** are copied file by file (ISO Image mode), with Syslinux or GRUB for BIOS boot when the image uses a supported version. For ISOHybrid images, Start asks whether to use ISO Image mode (recommended) or DD Image mode.
+          - **Windows ISOs on FAT32**: an `install.wim` over 4 GB is split into `.swm` parts, as Rufus does.
 
-          Since 1.2.0: Rufust runs on Windows 10 and 11 (x64), with an
-          installer and a portable download. The window stays unprivileged;
-          each operation runs in an elevated worker after one UAC approval.
-          On Windows, ext2/3/4 and ReFS creation are not offered. The Windows
-          downloads are not code-signed yet, so SmartScreen may ask you to
-          confirm the first launch. Linux behavior is unchanged.
+          ### Options from Rufus 4.16
+          - **Windows CA 2023 signed bootloaders**, in the Windows User Experience dialog, for Windows 11 build 26200 and later.
+          - **Runtime UEFI media validation** (Expert): at boot, the drive checks its own files before it starts the original loader.
+          - **Add fixes for old BIOSes** (Expert), and the **Rufus MBR**, now the default for Windows and FreeDOS drives. Alt+A switches back to the Windows 7 MBR.
+          - **Check for bad blocks** with one, two or four passes (SLC, MLC or TLC).
+          - **Create extended label and icon files** (`autorun.inf` and `autorun.ico`).
 
-          Download the package for your x86_64 system:
+          ### Conveniences
+          - Drop an image on the window to select it.
+          - Save the log from the Log window. Ctrl+P keeps each session's log in `rufust.log`.
+          - The Advanced section, expert mode, the persistent log and your chosen theme are remembered.
+          - Rufus key chords work: Ctrl+L, Ctrl+P, Alt+F, Ctrl+Alt+E and Ctrl+Alt+D.
 
-          - Debian/Ubuntu: `sudo apt install ./rufust_*_amd64.deb`
-          - Fedora: `sudo dnf install ./rufust-*.x86_64.rpm`
-          - Arch Linux: `sudo pacman -U ./rufust-*-x86_64.pkg.tar.zst`
-          - Portable desktop: `chmod +x ./rufust-*.AppImage && ./rufust-*.AppImage`
-          - Windows 10/11 (x64): run the installer
-            `rufust-*-windows-x86_64-setup.exe`, or run the portable
-            `rufust-*-windows-x86_64.exe` directly; Windows asks for
-            administrator approval at Start.
+          ### Fixes
+          - Rufust no longer crashes when it opens a dialog while a screen reader or other accessibility tool is running (#40).
+          - Windows: writing over a drive that already holds Rufust media is more reliable, and a format that Windows briefly blocks is retried.
 
-          The AppImage runs on x86_64 glibc 2.28+ desktops. If FUSE is not
-          available, add `--appimage-extract-and-run`. For security, the
-          AppImage does not contain privileged code: writing and
-          formatting require the matching native package's root-owned helper.
+          ## Download
 
-          Verify the download first with `sha256sum -c SHA256SUMS` (on
-          Windows, compare `Get-FileHash` with the matching line).
+          | System | File | How to run it |
+          | --- | --- | --- |
+          | Windows 10/11 (x64) | `rufust-*-windows-x86_64-setup.exe` | Run the installer |
+          | Windows 10/11 (x64), portable | `rufust-*-windows-x86_64.exe` | Run it from anywhere; nothing is installed |
+          | Debian/Ubuntu | `rufust_*_amd64.deb` | `sudo apt install ./rufust_*_amd64.deb` |
+          | Fedora | `rufust-*.x86_64.rpm` | `sudo dnf install ./rufust-*.x86_64.rpm` |
+          | Arch Linux | `rufust-*-x86_64.pkg.tar.zst` | `sudo pacman -U ./rufust-*-x86_64.pkg.tar.zst` |
+          | Any x86_64 Linux desktop (glibc 2.28+) | `rufust-*-x86_64.AppImage` | `chmod +x ./rufust-*.AppImage && ./rufust-*.AppImage` |
 
-          This release supports safe formatting and raw, compressed-raw,
-          ISOHybrid, and standalone VHD/VHDX writing with verification.
-          Linux native packages install qemu-nbd, nbdinfo, and nbdcopy for
-          conversion. Review the project capability matrix before performing
-          destructive operations.
+          **Windows:** Windows asks once for administrator approval when you start an operation. The downloads are not code-signed yet, so SmartScreen may ask you to confirm the first launch. ext2/3/4 and ReFS formatting are not available on Windows.
+
+          **AppImage:** it writes through the udisks2 service that desktop distributions already run, so it needs nothing installed and contains no privileged code. If FUSE is not available, add `--appimage-extract-and-run`.
+
+          **Verify your download:** run `sha256sum -c SHA256SUMS` on Linux, or compare `Get-FileHash` with the matching line on Windows.
+
+          Before writing to a drive, review the [capability matrix](https://github.com/NitroDiesel/rufust/blob/main/docs/CAPABILITIES.md).
           EOF
 
           if gh release view "$tag" \
