@@ -224,68 +224,78 @@ pub(crate) fn format_volume(
     let root = wide(volume.trim_end_matches('\\'));
     let file_system = wide(name);
     let label = wide(label);
-    CANCELLED.store(false, Ordering::Relaxed);
-    SUCCEEDED.store(false, Ordering::Relaxed);
-    FAILURE.store(0, Ordering::Relaxed);
-    PERCENT.store(0, Ordering::Relaxed);
-    if let Ok(mut output) = OUTPUT.lock() {
-        output.clear();
-    }
-    if let Ok(mut token) = CANCEL_TOKEN.lock() {
-        *token = Some(cancel.clone());
-    }
-
-    let worker = std::thread::scope(|scope| {
-        let handle = scope.spawn(|| {
-            // SAFETY: all strings are NUL-terminated and outlive the call.
-            unsafe {
-                format_ex(
-                    root.as_ptr(),
-                    if removable {
-                        REMOVABLE_MEDIA
-                    } else {
-                        FIXED_MEDIA
-                    },
-                    file_system.as_ptr(),
-                    label.as_ptr(),
-                    i32::from(quick),
-                    // 0 asks for the default cluster size, which UDF requires.
-                    match filesystem {
-                        FileSystem::Udf => 0,
-                        _ => cluster_size.unwrap_or(0),
-                    },
-                    callback,
-                )
-            }
-        });
-        let mut last = u32::MAX;
-        while !handle.is_finished() {
-            let percent = PERCENT.load(Ordering::Relaxed);
-            if percent != last {
-                progress(percent);
-                last = percent;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+    let mut attempt = 1;
+    loop {
+        CANCELLED.store(false, Ordering::Relaxed);
+        SUCCEEDED.store(false, Ordering::Relaxed);
+        FAILURE.store(0, Ordering::Relaxed);
+        PERCENT.store(0, Ordering::Relaxed);
+        if let Ok(mut output) = OUTPUT.lock() {
+            output.clear();
         }
-        handle.join()
-    });
-    if let Ok(mut token) = CANCEL_TOKEN.lock() {
-        *token = None;
-    }
-    if worker.is_err() {
-        return Err(HelperError::Operation("the format provider crashed".into()));
-    }
-    if CANCELLED.load(Ordering::Relaxed) {
-        return Err(HelperError::Cancelled);
-    }
-    if !SUCCEEDED.load(Ordering::Relaxed) {
+        if let Ok(mut token) = CANCEL_TOKEN.lock() {
+            *token = Some(cancel.clone());
+        }
+
+        let worker = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                // SAFETY: all strings are NUL-terminated and outlive the call.
+                unsafe {
+                    format_ex(
+                        root.as_ptr(),
+                        if removable {
+                            REMOVABLE_MEDIA
+                        } else {
+                            FIXED_MEDIA
+                        },
+                        file_system.as_ptr(),
+                        label.as_ptr(),
+                        i32::from(quick),
+                        // 0 asks for the default cluster size, which UDF requires.
+                        match filesystem {
+                            FileSystem::Udf => 0,
+                            _ => cluster_size.unwrap_or(0),
+                        },
+                        callback,
+                    )
+                }
+            });
+            let mut last = u32::MAX;
+            while !handle.is_finished() {
+                let percent = PERCENT.load(Ordering::Relaxed);
+                if percent != last {
+                    progress(percent);
+                    last = percent;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            handle.join()
+        });
+        if let Ok(mut token) = CANCEL_TOKEN.lock() {
+            *token = None;
+        }
+        if worker.is_err() {
+            return Err(HelperError::Operation("the format provider crashed".into()));
+        }
+        if CANCELLED.load(Ordering::Relaxed) {
+            return Err(HelperError::Cancelled);
+        }
+        if SUCCEEDED.load(Ordering::Relaxed) {
+            break;
+        }
+        let failure = FAILURE.load(Ordering::Relaxed);
+        if attempt < FORMAT_ATTEMPTS && is_transient(failure) {
+            attempt += 1;
+            wait_before_retry(cancel)?;
+            continue;
+        }
         let printed = OUTPUT
             .lock()
             .map(|output| output.trim().replace('\n', "; "))
             .unwrap_or_default();
         return Err(HelperError::Operation(format!(
             "{name} formatting failed: {}{}",
-            failure_reason(FAILURE.load(Ordering::Relaxed)),
+            failure_reason(failure),
             if printed.is_empty() {
                 String::new()
             } else {
@@ -294,6 +304,29 @@ pub(crate) fn format_volume(
         )));
     }
     progress(100);
+    Ok(())
+}
+
+/// How many times a format is tried, and the pause between tries: upstream's
+/// `WRITE_RETRIES` and `WRITE_TIMEOUT`.
+const FORMAT_ATTEMPTS: u32 = 4;
+const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Failures that pass once Windows lets go of a new volume, which another
+/// program (Explorer, an indexer, antivirus) can briefly hold open. Upstream
+/// retries every failure; the others here would fail again the same way.
+fn is_transient(failure: u32) -> bool {
+    matches!(failure, FCC_VOLUME_IN_USE | FCC_DEVICE_NOT_READY)
+}
+
+fn wait_before_retry(cancel: &CancellationToken) -> Result<(), HelperError> {
+    let deadline = std::time::Instant::now() + RETRY_PAUSE;
+    while std::time::Instant::now() < deadline {
+        if cancel.is_requested() {
+            return Err(HelperError::Cancelled);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     Ok(())
 }
 
@@ -322,6 +355,25 @@ mod tests {
             "FCC_UNKNOWN24 is not the alignment violation"
         );
         FAILURE.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn only_a_busy_or_unready_volume_is_formatted_again() {
+        assert!(is_transient(FCC_VOLUME_IN_USE));
+        assert!(is_transient(FCC_DEVICE_NOT_READY));
+        for lasting in [
+            FCC_ACCESS_DENIED,
+            FCC_MEDIA_WRITE_PROTECTED,
+            FCC_BAD_LABEL,
+            FCC_VOLUME_TOO_SMALL,
+            FCC_ALIGNMENT_VIOLATION,
+            0,
+        ] {
+            assert!(
+                !is_transient(lasting),
+                "{lasting:#x} fails the same way again"
+            );
+        }
     }
 
     #[test]

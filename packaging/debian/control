@@ -2,7 +2,7 @@ Source: rufust
 Section: utils
 Priority: optional
 Maintainer: Rufust contributors <rufust@users.noreply.github.com>
-Build-Depends: debhelper-compat (= 13), cargo, rustc (>= 1.85), pkg-config,
+Build-Depends: debhelper-compat (= 13), cargo, rustc (>= 1.88), pkg-config,
  libfontconfig1-dev, libfreetype-dev, libxkbcommon-dev, libwayland-dev,
  libx11-dev, libxcb1-dev
 Standards-Version: 4.6.2

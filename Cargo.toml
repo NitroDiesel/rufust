@@ -21,7 +21,7 @@ resolver = "2"
 [workspace.package]
 version = "1.2.2"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "GPL-3.0-or-later"
 authors = ["Rufust contributors"]
 repository = "https://github.com/NitroDiesel/rufust"

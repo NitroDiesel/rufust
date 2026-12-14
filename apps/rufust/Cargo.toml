@@ -22,11 +22,15 @@ rufust-helper = { path = "../../crates/rufust-helper" }
 rufust-platform = { path = "../../crates/rufust-platform" }
 rufust-image = { path = "../../crates/rufust-image" }
 rufust-boot = { path = "../../crates/rufust-boot" }
-slint = { version = "=1.9.2", default-features = false, features = ["backend-winit", "renderer-femtovg", "std", "accessibility", "compat-1-2"] }
-i-slint-backend-winit = { version = "=1.9.2", default-features = false }
+slint = { version = "=1.15.1", default-features = false, features = ["backend-winit", "renderer-femtovg", "std", "accessibility", "compat-1-2"] }
+i-slint-backend-winit = { version = "=1.15.1", default-features = false }
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Slint finds system fonts through fontconfig. Load it at run time, as winit
+# loads the display libraries, so the binary still links only glibc and the
+# AppImage starts on hosts and containers without it.
+i-slint-common = { version = "=1.15.1", default-features = false, features = ["fontconfig-dlopen"] }
 ashpd = "=0.9.3"
 pollster = "=0.3.0"
 
@@ -48,7 +52,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [build-dependencies]
-slint-build = "=1.9.2"
+slint-build = "=1.15.1"
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"

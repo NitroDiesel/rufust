@@ -4,7 +4,8 @@
 
 Minimum build dependencies:
 
-- Rust stable toolchain (`cargo`, `rustc`)
+- Rust 1.88 or newer (`cargo`, `rustc`); `rust-toolchain.toml` pins 1.88.0,
+  the minimum Slint 1.15 supports
 - `pkg-config`
 - Fontconfig, FreeType, libxkbcommon, and Wayland/X11 development files for Slint's native platform backend
 - udisks2 at runtime for writing and formatting (the native helper with polkit
@@ -22,6 +23,23 @@ The desktop pins a direct winit-backend dependency to the same version as Slint
 to set the initial native window size before creating the OpenGL drawable. It
 reuses the existing renderer dependencies. Keep the Rust initial dimensions and
 Slint preferred dimensions together when changing the default window size.
+
+Slint is pinned to 1.15.1 (`slint`, `i-slint-backend-winit`, `slint-build`, and
+`i-slint-common`, all with `=`), with AccessKit accessibility enabled. Slint
+1.9.2's AccessKit aborted the app when a dialog opened while a screen reader or
+other assistive technology was reading the window
+([#40](https://github.com/NitroDiesel/rufust/issues/40)). On Linux, Slint finds
+fonts through fontconfig; the `fontconfig-dlopen` feature of `i-slint-common`
+loads `libfontconfig.so.1` at run time, as winit loads the display libraries,
+so the binary links only glibc and the AppImage's `--version` check still runs
+in bare containers. Check `ldd` output after a Slint upgrade.
+
+Update the lockfile with Cargo's MSRV-aware resolver so no dependency needs a
+newer Rust than the pinned toolchain:
+
+```sh
+CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo update -p slint
+```
 
 The X11 startup regression requires Xvfb, xauth, xdotool, ImageMagick, Mesa,
 libxkbcommon-x11, and a session D-Bus launcher. Ubuntu's `libxkbcommon-dev` does
@@ -158,8 +176,12 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
 From an elevated PowerShell, `scripts\windows\vhd-tests.ps1` runs the
-end-to-end tests on throwaway VHDX disks (see [Windows](WINDOWS.md)). CI runs
-the same steps on `windows-2022`.
+end-to-end tests on throwaway VHDX disks (see [Windows](WINDOWS.md)).
+`scripts\windows\accessibility-tests.ps1 target\release\rufust.exe` runs
+unelevated in a desktop session: it reads the window through UI Automation, as
+Narrator does, while it opens and closes dialogs. CI runs the other steps on
+`windows-2022`; it cannot run this one, because its runners have no OpenGL for
+the window.
 
 The release workflow's Windows job publishes the bare executable as the
 portable `rufust-<version>-windows-x86_64.exe`, as upstream Rufus does. It
