@@ -85,7 +85,16 @@ Blocked only on Windows: ext2/3/4 creation (no Windows formatter) and ReFS
 creation (only Pro for Workstations, Enterprise, and Server editions allow it,
 through VDS).
 
-## Unreleased
+## Changes in 1.3.0
+
+New boot media: FreeDOS drives in upstream's layout, and Windows ISOs on FAT32
+with an `install.wim` over 4 GB split into `.swm` parts. New options from
+Rufus 4.16: the Windows CA 2023 signed bootloaders, "Add fixes for old BIOSes"
+with the Rufus MBR as the default (Alt+A for the Windows 7 MBR), one, two, or
+four bad-block passes, and extended label and icon files; see the table above
+for each. Dialogs no longer crash while an accessibility tool is running
+(Slint 1.15.1). On Windows, a format that fails because the new volume is
+briefly in use is retried, as upstream retries it.
 
 Desktop conveniences from upstream Rufus: drop an image on the window to select
 it; save the log from the Log window and, with Ctrl+P, keep each session's log

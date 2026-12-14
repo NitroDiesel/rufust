@@ -1,3 +1,16 @@
+rufust (1.3.0-1) unstable; urgency=medium
+
+  * FreeDOS boot drives; Linux and other ISOs in ISO Image (file copy) mode;
+    install.wim over 4 GB split into .swm parts on FAT32.
+  * Rufus 4.16 options: Windows CA 2023 bootloaders, runtime UEFI media
+    validation, fixes for old BIOSes and the Rufus MBR, bad-block passes,
+    extended label and icon files.
+  * Drop an image to select it, savable and persistent log, remembered
+    settings and Rufus key chords.
+  * No crash on dialogs while an accessibility tool runs (Slint 1.15.1).
+
+ -- Rufust contributors <rufust@users.noreply.github.com>  Mon, 14 Dec 2026 00:00:00 +0800
+
 rufust (1.2.2-1) unstable; urgency=medium
 
   * Windows: load DLLs from System32 only and link the C runtime statically.

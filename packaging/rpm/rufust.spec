@@ -1,5 +1,5 @@
 Name:           rufust
-Version:        1.2.2
+Version:        1.3.0
 Release:        1%{?dist}
 Summary:        Format and create bootable USB drives
 License:        GPL-3.0-or-later
@@ -58,6 +58,13 @@ done
 %{_datadir}/icons/hicolor/*/apps/io.github.nitrodiesel.rufust.png
 
 %changelog
+* Mon Dec 14 2026 Rufust contributors - 1.3.0-1
+- FreeDOS drives, Linux ISOs in ISO Image mode, FAT32 install.wim split
+- Rufus 4.16 options: CA 2023 bootloaders, runtime UEFI validation,
+  old-BIOS fixes and Rufus MBR, bad-block passes, extended label files
+- Dropped images, savable log, remembered settings, Rufus key chords
+- No crash on dialogs while an accessibility tool runs
+
 * Fri Dec 04 2026 Rufust contributors - 1.2.2-1
 - Windows: System32-only DLL loading, static C runtime, disk rechecks
 - Portable settings.conf; dots allowed in local account names
