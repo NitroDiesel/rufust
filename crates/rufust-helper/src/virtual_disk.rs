@@ -879,8 +879,10 @@ mod tests {
         assert!(converted.success(), "qemu-img convert");
         let backing = fixture.dir.join("loop.img");
         std::fs::write(&backing, vec![0u8; payload.len()]).expect("write loop backing");
+        // The helper rereads the partition table after a DD write. A loop
+        // without partition scanning rejects BLKRRPART with EINVAL.
         let attached = Command::new(losetup)
-            .args(["--find", "--show", "--"])
+            .args(["--find", "--show", "--partscan", "--"])
             .arg(&backing)
             .output()
             .expect("attach loop");
@@ -889,11 +891,6 @@ mod tests {
             .expect("loop name")
             .trim()
             .to_owned();
-        let detach = || {
-            let _ = Command::new(losetup)
-                .args(["--detach", "--", &node])
-                .status();
-        };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let user = InvokingUser::from_uid(65534).expect("nobody");
             let source_file = File::open(&vhd).expect("open VHD");
@@ -968,9 +965,10 @@ mod tests {
             let written = std::fs::read(&backing).expect("read loop backing");
             assert_eq!(written, payload);
         }));
-        detach();
+        let detached = Command::new(losetup).args(["--detach", &node]).status();
         if let Err(payload) = result {
             std::panic::resume_unwind(payload);
         }
+        assert!(detached.expect("detach loop").success(), "losetup detach");
     }
 }

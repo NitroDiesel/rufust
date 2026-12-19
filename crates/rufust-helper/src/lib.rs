@@ -2720,13 +2720,12 @@ mod tests {
             assert_eq!(inf.expect("autorun.inf"), autorun::inf(typed));
             assert_eq!(ico.expect("autorun.ico"), autorun::icon());
         }));
-        let _ = Command::new(losetup)
-            .args(["--detach", "--", &node])
-            .status();
+        let detached = Command::new(losetup).args(["--detach", &node]).status();
         let _ = std::fs::remove_dir_all(&directory);
         if let Err(panic) = result {
             std::panic::resume_unwind(panic);
         }
+        assert!(detached.expect("detach loop").success(), "losetup detach");
     }
 
     #[cfg(target_os = "linux")]
