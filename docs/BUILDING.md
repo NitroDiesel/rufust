@@ -17,6 +17,22 @@ cargo test
 cargo run
 ```
 
+After changing dependencies, run `cargo +stable audit --deny unsound --deny yanked`
+with cargo-audit 0.23.0. The dependency workflow checks lockfile and manifest
+pull requests and runs weekly. Review maintenance warnings separately.
+
+Linux CI saves the light and dark startup frames at normal and minimum
+window heights in the `linux-desktop-frames` artifact. The private loop
+device test also exercises an exclusive claim, a competing open, the
+surface test and read-back through the same descriptor.
+
+To compare copy timings, set `RUFUST_BENCH_DIR` to a writable test directory
+with spare space and run
+`cargo test -p rufust-helper measures_sync -- --ignored --nocapture`.
+The default workload includes 2,000 small files and a 1 GiB file. Keep
+per-file synchronization unless measurements on removable media and error
+handling tests support a change.
+
 Use `cargo build --release` for packaging. Do not run the complete GUI with `sudo`; privileged steps belong to udisks2 or the helper only.
 
 The desktop pins a direct winit-backend dependency to the same version as Slint
@@ -76,7 +92,7 @@ Distribution installers include the filesystem formatters below so the complete 
 
 | Feature | Executables/libraries | Debian/Ubuntu | Fedora | Arch |
 |---|---|---|---|---|
-| Core device/partition | `parted`, `blockdev`, `umount`, `swapoff`, `udevadm` | `parted util-linux udev` | `parted util-linux systemd-udev` | `parted util-linux systemd` |
+| Core device/partition | `parted`, `blockdev`, `umount`, `udevadm` | `parted util-linux udev` | `parted util-linux systemd-udev` | `parted util-linux systemd` |
 | FAT/FAT32 | `mkfs.fat` | `dosfstools` | `dosfstools` | `dosfstools` |
 | exFAT | `mkfs.exfat` | `exfatprogs` | `exfatprogs` | `exfatprogs` |
 | ext2/3/4 | `mke2fs` | `e2fsprogs` | `e2fsprogs` | `e2fsprogs` |
@@ -88,7 +104,7 @@ Package names can change; verify them against the distribution release being tar
 
 Native packages install `qemu-nbd`, `nbdinfo`, and `nbdcopy` so VHD/VHDX
 conversion is available after install: `qemu-utils libnbd-bin` on Debian/Ubuntu
-or `qemu-img libnbd` on Fedora/Arch. `bzip2` remains test-only. Host tools also
+or `qemu-img libnbd` on Fedora/Arch. `bzip2` is also needed for compressed `.bz2` images. Host tools also
 enable read-only desktop capacity inspection; writing additionally needs
 `nbdcopy`. AppImage users supply the host display stack; writes go through the
 host's udisks2. Run the desktop

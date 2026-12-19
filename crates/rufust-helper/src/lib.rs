@@ -77,6 +77,7 @@ mod virtual_disk;
 #[cfg(windows)]
 mod windows;
 mod windows_media;
+mod zip_image;
 
 #[cfg(target_os = "linux")]
 pub use udisks_engine::{execute_with_udisks, udisks_readiness, validate_udisks_request};
@@ -171,7 +172,6 @@ pub mod tools {
     pub const UDEVADM: &[&str] = &["/usr/bin/udevadm", "/usr/sbin/udevadm", "/sbin/udevadm"];
     pub const MOUNT: &[&str] = &["/usr/bin/mount", "/usr/sbin/mount", "/bin/mount"];
     pub const UMOUNT: &[&str] = &["/usr/bin/umount", "/usr/sbin/umount", "/bin/umount"];
-    pub const SWAPOFF: &[&str] = &["/usr/sbin/swapoff", "/usr/bin/swapoff", "/sbin/swapoff"];
     pub const BADBLOCKS: &[&str] = &[
         "/usr/sbin/badblocks",
         "/usr/bin/badblocks",
@@ -851,7 +851,9 @@ pub fn execute(
     };
     let source_file = match (&request.operation, invoking_user.as_ref()) {
         (HelperOperation::WriteMedia { source, .. }, Some(user)) => {
-            Some(bind_source(source, user)?)
+            let file = bind_source(source, user)?;
+            zip_image::check_source(&file, source, request.target.fingerprint.size_bytes)?;
+            Some(file)
         }
         _ => None,
     };
@@ -970,7 +972,7 @@ pub fn execute(
     }
     check_cancel(&options.cancel)?;
 
-    // Unmounting and swap deactivation change kernel state and create a race
+    // Unmounting changes kernel state and creates a race
     // window. Resolve the complete identity again immediately before opening
     // the destructive target.
     let observed = if options.dry_run {
@@ -986,10 +988,17 @@ pub fn execute(
     let exclusive = if options.dry_run {
         None
     } else {
+        // DD can keep a kernel-exclusive claim through read-back. Formatters
+        // must open child partitions themselves, so coordinate those via flock.
+        let claim = if matches!(request.operation, HelperOperation::WriteMedia { .. }) {
+            libc::O_EXCL
+        } else {
+            0
+        };
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | claim)
             .open(target_node)?;
         let opened = file.metadata()?;
         let observed = observed.as_ref().ok_or_else(|| {
@@ -1022,22 +1031,21 @@ pub fn execute(
             bad_blocks,
             ..
         } => {
-            if let Some(passes) = bad_blocks {
-                emit(
-                    &mut sink,
-                    progress(
-                        request.job_id,
-                        ProgressStage::TestingMedia,
+            if let (Some(passes), Some(file)) = (bad_blocks, exclusive.as_ref()) {
+                // badblocks(8) would need a second exclusive open. Use the
+                // same descriptor-based tester as the udisks2 engine instead.
+                udisks_engine::test_bad_blocks(
+                    *passes,
+                    file,
+                    request.target.fingerprint.size_bytes,
+                    &options.cancel,
+                    &mut engine::Reporter {
+                        job_id: request.job_id,
+                        sink: &mut sink,
                         step,
-                        Some(stages_total),
-                        Some("bad-blocks check".into()),
-                    ),
-                );
-                if !options.dry_run {
-                    run_badblocks(target_node, *passes, &options.cancel, &mut |pass| {
-                        emit_badblocks_pass(&mut sink, request.job_id, step, stages_total, pass)
-                    })?;
-                }
+                        total: stages_total,
+                    },
+                )?;
             }
             step += 1;
             check_cancel(&options.cancel)?;
@@ -1106,12 +1114,8 @@ pub fn execute(
                 ),
             );
             step += 1;
-            if !options.dry_run {
-                if let Some(file) = exclusive.as_ref() {
-                    file.sync_all()?;
-                }
-                flush_device(target_node, &options.cancel)?;
-                reread_partition_table(target_node, &options.cancel)?;
+            if let Some(file) = exclusive.as_ref() {
+                flush_and_reread(file, &options.cancel)?;
             }
 
             if *verification != VerificationLevel::None {
@@ -1129,8 +1133,10 @@ pub fn execute(
                     let receipt = receipt.as_ref().ok_or_else(|| {
                         HelperError::Operation("write receipt was not available".into())
                     })?;
-                    verify_device_hash(
-                        target_node,
+                    udisks_engine::verify_file_hash(
+                        exclusive.as_ref().ok_or_else(|| {
+                            HelperError::Operation("exclusive target handle missing".into())
+                        })?,
                         receipt.bytes_written,
                         &receipt.sha256,
                         &options.cancel,
@@ -1410,6 +1416,11 @@ fn unmount_target(
         .into_iter()
         .filter(|mount| mount_belongs_to_identity(mount, identity))
         .collect::<Vec<_>>();
+    if mounted.iter().any(|m| m.filesystem == "swap") {
+        return Err(HelperError::Revalidation(
+            "target contains active swap".into(),
+        ));
+    }
     mounted.sort_by_key(|mount| std::cmp::Reverse(mount.mount_point.as_os_str().len()));
     if !mounted.is_empty() {
         let umount = find_tool(tools::UMOUNT)?;
@@ -1426,23 +1437,6 @@ fn unmount_target(
         }
     }
 
-    let swaps = std::fs::read_to_string("/proc/swaps")?;
-    let swap_sources =
-        parse_swap_sources(&swaps).map_err(|message| HelperError::Revalidation(message.into()))?;
-    for source in swap_sources {
-        if node_is_device_or_partition(Path::new(source), &identity.node) {
-            let swapoff = find_tool(tools::SWAPOFF)?;
-            let mut command = Command::new(swapoff);
-            command.arg(source).env_clear();
-            let status = run_command(&mut command, cancel, "swapoff")?;
-            if !status.success() {
-                return Err(HelperError::Operation(format!(
-                    "could not disable swap on {source}"
-                )));
-            }
-        }
-    }
-
     if mount_records()?
         .iter()
         .any(|mount| mount_belongs_to_identity(mount, identity))
@@ -1452,50 +1446,6 @@ fn unmount_target(
         ));
     }
     Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn parse_swap_sources(input: &str) -> Result<Vec<&str>, &'static str> {
-    let mut lines = input.lines();
-    let header = lines.next().ok_or("swap state is empty")?;
-    let columns = header.split_whitespace().collect::<Vec<_>>();
-    if columns.len() < 5 || columns[0] != "Filename" {
-        return Err("swap state header is malformed");
-    }
-
-    let mut sources = Vec::new();
-    for line in lines {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let fields = line.split_whitespace().collect::<Vec<_>>();
-        if fields.len() < 5 {
-            return Err("swap state entry is malformed");
-        }
-        sources.push(fields[0]);
-    }
-    Ok(sources)
-}
-
-#[cfg(target_os = "linux")]
-fn node_is_device_or_partition(candidate: &Path, disk: &Path) -> bool {
-    let candidate = candidate.to_string_lossy();
-    let disk = disk.to_string_lossy();
-    if candidate == disk {
-        return true;
-    }
-    let suffix = candidate.strip_prefix(disk.as_ref()).unwrap_or_default();
-    if disk
-        .chars()
-        .last()
-        .is_some_and(|character| character.is_ascii_digit())
-    {
-        suffix
-            .strip_prefix('p')
-            .is_some_and(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
-    } else {
-        !suffix.is_empty() && suffix.chars().all(|character| character.is_ascii_digit())
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1792,6 +1742,22 @@ struct WriteSource<'a> {
 }
 
 #[cfg(target_os = "linux")]
+fn flush_and_reread(file: &File, cancel: &CancellationToken) -> Result<(), HelperError> {
+    file.sync_all()?;
+    // Use the handle owning the exclusive claim for both ioctls.
+    const BLKFLSBUF: libc::c_ulong = 0x1261;
+    const BLKRRPART: libc::c_ulong = 0x125f;
+    for command in [BLKFLSBUF, BLKRRPART] {
+        check_cancel(cancel)?;
+        // SAFETY: both commands take no pointer and the descriptor is live.
+        if unsafe { libc::ioctl(file.as_raw_fd(), command, 0) } < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn write_image(
     target: &File,
     source: WriteSource<'_>,
@@ -1807,6 +1773,7 @@ fn write_image(
         ));
     }
 
+    let zip = zip_image::check_source(source.file, source.spec, max_bytes)?;
     let mut source_reader = source.file.try_clone()?;
     source_reader.seek(SeekFrom::Start(0))?;
     let mut decoder_child = None;
@@ -1831,7 +1798,10 @@ fn write_image(
                 .ok_or_else(|| HelperError::Operation("decompressor stdout missing".into()))?;
             set_nonblocking(stdout.as_raw_fd())?;
             decoder_child = Some(child);
-            Box::new(stdout)
+            match zip {
+                Some(entry) => Box::new(entry.checked(stdout)),
+                None => Box::new(stdout),
+            }
         } else if virtual_disk::is_virtual(source.spec.kind) {
             if source.spec.decompressed_size_bytes.is_none() {
                 return Err(HelperError::Operation(
@@ -2044,53 +2014,22 @@ fn drop_decoder_privileges(command: &mut Command, user: &InvokingUser) {
 
 #[cfg(target_os = "linux")]
 fn decompressor_for(path: &Path) -> Result<(&'static str, Vec<&'static str>), HelperError> {
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match extension.as_str() {
-        "gz" | "z" => Ok((find_tool(tools::GZIP)?, vec!["-dc"])),
-        "bz2" => Ok((find_tool(tools::BZIP2)?, vec!["-dc"])),
-        "xz" | "lzma" => Ok((find_tool(tools::XZ)?, vec!["-dc"])),
-        "zst" | "zstd" => Ok((find_tool(tools::ZSTD)?, vec!["-dc"])),
-        "zip" => Ok((find_tool(tools::BSDTAR)?, vec!["-xOf", "-"])),
-        _ => Err(HelperError::Operation(
+    use rufust_image::Compression;
+    match Compression::for_path(path) {
+        Some(Compression::Gzip | Compression::UnixCompress) => {
+            Ok((find_tool(tools::GZIP)?, vec!["-dc"]))
+        }
+        Some(Compression::Bzip2) => Ok((find_tool(tools::BZIP2)?, vec!["-dc"])),
+        Some(Compression::Xz | Compression::Lzma) => Ok((
+            find_tool(tools::XZ)?,
+            vec!["-dc", "--memlimit-decompress=256MiB"],
+        )),
+        Some(Compression::Zstd) => Ok((find_tool(tools::ZSTD)?, vec!["-dc"])),
+        Some(Compression::Zip) => Ok((find_tool(tools::BSDTAR)?, vec!["-xOf", "-"])),
+        None => Err(HelperError::Operation(
             "compressed image extension is not supported".into(),
         )),
     }
-}
-
-#[cfg(target_os = "linux")]
-fn verify_device_hash(
-    device: &Path,
-    size: u64,
-    expected: &[u8; 32],
-    cancel: &CancellationToken,
-) -> Result<(), HelperError> {
-    let mut input = File::open(device)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 1024 * 1024];
-    let mut remaining = size;
-    while remaining > 0 {
-        check_cancel(cancel)?;
-        let wanted = remaining.min(buffer.len() as u64) as usize;
-        let count = input.read(&mut buffer[..wanted])?;
-        if count == 0 {
-            return Err(HelperError::Operation(
-                "verification ended before all written bytes were read".into(),
-            ));
-        }
-        hasher.update(&buffer[..count]);
-        remaining -= count as u64;
-    }
-    let actual: [u8; 32] = hasher.finalize().into();
-    if actual != *expected {
-        return Err(HelperError::Operation(
-            "verification hash did not match the written image".into(),
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -2394,14 +2333,6 @@ mod tests {
         let error = validate_observed_identity(&request.target, &observed_identity())
             .expect_err("inconsistent request identity must be rejected");
         assert!(error.to_string().contains("inconsistent serial"));
-    }
-
-    #[test]
-    fn swap_state_parser_fails_closed() {
-        let input = "Filename Type Size Used Priority\n/dev/sdb1 partition 1024 0 -2\n";
-        assert_eq!(parse_swap_sources(input), Ok(vec!["/dev/sdb1"]));
-        assert!(parse_swap_sources("").is_err());
-        assert!(parse_swap_sources("Filename Type\n/dev/sdb1\n").is_err());
     }
 
     #[test]
@@ -2789,13 +2720,12 @@ mod tests {
             assert_eq!(inf.expect("autorun.inf"), autorun::inf(typed));
             assert_eq!(ico.expect("autorun.ico"), autorun::icon());
         }));
-        let _ = Command::new(losetup)
-            .args(["--detach", "--", &node])
-            .status();
+        let detached = Command::new(losetup).args(["--detach", &node]).status();
         let _ = std::fs::remove_dir_all(&directory);
         if let Err(panic) = result {
             std::panic::resume_unwind(panic);
         }
+        assert!(detached.expect("detach loop").success(), "losetup detach");
     }
 
     #[cfg(target_os = "linux")]
@@ -3210,6 +3140,84 @@ mod tests {
         target.read_to_end(&mut bytes).expect("read target fixture");
         assert!(bytes[..chunk].iter().all(|&byte| byte == 0x5a));
         assert!(bytes[chunk..].iter().all(|&byte| byte == 0xa5));
+    }
+
+    #[test]
+    fn lzma_provider_writes_the_decoded_bytes() {
+        if find_tool(tools::XZ).is_err() {
+            return;
+        }
+        let encoded = [
+            0x5D, 0, 0, 0x80, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0x34, 0x19,
+            0x49, 0xEE, 0x8D, 0xE9, 0x17, 0x89, 0x3A, 0x33, 0x60, 0x05, 0xF7, 0xCF, 0x64, 0xFF,
+            0xFB, 0x78, 0x20, 0,
+        ];
+        let spec = SourceSpec {
+            path: "image.LZMA".into(),
+            kind: ImageSourceKind::CompressedRaw,
+            size_bytes: encoded.len() as u64,
+            decompressed_size_bytes: None,
+            expected_sha256: None,
+        };
+        let mut target = anonymous_fixture(&[0; 11]);
+        let mut sink: EventSink = Box::new(|_| {});
+        write_image(
+            &target,
+            WriteSource {
+                file: &anonymous_fixture(&encoded),
+                spec: &spec,
+                invoking_user: None,
+            },
+            WriteMode::DdImage,
+            &CancellationToken::new(),
+            11,
+            JobId::new(12),
+            &mut sink,
+        )
+        .expect("decode with xz");
+        target.rewind().expect("rewind");
+        let mut bytes = Vec::new();
+        target.read_to_end(&mut bytes).expect("read back");
+        assert_eq!(bytes, b"hello world");
+    }
+
+    #[test]
+    fn zip_member_is_checked_before_and_after_the_linux_provider() {
+        let body = b"image bytes";
+        let spec = |size| SourceSpec {
+            path: "image.zip".into(),
+            kind: ImageSourceKind::CompressedRaw,
+            size_bytes: size,
+            decompressed_size_bytes: None,
+            expected_sha256: None,
+        };
+        let archive = zip_image::stored_zip("x", body, true);
+        let file = anonymous_fixture(&archive);
+        assert!(zip_image::check_source(&file, &spec(archive.len() as u64), 1024).is_err());
+        let archive = zip_image::stored_zip("x", body, false);
+        let file = anonymous_fixture(&archive);
+        let spec = spec(archive.len() as u64);
+        assert!(zip_image::check_source(&file, &spec, 1).is_err());
+        if find_tool(tools::BSDTAR).is_err() {
+            return;
+        }
+        let target = anonymous_fixture(&[0; 11]);
+        let mut sink: EventSink = Box::new(|_| {});
+        let receipt = write_image(
+            &target,
+            WriteSource {
+                file: &file,
+                spec: &spec,
+                invoking_user: None,
+            },
+            WriteMode::DdImage,
+            &CancellationToken::new(),
+            1024,
+            JobId::new(11),
+            &mut sink,
+        )
+        .expect("single file");
+        assert_eq!(receipt.sha256[..], Sha256::digest(body)[..]);
     }
 
     #[test]

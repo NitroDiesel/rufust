@@ -5,6 +5,10 @@ set -euo pipefail
 binary=$(realpath "${1:?desktop binary required}")
 artifacts=${2:?screenshot directory required}
 mkdir -p "$artifacts"
+scales=(1 1.25 2)
+if [[ ${3:-} == short ]]; then
+    scales=(1)
+fi
 image_command=convert
 if command -v magick >/dev/null; then
     image_command=magick
@@ -46,7 +50,7 @@ check_frame() {
 for theme in light dark; do
     canvas=FCFCFC
     [[ "$theme" != dark ]] || canvas=0A0A0A
-    for scale in 1 1.25 2; do
+    for scale in "${scales[@]}"; do
         env -u WAYLAND_DISPLAY SLINT_BACKEND=winit-gl SLINT_SCALE_FACTOR="$scale" \
             WINIT_X11_SCALE_FACTOR=1 LIBGL_ALWAYS_SOFTWARE=1 RUFUST_THEME="$theme" \
             "$binary" &
@@ -58,6 +62,9 @@ for theme in light dark; do
             1.25) startup_size=700x900 ;;
             2) startup_size=1120x1440 ;;
         esac
+        if [[ ${3:-} == short ]]; then
+            startup_size=560x400
+        fi
         check_frame "$theme-$scale-startup" "$startup_size"
         # Like upstream Rufus the dialog has a fixed size: the window manager
         # hints pin minimum and maximum to the startup size.

@@ -708,6 +708,17 @@ pub(crate) fn plan_iso_media<'a>(
     Ok(IsoMedia::Linux(Box::new(plan)))
 }
 
+/// The cluster size the data volume will have: the chosen one, or the file
+/// system's default for the drive.
+pub(crate) fn data_cluster_size(format: &FormatSpec, disk_size: u64, geometry: Geometry) -> u32 {
+    bios::effective_cluster_size(
+        format.filesystem,
+        format.cluster_size,
+        disk_size,
+        geometry.sector_size,
+    )
+}
+
 /// The partitions of ISO file-copy media, Windows or Linux alike: upstream's
 /// default layout, or with "Add fixes for old BIOSes" (which upstream offers
 /// for any image a BIOS boots from MBR) its track- and cluster-aligned one
@@ -735,12 +746,7 @@ pub(crate) fn plan_iso_layout(
     // `CreatePartition` aligns to the cluster size the drive properties show,
     // which is the file system's default unless another one was chosen. NTFS
     // refuses a partition that does not start on a multiple of its clusters.
-    let cluster = bios::effective_cluster_size(
-        format.filesystem,
-        format.cluster_size,
-        disk_size,
-        geometry.sector_size,
-    );
+    let cluster = data_cluster_size(format, disk_size, geometry);
     let layout =
         winmedia::plan_old_bios_layout(disk_size, geometry, Some(cluster), needs.uefi_ntfs)?;
     log(format!(
@@ -795,7 +801,14 @@ fn plan_windows_media<'a>(
     let layout = plan_iso_layout(format, needs, disk_size, geometry, &mut |line| {
         report.log(line)
     })?;
-    let copy = winmedia::plan_copy(&mut iso, &listing, format.filesystem, layout.data.size)?;
+    let cluster = data_cluster_size(format, disk_size, geometry);
+    let copy = winmedia::plan_copy(
+        &mut iso,
+        &listing,
+        format.filesystem,
+        cluster,
+        layout.data.size,
+    )?;
     let customization = match customization {
         Some(options) => Some((customization_plan(&mut iso, &listing, options)?, options)),
         None => None,

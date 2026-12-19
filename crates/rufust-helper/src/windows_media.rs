@@ -13,6 +13,7 @@
 //!   adds a one-track type 0xEA partition at the end of the disk (see
 //!   [`plan_old_bios_layout`]).
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -322,11 +323,13 @@ pub(crate) struct CopyPlan {
 
 /// Reject what would fail half way: files FAT32 cannot hold (except an
 /// `install.wim` that is split, as upstream does) and media that cannot hold
-/// the files. Runs before the first destructive step.
+/// the files in clusters of `cluster_size` bytes. Runs before the first
+/// destructive step.
 pub(crate) fn plan_copy(
     iso: &mut File,
     listing: &IsoListing,
     filesystem: FileSystem,
+    cluster_size: u32,
     data_bytes: u64,
 ) -> Result<CopyPlan, HelperError> {
     let split = if matches!(filesystem, FileSystem::Fat32 | FileSystem::Fat) {
@@ -334,22 +337,100 @@ pub(crate) fn plan_copy(
     } else {
         None
     };
-    let (total_bytes, files) = match &split {
-        Some(split) => (
-            listing.total_file_bytes() - split.entry.size + split.plan.total_bytes(),
-            listing.entries.len() + split.plan.part_count(),
-        ),
-        None => (listing.total_file_bytes(), listing.entries.len()),
+    let total_bytes = match &split {
+        Some(split) => listing.total_file_bytes() - split.entry.size + split.plan.total_bytes(),
+        None => listing.total_file_bytes(),
     };
-    // File system metadata, cluster slack, and the MFT.
-    let needed = total_bytes + total_bytes / 50 + 64 * MIB + files as u64 * 8192;
+    let needed = space_needed(
+        listing,
+        split.as_ref(),
+        filesystem,
+        cluster_size,
+        data_bytes,
+    );
     if needed > data_bytes {
         return Err(HelperError::Operation(format!(
-            "the device is too small: the image needs about {} MiB",
-            needed / MIB
+            "the device is too small: the image needs about {} MiB{}",
+            needed / MIB,
+            if cluster_size > DEFAULT_CLUSTER {
+                format!(" in clusters of {} KiB", cluster_size / 1024)
+            } else {
+                String::new()
+            }
         )));
     }
     Ok(CopyPlan { split, total_bytes })
+}
+
+/// The cluster size that needs no mention when the files do not fit.
+const DEFAULT_CLUSTER: u32 = 4096;
+
+/// About how much of a `data_bytes` volume the image's files take: every file
+/// (or part of a split one) and directory in whole clusters, the file system's
+/// own records, and room for what Rufust adds.
+fn space_needed(
+    listing: &IsoListing,
+    split: Option<&InstallSplit>,
+    filesystem: FileSystem,
+    cluster_size: u32,
+    data_bytes: u64,
+) -> u64 {
+    let cluster = u64::from(cluster_size.max(512));
+    let allocated = |size: u64| size.div_ceil(cluster).saturating_mul(cluster);
+    let mut files = 0u64;
+    let mut entries = 0u64;
+    // Bytes of directory entries by directory, starting with the root.
+    let mut directories = HashMap::from([("", 0u64)]);
+    for entry in &listing.entries {
+        let (parent, name) = entry.path.rsplit_once('/').unwrap_or(("", &entry.path));
+        let directory = directories.entry(parent).or_default();
+        let mut account = |length: usize, size: u64| {
+            entries += 1;
+            files = files.saturating_add(allocated(size));
+            *directory += directory_entry(filesystem, length as u64);
+        };
+        if let Some(split) = split.filter(|split| split.entry.path == entry.path) {
+            for index in 0..split.plan.part_count() {
+                let part = split.part_path(index);
+                let filename = part.rsplit('/').next().unwrap_or(&part);
+                account(filename.len(), split.plan.part_size(index));
+            }
+        } else {
+            account(name.len(), if entry.is_dir { 0 } else { entry.size });
+        }
+        if entry.is_dir {
+            directories.entry(&entry.path).or_default();
+        }
+    }
+    let directories = directories
+        .values()
+        .map(|bytes| allocated((*bytes).max(1)))
+        .fold(0, u64::saturating_add);
+    let clusters = data_bytes / cluster;
+    let records = match filesystem {
+        // Two tables of four bytes a cluster.
+        FileSystem::Fat | FileSystem::Fat32 => clusters * 8,
+        // One, and the allocation bitmap.
+        FileSystem::ExFat => clusters * 4 + clusters / 8,
+        // The bitmap, and an MFT record (4 KiB at most) for every file.
+        _ => clusters / 8 + entries * 4096,
+    };
+    let total = files.saturating_add(directories);
+    // Room for journals and the files added after the copy.
+    total
+        .saturating_add(records.max(total / 50))
+        .saturating_add(64 * MIB)
+}
+
+/// The most a name of `length` bytes takes in its directory.
+fn directory_entry(filesystem: FileSystem, length: u64) -> u64 {
+    match filesystem {
+        // The short entry (exFAT: two), then one for every 13 characters (15).
+        FileSystem::Fat | FileSystem::Fat32 | FileSystem::ExFat => 32 * (2 + length.div_ceil(13)),
+        // NTFS indexes the long and the short name, in blocks that may be
+        // half empty.
+        _ => 400 + 4 * length,
+    }
 }
 
 /// One file on the media, with what was written to it. Every step that
@@ -400,8 +481,9 @@ impl CopiedFile {
 pub(crate) enum Preallocation {
     /// The file system reserved the space, so the data lands in one run.
     Allocated,
-    /// The file system, or the call, did not take it. The copy goes on
-    /// without; the AMI NTFS workaround simply does not apply to that file.
+    /// The file system, or the call, did not take it, or it would have cost a
+    /// second write of the file. The copy goes on without; the AMI NTFS
+    /// workaround simply does not apply to that file.
     Skipped,
 }
 
@@ -419,6 +501,8 @@ pub(crate) enum Preallocation {
 /// allocates. Where the file system has no `fallocate` (the call fails with
 /// `EOPNOTSUPP` and the like), preallocation is skipped rather than
 /// emulated: `posix_fallocate` would write the whole file with zeros first.
+/// So would Linux's own FAT driver for mode 0, in one call nothing can cancel;
+/// FAT and exFAT volumes are left alone there ([`fallocate_writes_zeros`]).
 pub(crate) fn preallocate(file: &File, size: u64) -> Preallocation {
     if size == 0 {
         return Preallocation::Allocated;
@@ -441,6 +525,16 @@ fn preallocate_file(file: &File, size: u64) -> Preallocation {
     let Ok(length) = libc::off_t::try_from(size) else {
         return Preallocation::Skipped;
     };
+    // Ask the volume itself: every writer of files comes through here, and not
+    // all of them know the file system.
+    // SAFETY: `statfs` is plain data, for which zeros are a valid value.
+    let mut volume: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a descriptor this `File` owns and a live buffer of the right type.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut volume) } == 0
+        && fallocate_writes_zeros(volume.f_type as u64)
+    {
+        return Preallocation::Skipped;
+    }
     loop {
         // SAFETY: a plain system call on a descriptor this `File` owns; no
         // memory is passed to the kernel.
@@ -452,6 +546,18 @@ fn preallocate_file(file: &File, size: u64) -> Preallocation {
             return Preallocation::Skipped;
         }
     }
+}
+
+/// Whether a Linux file system, by its `statfs` magic, fills a file with zeros
+/// when `fallocate(2)` extends it: `vfat` does (`fat_fallocate` calls
+/// `fat_cont_expand`), which writes every file twice, and exFAT has the same
+/// valid-length rules where it has the call at all. Neither needs the AMI NTFS
+/// workaround.
+#[cfg(any(target_os = "linux", test))]
+fn fallocate_writes_zeros(magic: u64) -> bool {
+    const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
+    const EXFAT_SUPER_MAGIC: u64 = 0x2011_bab0;
+    matches!(magic, MSDOS_SUPER_MAGIC | EXFAT_SUPER_MAGIC)
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -561,8 +667,11 @@ pub(crate) fn copy_listing(
 }
 
 /// [`copy_listing`] with options, and a report of what the copy did. Every
-/// file is created at its final length, then written once; the SHA-256 (and
-/// the MD5, when asked) is of the bytes handed to the file system.
+/// file is created at its final length where [`preallocate`] can, then written
+/// once and synchronized on its own, so a drive that fails is noticed at the
+/// file it fails on (`measures_sync_and_preallocation` weighs the cost);
+/// the SHA-256 (and the MD5, when asked) is of the bytes handed to the file
+/// system.
 pub(crate) fn copy_listing_with(
     iso: &mut File,
     listing: &IsoListing,
@@ -1278,7 +1387,7 @@ pub(crate) mod tests {
                 vec![Node::File("install.wim", too_big)],
             )],
         );
-        let error = plan_copy(&mut iso, &listing, FileSystem::Fat32, 64 * GIB)
+        let error = plan_copy(&mut iso, &listing, FileSystem::Fat32, 4096, 64 * GIB)
             .err()
             .expect("FAT32 cannot hold the file")
             .to_string();
@@ -1286,17 +1395,178 @@ pub(crate) mod tests {
             error.contains("cannot be split") && error.contains("Choose NTFS"),
             "{error}"
         );
-        let plan = plan_copy(&mut iso, &listing, FileSystem::Ntfs, 64 * GIB).expect("NTFS");
+        let plan = plan_copy(&mut iso, &listing, FileSystem::Ntfs, 4096, 64 * GIB).expect("NTFS");
         assert!(plan.split.is_none());
         assert_eq!(plan.total_bytes, too_big);
-        assert!(plan_copy(&mut iso, &listing, FileSystem::Ntfs, 4 * GIB).is_err());
+        assert!(plan_copy(&mut iso, &listing, FileSystem::Ntfs, 4096, 4 * GIB).is_err());
 
         let (mut iso, listing) = listed(&dir, vec![Node::File("data.bin", too_big)]);
-        let error = plan_copy(&mut iso, &listing, FileSystem::Fat32, 64 * GIB)
+        let error = plan_copy(&mut iso, &listing, FileSystem::Fat32, 4096, 64 * GIB)
             .err()
             .expect("only install.wim is split")
             .to_string();
         assert!(error.contains("data.bin"), "{error}");
+    }
+
+    fn small_files(count: usize, size: u64) -> IsoListing {
+        let entry = |path: String, size, is_dir| IsoEntry {
+            path,
+            size,
+            is_dir,
+            extents: Vec::new(),
+        };
+        let mut entries = vec![entry("packages".into(), 0, true)];
+        entries.extend((0..count).map(|n| entry(format!("packages/{n:05}.bin"), size, false)));
+        IsoListing {
+            entries,
+            udf: false,
+        }
+    }
+
+    #[test]
+    fn the_space_check_counts_whole_clusters() {
+        let dir = TempDir::new("clusters");
+        let (mut iso, _) = listed(&dir, vec![Node::File("unused", 1)]);
+        // 10,000 one-byte files: a cluster each.
+        let listing = small_files(10_000, 1);
+        let mut plan = |filesystem, cluster, bytes| {
+            plan_copy(&mut iso, &listing, filesystem, cluster, bytes).map(|plan| plan.total_bytes)
+        };
+        for filesystem in [FileSystem::Fat32, FileSystem::ExFat, FileSystem::Ntfs] {
+            assert_eq!(plan(filesystem, 4096, 256 * MIB).expect("4 KiB"), 10_000);
+            let error = plan(filesystem, 65_536, 640 * MIB)
+                .expect_err("625 MiB of 64 KiB clusters and the file system's own")
+                .to_string();
+            assert!(error.contains("in clusters of 64 KiB"), "{error}");
+            plan(filesystem, 65_536, 800 * MIB).expect("room for the clusters");
+        }
+        // A size that fills its clusters has no slack to add.
+        let listing = small_files(100, 1024 * 1024);
+        let needed = |cluster| space_needed(&listing, None, FileSystem::ExFat, cluster, GIB);
+        assert!(needed(1024 * 1024) - needed(4096) < 4 * MIB);
+        // The tables of a large FAT volume of small clusters are not small.
+        let tables = |cluster| space_needed(&listing, None, FileSystem::Fat32, cluster, 32 * GIB);
+        assert!(tables(512) > tables(4096) + 400 * MIB);
+        // Nothing overflows on a listing that claims the impossible.
+        let huge = small_files(3, u64::MAX / 2);
+        assert_eq!(
+            space_needed(&huge, None, FileSystem::Ntfs, 4096, GIB),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn the_space_check_counts_the_parts_of_a_split_file() {
+        let dir = TempDir::new("split-space");
+        let wim = split_fixture_wim();
+        let (mut iso, listing) = listed(
+            &dir,
+            vec![Node::Dir(
+                "sources",
+                vec![Node::Bytes("install.wim", wim.bytes.clone())],
+            )],
+        );
+        let split = windows::fat32_split(&mut iso, &listing, SMALL_SPLIT)
+            .expect("splittable")
+            .expect("split");
+        let cluster = 32 * 1024 * 1024;
+        let needed = |split| space_needed(&listing, split, FileSystem::ExFat, cluster, 64 * GIB);
+        // One cluster for every part instead of one for the whole file (and
+        // the two percent on top).
+        let more = (split.plan.part_count() as u64 - 1) * u64::from(cluster);
+        let grown = needed(Some(&split)) - needed(None);
+        assert!(grown.abs_diff(more + more / 50) <= 1, "{grown} for {more}");
+    }
+
+    #[test]
+    fn linux_fat_volumes_are_not_preallocated() {
+        assert!(fallocate_writes_zeros(0x4d44), "vfat");
+        assert!(fallocate_writes_zeros(0x2011_bab0), "exfat");
+        // The NTFS drivers (ntfs3, and ntfs-3g through FUSE) are what
+        // preallocation is for.
+        assert!(!fallocate_writes_zeros(0x7366_746e), "ntfs3");
+        assert!(!fallocate_writes_zeros(0x6573_5546), "fuseblk");
+    }
+
+    /// What per-file synchronization and preallocation cost on one volume.
+    /// Nothing is asserted about the times. Mount the volume to measure (a
+    /// USB drive with the file system in question), then run
+    /// `RUFUST_BENCH_DIR=/mnt/usb cargo test --release -p rufust-helper --lib
+    /// measures_sync -- --ignored --nocapture`.
+    /// `RUFUST_BENCH_FILES` and `RUFUST_BENCH_LARGE_MIB` change the amounts.
+    #[test]
+    #[ignore = "a benchmark; set RUFUST_BENCH_DIR to a directory on the volume to measure"]
+    fn measures_sync_and_preallocation() {
+        use std::time::{Duration, Instant};
+
+        let number = |name: &str, default: usize| {
+            std::env::var(name)
+                .ok()
+                .map_or(default, |value| value.parse().expect("a number"))
+        };
+        let directory = PathBuf::from(
+            std::env::var_os("RUFUST_BENCH_DIR").expect("RUFUST_BENCH_DIR is not set"),
+        );
+        let files = number("RUFUST_BENCH_FILES", 2000);
+        let large = number("RUFUST_BENCH_LARGE_MIB", 1024) as u64 * MIB;
+        let path = directory.join(format!("rufust-bench-{}", std::process::id()));
+        std::fs::create_dir(&path).expect("benchmark directory");
+        let scratch = TempDir(path);
+
+        let data = vec![0x5au8; 8 * 1024];
+        let write_all = |name: &str, sync: bool| -> Duration {
+            let root = scratch.0.join(name);
+            std::fs::create_dir(&root).expect("directory");
+            let started = Instant::now();
+            let mut open = Vec::new();
+            for n in 0..files {
+                let path = root.join(format!("{n:05}.bin"));
+                let (mut file, _) = create_preallocated(&path, data.len() as u64).expect("create");
+                file.write_all(&data).expect("write");
+                if sync {
+                    file.sync_all().expect("sync");
+                    continue;
+                }
+                // Within every platform's limit on open files.
+                open.push(file);
+                if open.len() == 256 || n + 1 == files {
+                    for file in open.drain(..) {
+                        file.sync_all().expect("sync");
+                    }
+                }
+            }
+            started.elapsed()
+        };
+        let per_file = write_all("per-file", true);
+        let batched = write_all("batched", false);
+        println!(
+            "{files} files of 8 KiB: {:.2} s synchronized one by one (as shipped), {:.2} s in \
+             batches of 256",
+            per_file.as_secs_f64(),
+            batched.as_secs_f64()
+        );
+
+        let chunk = vec![0xa5u8; 4 * MIB as usize];
+        for reserve in [true, false] {
+            let path = scratch.0.join(format!("large-{reserve}"));
+            let started = Instant::now();
+            let mut file = create_new(&path).expect("create");
+            let outcome = reserve.then(|| preallocate(&file, large));
+            let reserved = started.elapsed();
+            for _ in 0..large / chunk.len() as u64 {
+                file.write_all(&chunk).expect("write");
+            }
+            file.sync_all().expect("sync");
+            println!(
+                "one file of {} MiB, preallocation {outcome:?}: {:.2} s, the first {:.2} s of it \
+                 without a chance to cancel",
+                large / MIB,
+                started.elapsed().as_secs_f64(),
+                reserved.as_secs_f64()
+            );
+            drop(file);
+            std::fs::remove_file(&path).expect("remove");
+        }
     }
 
     /// A synthetic `install.wim` of about 60 KB with two images.
@@ -1320,6 +1590,26 @@ pub(crate) mod tests {
         part_size: 16 * 1024,
         max_file: 16 * 1024,
     };
+
+    pub(crate) fn wim_list(wim: &[u8]) -> Vec<u8> {
+        let sum = crate::hex_lower(&crate::uefi_validation::md5_of(wim));
+        format!("{sum}  ./sources/install.wim\n").into_bytes()
+    }
+
+    pub(crate) fn assert_split_list(root: &Path, parts: &[Vec<u8>]) {
+        let list = std::fs::read_to_string(root.join("md5sum.txt")).expect("validation list");
+        assert!(!list.contains("./sources/install.wim"));
+        for (index, bytes) in parts.iter().enumerate() {
+            let name = rufust_image::wim_split::part_name("install", index + 1);
+            let sum = crate::hex_lower(&crate::uefi_validation::md5_of(bytes));
+            let expected = format!("{sum}  ./sources/{name}");
+            assert_eq!(
+                list.lines().filter(|line| *line == expected).count(),
+                1,
+                "{name}"
+            );
+        }
+    }
 
     /// Every part parses as a WIM of the same set, and their resources are
     /// the original's, byte for byte.
@@ -1371,7 +1661,7 @@ pub(crate) mod tests {
             ],
         );
         TEST_SPLIT_LIMITS.with(|limits| limits.set(Some(SMALL_SPLIT)));
-        let plan = plan_copy(&mut iso, &listing, FileSystem::Fat32, 64 * GIB).expect("plan");
+        let plan = plan_copy(&mut iso, &listing, FileSystem::Fat32, 4096, 64 * GIB).expect("plan");
         TEST_SPLIT_LIMITS.with(|limits| limits.set(None));
         let split = plan.split.as_ref().expect("install.wim is split");
         let parts = split.plan.part_count();
@@ -1382,10 +1672,12 @@ pub(crate) mod tests {
         );
         // NTFS and exFAT take install.wim whole.
         TEST_SPLIT_LIMITS.with(|limits| limits.set(Some(SMALL_SPLIT)));
-        assert!(plan_copy(&mut iso, &listing, FileSystem::Ntfs, 64 * GIB)
-            .expect("NTFS")
-            .split
-            .is_none());
+        assert!(
+            plan_copy(&mut iso, &listing, FileSystem::Ntfs, 4096, 64 * GIB)
+                .expect("NTFS")
+                .split
+                .is_none()
+        );
         TEST_SPLIT_LIMITS.with(|limits| limits.set(None));
 
         let root = dir.0.join("volume");

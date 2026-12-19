@@ -222,7 +222,19 @@ fn writes_and_verifies_raw_and_compressed_images() {
     encoder.write_all(&image).expect("gzip");
     std::fs::write(&gz, encoder.finish().expect("gzip")).expect("gz fixture");
 
+    // Independent raw-block Zstandard frames, without a declared total.
+    // A reader stopping at the first frame must fail the image comparison.
+    let zst = scratch("image.img.zst");
+    let mut frames = Vec::new();
+    for chunk in image.chunks(64 * 1024) {
+        frames.extend([0x28, 0xb5, 0x2f, 0xfd, 0xa0]);
+        frames.extend((chunk.len() as u32).to_le_bytes());
+        frames.extend(&(((chunk.len() as u32) << 3) | 1).to_le_bytes()[..3]);
+        frames.extend(chunk);
+    }
+    std::fs::write(&zst, frames).expect("zstd fixture");
     for (path, kind, expanded) in [
+        (&zst, ImageSourceKind::CompressedRaw, None),
         (&raw, ImageSourceKind::Raw, None),
         (
             &gz,
@@ -386,6 +398,7 @@ fn splits_install_wim_for_fat32_media() {
         &iso,
         fixture::udf(vec![
             Node::File("bootmgr", 4096),
+            Node::Bytes("md5sum.txt", winmedia::tests::wim_list(&wim.bytes)),
             Node::Dir(
                 "sources",
                 vec![
@@ -422,7 +435,7 @@ fn splits_install_wim_for_fat32_media() {
                 bad_blocks: None,
                 install_bootloader: None,
                 windows_customization: None,
-                uefi_media_validation: false,
+                uefi_media_validation: true,
             },
         )
     });
@@ -452,6 +465,7 @@ fn splits_install_wim_for_fat32_media() {
         }
     }
     assert!(parts.len() >= 4, "{} parts", parts.len());
+    winmedia::tests::assert_split_list(&root, &parts);
     assert_parts_rebuild(&parts, &wim);
 }
 

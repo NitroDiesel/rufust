@@ -4,6 +4,7 @@
 //! is that helper: it serves one request over the window's private pipes.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod checksum;
 mod confirmation;
 mod desktop;
 mod helper_client;
@@ -18,7 +19,7 @@ mod units;
 mod window_events;
 mod wue;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -28,6 +29,7 @@ use helper_client::{RunningHelper, WorkerMessage};
 use hotplug::BlockDeviceWatcher;
 use rufust_core::plan::BadBlockPasses;
 use rufust_helper_protocol::{HelperEvent, HelperResult};
+use settings::ThemePreference;
 use shortcuts::Shortcut;
 use slint::{
     CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
@@ -69,6 +71,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // Only the worker above is ever elevated. An elevated window would hand its
+    // administrator rights to everything it opens.
+    #[cfg(windows)]
+    if rufust_helper::is_elevated() {
+        desktop::refuse_elevated_window();
+        std::process::exit(1);
+    }
+
     // Match AppWindow's fixed size before Slint creates the GLX drawable. Like
     // upstream Rufus, the window can be minimized but not resized or maximized.
     // Other explicit backend selections retain Slint's normal selection behavior.
@@ -83,7 +93,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let attributes = attributes
                     .with_resizable(false)
                     .with_enabled_buttons(WindowButtons::CLOSE | WindowButtons::MINIMIZE);
-                let size = i_slint_backend_winit::winit::dpi::LogicalSize::new(560.0, 720.0);
+                let size = i_slint_backend_winit::winit::dpi::LogicalSize::new(
+                    f64::from(desktop::WIDTH),
+                    f64::from(desktop::startup_height()),
+                );
                 let scale = std::env::var("SLINT_SCALE_FACTOR")
                     .ok()
                     .and_then(|value| value.parse::<f32>().ok())
@@ -103,7 +116,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let running_helper = Rc::new(RefCell::new(None::<RunningHelper>));
     let wue_session = Rc::new(RefCell::new(None::<WueSession>));
     let (helper_sender, helper_receiver) = mpsc::channel::<WorkerMessage>();
-    let (checksum_sender, checksum_receiver) = mpsc::channel::<Result<String, String>>();
+    let (checksum_sender, checksum_receiver) = mpsc::channel::<(u64, checksum::Update)>();
     let (image_sender, image_receiver) = mpsc::channel::<InspectionResult>();
     let (device_change_sender, device_change_receiver) = mpsc::sync_channel::<()>(1);
     let _device_watcher = match BlockDeviceWatcher::spawn(device_change_sender) {
@@ -158,16 +171,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Destructive writes run in a separate worker that Windows elevates only after you approve it. The window itself never runs as administrator.".into(),
         );
     }
-    // A saved choice yields to RUFUST_THEME, which a launcher or test sets.
-    ui.set_dark_mode(state.borrow().settings.theme.is_dark(
-        std::env::var("RUFUST_THEME").ok().as_deref(),
-        desktop::prefers_dark(),
-    ));
+    // A saved choice yields to RUFUST_THEME, which a launcher or test sets, until
+    // the user picks a theme in the window.
+    let forced_theme = Rc::new(RefCell::new(std::env::var("RUFUST_THEME").ok()));
+    show_theme(&ui, &state.borrow(), forced_theme.borrow().as_deref());
+    ui.set_fit_height(desktop::startup_height());
     ui.set_show_advanced(state.borrow().settings.show_advanced);
     let (action_sender, action_receiver) = mpsc::channel::<WindowAction>();
     window_events::install(ui.window(), action_sender);
 
-    refresh_filesystems(&ui, &state.borrow());
     apply_state_to_ui(&ui, &state.borrow());
     refresh_devices_ui(&ui, &mut state.borrow_mut());
 
@@ -180,8 +192,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
+            // Take everything that arrived, then draw once. Progress changes
+            // only the status card, so it leaves the rest of the window alone.
+            let mut st = state.borrow_mut();
+            let (mut received, mut ended) = (false, false);
             while let Ok(message) = helper_receiver.try_recv() {
-                let mut st = state.borrow_mut();
+                received = true;
                 match message {
                     WorkerMessage::Event(event) => {
                         let terminal = match &event {
@@ -196,6 +212,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 HelperResult::Failed { message, .. } => st.fail_operation(message),
                             }
                             running_helper.borrow_mut().take();
+                            ended = true;
                         }
                     }
                     WorkerMessage::Failed(error) => {
@@ -203,15 +220,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             st.fail_operation(error);
                         }
                         running_helper.borrow_mut().take();
+                        ended = true;
                     }
                     WorkerMessage::Cancelled => {
                         if st.is_busy {
                             st.cancel_operation();
                         }
                         running_helper.borrow_mut().take();
+                        ended = true;
                     }
                 }
+            }
+            if ended {
                 apply_state_to_ui(&ui, &st);
+            } else if received {
+                apply_status(&ui, &st);
             }
         });
     }
@@ -224,25 +247,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
-            while let Ok(result) = checksum_receiver.try_recv() {
-                let mut st = state.borrow_mut();
-                match result {
-                    Ok(message) => {
-                        st.push_log(message.clone());
-                        st.status_phase = "HASH".into();
-                        st.status_operation = "Checksums ready".into();
-                        st.status_line = message;
-                        st.status_tone = "neutral".into();
-                    }
-                    Err(error) => {
-                        st.push_log(format!("Checksum error: {error}"));
-                        st.status_phase = "ERROR".into();
-                        st.status_operation = "Checksum failed".into();
-                        st.status_line = error;
-                        st.status_tone = "error".into();
-                    }
-                }
-                apply_state_to_ui(&ui, &st);
+            let mut st = state.borrow_mut();
+            let mut changed = false;
+            while let Ok((generation, update)) = checksum_receiver.try_recv() {
+                changed |= st.update_checksums(generation, update);
+            }
+            if changed {
+                apply_checksums(&ui, &st);
             }
         });
     }
@@ -259,6 +270,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut st = state.borrow_mut();
                 if st.finish_image_inspection(generation, result) {
                     apply_state_to_ui(&ui, &st);
+                    ui.set_show_checksums(false);
                     if st.close_after_inspection {
                         let _ = ui.hide();
                     }
@@ -267,22 +279,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Dropped files and cheat-mode chords, queued by the window's event filter.
+    // Dropped files, cheat-mode chords, and display changes, queued by the
+    // window's event filter.
     let window_action_timer = Timer::default();
     {
         let ui_weak = ui.as_weak();
         let state = Rc::clone(&state);
         let image_sender = image_sender.clone();
+        let forced_theme = Rc::clone(&forced_theme);
+        let placed = Cell::new(false);
+        // Ticks left for a new height to take effect.
+        let settling = Cell::new(0u8);
         window_action_timer.start(TimerMode::Repeated, Duration::from_millis(40), move || {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
             let mut dropped = Vec::new();
+            let mut display_changed = false;
             while let Ok(action) = action_receiver.try_recv() {
                 match action {
                     WindowAction::DroppedFile(path) => dropped.push(path),
-                    WindowAction::Shortcut(shortcut) => run_shortcut(&ui, &state, shortcut),
+                    WindowAction::Shortcut(shortcut) => {
+                        run_shortcut(&ui, &state, &forced_theme, shortcut);
+                    }
+                    WindowAction::DisplayChanged => display_changed = true,
                 }
+            }
+            if display_changed || !placed.get() {
+                show_theme(&ui, &state.borrow(), forced_theme.borrow().as_deref());
+                if let Some(height) = desktop::fit_height(ui.window()) {
+                    // Move the window only when it first appears or shrinks;
+                    // afterwards it stays where the user puts it.
+                    let shrinks = height < ui.get_fit_height();
+                    ui.set_fit_height(height);
+                    if !placed.replace(true) || shrinks {
+                        desktop::keep_on_screen(ui.window(), height);
+                        settling.set(5);
+                    }
+                }
+            } else if settling.get() > 0 {
+                settling.set(settling.get() - 1);
+                desktop::settle_size(ui.window(), ui.get_fit_height());
             }
             // One image at a time, as upstream takes the first file of a drop.
             if let Some(path) = dropped.first() {
@@ -306,13 +343,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut st = state.borrow_mut();
             // Keep the exact device shown in a destructive confirmation stable;
             // the queued refresh runs as soon as the dialog or operation ends.
-            if refresh_pending
-                && !st.is_busy
-                && !ui.get_show_confirm()
-                && !ui.get_show_wue()
-                && !ui.get_show_silent_warning()
-                && !ui.get_show_iso_mode()
-            {
+            if refresh_pending && !st.is_busy && !ui.get_modal_open() {
                 refresh_devices_ui(&ui, &mut st);
                 refresh_pending = false;
             }
@@ -340,11 +371,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .iter()
                     .position(|d| d.list_label() == label.as_str())
                 {
-                    let had_placeholder = st.selected_device.is_none();
                     st.select_device(idx);
-                    ui.set_selected_device(
-                        i32::try_from(idx).unwrap_or(i32::MAX) + i32::from(had_placeholder),
-                    );
                 }
                 apply_state_to_ui(&ui, &st);
             }
@@ -546,7 +573,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 st.windows_customization = None;
                 st.hybrid_iso_mode = false;
                 st.recompute();
-                if st.build_confirm().is_ok() {
+                if st.check_start().is_ok() {
                     // Upstream asks how to write an ISOHybrid first.
                     if let Some(iso) = st.hybrid_prompt() {
                         ui.set_iso_mode_available(iso.is_ok());
@@ -709,14 +736,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_cancel_clicked(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 let mut st = state.borrow_mut();
+                if !st.request_cancel() {
+                    return;
+                }
                 if let Some(process) = running_helper.borrow().as_ref() {
                     if let Err(error) = process.cancel() {
-                        st.push_log(error);
+                        st.cancel_undelivered(&error);
                     }
                 }
-                st.push_log("Cancel requested.".into());
-                st.status_line = "Stopping at the current I/O boundary…".into();
-                apply_state_to_ui(&ui, &st);
+                apply_status(&ui, &st);
             }
         });
     }
@@ -777,47 +805,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_compute_checksums(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 let mut st = state.borrow_mut();
-                if st.image_inspecting || st.is_busy {
-                    return;
-                }
-                let Some(path) = st.image_path.clone() else {
-                    st.status_line = "Select an image before computing checksums.".into();
-                    apply_state_to_ui(&ui, &st);
+                let Some((path, generation, cancel)) = st.begin_checksums() else {
                     return;
                 };
-                st.status_phase = "HASH".into();
-                st.status_operation = "Computing checksums…".into();
-                st.status_line = format!("Reading {}…", path.display());
-                apply_state_to_ui(&ui, &st);
                 let sender = checksum_sender.clone();
-                std::thread::spawn(move || {
-                    let result = rufust_image::compute_checksums(&path, true, true, true, true)
-                        .map(|sums| {
-                            format!(
-                                "MD5 {}\nSHA-1 {}\nSHA-256 {}\nSHA-512 {}",
-                                sums.md5.unwrap_or_default(),
-                                sums.sha1.unwrap_or_default(),
-                                sums.sha256.unwrap_or_default(),
-                                sums.sha512.unwrap_or_default()
-                            )
-                        })
-                        .map_err(|error| error.to_string());
-                    if sender.send(result).is_err() {
-                        // The UI has already closed.
-                    }
+                // A send fails only once the window has closed.
+                let spawned = checksum::spawn(path, cancel, move |update| {
+                    let _ = sender.send((generation, update));
                 });
+                if let Err(error) = spawned {
+                    let failed = checksum::Update::Finished(Err(error.to_string()));
+                    st.update_checksums(generation, failed);
+                }
+                apply_checksums(&ui, &st);
+                ui.set_show_checksums(true);
             }
         });
     }
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
-        ui.on_toggle_theme(move || {
+        ui.on_close_checksums(move || {
             if let Some(ui) = ui_weak.upgrade() {
-                let dark = !ui.get_dark_mode();
-                ui.set_dark_mode(dark);
-                state.borrow_mut().remember_theme(dark);
+                ui.set_show_checksums(false);
+                state.borrow_mut().checksums.discard();
             }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        let forced_theme = Rc::clone(&forced_theme);
+        ui.on_theme_selected(move |label| {
+            let (Some(ui), Some(theme)) = (ui_weak.upgrade(), ThemePreference::from_label(&label))
+            else {
+                return;
+            };
+            forced_theme.take();
+            let mut st = state.borrow_mut();
+            st.choose_theme(theme);
+            show_theme(&ui, &st, None);
         });
     }
     {
@@ -895,10 +922,8 @@ fn window_context(ui: &AppWindow, st: &AppState) -> shortcuts::Context {
         busy: st.is_busy,
         inspecting: st.image_inspecting,
         log_open: ui.get_show_log(),
-        other_modal_open: ui.get_show_confirm()
-            || ui.get_show_about()
-            || ui.get_show_wue()
-            || ui.get_show_silent_warning(),
+        // The window's own count of open dialogs, so a new one cannot be missed.
+        other_modal_open: ui.get_modal_open() && !ui.get_show_log(),
     }
 }
 
@@ -941,6 +966,7 @@ fn accept_dropped_image(
 fn toggle_log(ui: &AppWindow, st: &AppState) {
     ui.set_log_note(log_note(st).into());
     ui.set_show_log(!ui.get_show_log());
+    apply_log(ui, st);
 }
 
 fn log_note(st: &AppState) -> String {
@@ -957,7 +983,12 @@ fn log_note(st: &AppState) -> String {
 /// Run a cheat-mode chord (see `shortcuts`), unless the window is in a state
 /// where it must not act. Each toggle writes upstream's "<feature> enabled"
 /// or "<feature> disabled" line to the log and the status line.
-fn run_shortcut(ui: &AppWindow, state: &Rc<RefCell<AppState>>, shortcut: Shortcut) {
+fn run_shortcut(
+    ui: &AppWindow,
+    state: &Rc<RefCell<AppState>>,
+    forced_theme: &RefCell<Option<String>>,
+    shortcut: Shortcut,
+) {
     let mut st = state.borrow_mut();
     if !shortcut.allowed(window_context(ui, &st)) {
         return;
@@ -982,8 +1013,9 @@ fn run_shortcut(ui: &AppWindow, state: &Rc<RefCell<AppState>>, shortcut: Shortcu
         Shortcut::ExpertMode => st.toggle_expert_mode(),
         Shortcut::DarkMode => {
             let dark = !ui.get_dark_mode();
-            ui.set_dark_mode(dark);
+            forced_theme.take();
             st.remember_theme(dark);
+            show_theme(ui, &st, None);
             dark
         }
     };
@@ -1032,20 +1064,10 @@ fn open_wue(ui: &AppWindow, slot: &mut Option<WueSession>, prompt: state::WuePro
     ui.set_show_wue(true);
 }
 
-/// Rows in upstream's order; Tab visits each enabled checkbox and the
-/// field that follows it, then Cancel and OK.
+/// Rows in upstream's order.
 fn set_wue_rows(ui: &AppWindow, session: &WueSession) {
     use wue::WueOption;
     let silent_allowed = wue::silent_allowed(&session.selection);
-    let mut next_slot = 0;
-    let mut take_slot = |focusable: bool| {
-        if focusable {
-            next_slot += 1;
-            next_slot - 1
-        } else {
-            -1
-        }
-    };
     let rows: Vec<WueRow> = session
         .prompt
         .options
@@ -1058,20 +1080,15 @@ fn set_wue_rows(ui: &AppWindow, session: &WueSession) {
                 WueOption::SilentInstall => "edition",
                 _ => "",
             };
-            let slot = take_slot(enabled);
-            let control_slot = take_slot(enabled && !kind.is_empty());
             WueRow {
                 label: label.into(),
                 detail: detail.into(),
                 checked: session.selection.contains(&option),
                 enabled,
                 kind: kind.into(),
-                slot,
-                control_slot,
             }
         })
         .collect();
-    ui.set_wue_slot_count(next_slot + 2);
     update_rows(ui, rows);
 }
 
@@ -1125,7 +1142,7 @@ fn finish_wue(ui: &AppWindow, st: &mut AppState, slot: &mut Option<WueSession>) 
 /// After the write mode is settled: the Windows User Experience dialog
 /// where upstream shows one, then the destructive confirmation.
 fn continue_start(ui: &AppWindow, st: &mut AppState, wue_session: &mut Option<WueSession>) {
-    if st.build_confirm().is_ok() {
+    if st.check_start().is_ok() {
         // Upstream asks before the destructive confirmation.
         let expert = st.expert(ui.get_show_advanced());
         if let Some(prompt) = st.wue_prompt(expert) {
@@ -1141,13 +1158,18 @@ fn show_confirm(ui: &AppWindow, st: &mut AppState) {
     match st.build_confirm() {
         Ok(body) => {
             ui.set_confirm_title(st.action_name().into());
-            ui.set_confirm_body(body.into());
+            let body: Vec<_> = confirmation::paragraphs(&body)
+                .map(|(text, has_path)| ConfirmParagraph {
+                    text: text.into(),
+                    has_path,
+                })
+                .collect();
+            ui.set_confirm_body(ModelRc::new(VecModel::from(body)));
             ui.set_show_confirm(true);
         }
         Err(msg) => {
             st.push_log(format!("Cannot start: {msg}"));
-            ui.set_status_line(msg.into());
-            ui.set_status_tone("error".into());
+            st.status_line = msg;
             apply_state_to_ui(ui, st);
         }
     }
@@ -1158,42 +1180,68 @@ fn string_model(items: &[&str]) -> ModelRc<SharedString> {
     ModelRc::new(VecModel::from(v))
 }
 
-fn refresh_filesystems(ui: &AppWindow, state: &AppState) {
-    let labels: Vec<SharedString> = state
-        .available_filesystems()
-        .into_iter()
-        .map(SharedString::from)
-        .collect();
-    ui.set_filesystem_choices(ModelRc::new(VecModel::from(labels)));
+/// The choices to show instead of `current`, or `None` when they are the
+/// same: a new model rebuilds its list and closes it if it is open.
+fn changed_choices<S: AsRef<str>>(
+    current: &ModelRc<SharedString>,
+    items: &[S],
+) -> Option<ModelRc<SharedString>> {
+    let same = current.row_count() == items.len()
+        && current
+            .iter()
+            .zip(items)
+            .all(|(shown, item)| shown.as_str() == item.as_ref());
+    (!same).then(|| {
+        let items: Vec<&str> = items.iter().map(AsRef::as_ref).collect();
+        string_model(&items)
+    })
 }
 
 fn refresh_devices_ui(ui: &AppWindow, state: &mut AppState) {
     state.list_usb_hdd = ui.get_list_usb_hdd();
     state.list_fixed_disks = ui.get_list_fixed_disks();
     state.refresh_devices();
-    let mut labels: Vec<SharedString> = state
-        .devices
-        .iter()
-        .map(|d| SharedString::from(d.list_label()))
-        .collect();
-    if labels.is_empty() {
-        ui.set_device_labels(ModelRc::new(VecModel::from(vec![SharedString::from(
-            "No removable devices",
-        )])));
-        ui.set_selected_device(0);
-    } else {
-        if state.selected_device.is_none() {
-            labels.insert(0, SharedString::from("Select a device"));
-        }
-        ui.set_device_labels(ModelRc::new(VecModel::from(labels)));
-        ui.set_selected_device(
-            state
-                .selected_device
-                .and_then(|index| i32::try_from(index).ok())
-                .unwrap_or(0),
-        );
-    }
     apply_state_to_ui(ui, state);
+}
+
+/// Show the chosen theme and the system's contrast and motion preferences.
+/// `forced` is `RUFUST_THEME`, until the user picks a theme.
+fn show_theme(ui: &AppWindow, state: &AppState, forced: Option<&str>) {
+    let theme = state.settings.theme;
+    ui.set_theme_choice(theme.label().into());
+    ui.set_dark_mode(theme.is_dark(forced, desktop::prefers_dark()));
+    ui.set_high_contrast(desktop::prefers_high_contrast());
+    ui.set_reduced_motion(desktop::prefers_reduced_motion());
+}
+
+/// The status card and the log: all that changes while a job runs.
+fn apply_status(ui: &AppWindow, state: &AppState) {
+    ui.set_is_cancelling(state.is_cancelling);
+    ui.set_status_phase(state.status_phase.as_str().into());
+    ui.set_status_operation(state.status_operation.as_str().into());
+    ui.set_status_progress(state.status_progress as f32);
+    ui.set_status_telemetry(state.status_telemetry.as_str().into());
+    ui.set_status_tone(state.status_tone.as_str().into());
+    ui.set_status_active(state.status_active);
+    ui.set_status_line(state.status_line.as_str().into());
+    apply_log(ui, state);
+}
+
+/// Join the log only while it is on screen and has new lines.
+fn apply_log(ui: &AppWindow, state: &AppState) {
+    if ui.get_show_log() && ui.get_log_revision() != state.log_revision {
+        ui.set_log_text(state.log.join("\n").into());
+        ui.set_log_revision(state.log_revision);
+    }
+}
+
+fn apply_checksums(ui: &AppWindow, state: &AppState) {
+    let view = &state.checksums.view;
+    ui.set_checksum_name(view.name.as_str().into());
+    ui.set_checksum_running(view.running);
+    ui.set_checksum_progress(view.progress);
+    ui.set_checksum_text(view.text.as_str().into());
+    ui.set_checksum_error(view.error.as_str().into());
 }
 
 /// Take "Add fixes for old BIOSes" from its control. While it is disabled the
@@ -1206,9 +1254,28 @@ fn sync_bios_options(ui: &AppWindow, state: &mut AppState) {
 }
 
 fn apply_state_to_ui(ui: &AppWindow, state: &AppState) {
-    refresh_filesystems(ui, state);
-    ui.set_partition_choices(string_model(&state.partition_choices()));
-    ui.set_target_choices(string_model(&state.target_choices()));
+    if let Some(model) =
+        changed_choices(&ui.get_filesystem_choices(), &state.available_filesystems())
+    {
+        ui.set_filesystem_choices(model);
+    }
+    if let Some(model) = changed_choices(&ui.get_partition_choices(), &state.partition_choices()) {
+        ui.set_partition_choices(model);
+    }
+    if let Some(model) = changed_choices(&ui.get_target_choices(), &state.target_choices()) {
+        ui.set_target_choices(model);
+    }
+    let labels: Vec<String> = state.devices.iter().map(|d| d.list_label()).collect();
+    if let Some(model) = changed_choices(&ui.get_device_labels(), &labels) {
+        ui.set_device_labels(model);
+    }
+    ui.set_device_selection(
+        state
+            .selected()
+            .map(|dev| dev.list_label())
+            .unwrap_or_default()
+            .into(),
+    );
     if let Some(dev) = state.selected() {
         ui.set_device_name(dev.display_name.clone().into());
         ui.set_device_path(dev.node.display().to_string().into());
@@ -1243,25 +1310,19 @@ fn apply_state_to_ui(ui: &AppWindow, state: &AppState) {
     ui.set_bad_block_passes(state.bad_block_passes.label().into());
     ui.set_extended_label_enabled(state.extended_label_applies());
     ui.set_extended_label(state.extended_label && state.extended_label_applies());
+    ui.set_extended_label_note(state.extended_label_note().into());
     ui.set_persistence_enabled(state.persistence_enabled);
     ui.set_persistence_max_gb(state.persistence_max_gb as f32);
     ui.set_persistence_gb(state.persistence_gb as f32);
     ui.set_can_start(state.can_start);
     ui.set_image_inspecting(state.image_inspecting);
     ui.set_is_busy(state.is_busy);
-    ui.set_status_phase(state.status_phase.clone().into());
-    ui.set_status_operation(state.status_operation.clone().into());
-    ui.set_status_progress(state.status_progress as f32);
-    ui.set_status_telemetry(state.status_telemetry.clone().into());
     ui.set_size_unit(state.settings.size_unit.label().into());
     ui.set_speed_unit(state.settings.speed_unit.label().into());
-    ui.set_status_tone(state.status_tone.clone().into());
-    ui.set_status_active(state.status_active);
-    ui.set_status_line(state.status_line.clone().into());
-    ui.set_log_text(state.log.join("\n").into());
     ui.set_capability_hint(state.capability_hint.clone().into());
     let fixes = state.old_bios_fixes_available();
     ui.set_old_bios_fixes_enabled(fixes);
     ui.set_old_bios_fixes(fixes && state.old_bios_fixes);
     ui.set_old_bios_fixes_note(state.old_bios_fixes_note().into());
+    apply_status(ui, state);
 }

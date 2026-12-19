@@ -99,15 +99,24 @@ Hot-plug polls disk interfaces and volume names twice a second.
 - **Failed jobs.** A job that ends in an error, a cancellation included, gives
   the new volumes the drive letters it took away, takes each volume's lock once
   so a half-finished format keeps no claim on it, and asks Windows to reread
-  the disk's layout. `FormatEx` errors stop the format, as upstream's callback
-  does, and the failure message includes what the provider printed.
+  the disk's layout. Raw copies attempt to flush while still locked, including
+  after cancellation or decoder failure. A busy or unready volume gets up to
+  four format attempts five seconds apart, with cancellation and disk identity
+  checked before each attempt. Other provider errors stop the format.
 - **File systems.** FAT, FAT32, exFAT, NTFS, and UDF come from Windows' own
   provider (`fmifs.dll` `FormatEx`). FAT32 over 32 GB, which Windows refuses,
   uses a built-in formatter ported from upstream's `FormatLargeFAT32`
   (`rufust-helper/src/fat32.rs`). ext2/3/4 and ReFS are not offered.
 - **Images.** Raw and ISOHybrid images are copied in whole sectors (the final
   sector is zero-padded). gzip, bzip2, xz, lzma, zstd, and single-file zip
-  images are decoded in process by memory-safe Rust decoders. Standalone
+  images are decoded in process. The worker reads the first decoded byte
+  before starting a destructive bad-block test. Later corruption can still
+  interrupt a write. XZ and LZMA have a 256 MiB decoder budget. Zstandard
+  reads concatenated frames, skips metadata frames and checks available sizes
+  and checksums. Stored and deflated ZIP entries require a valid CRC and
+  expanded size. The confirmation uses occupied entries from
+  `IOCTL_DISK_GET_DRIVE_LAYOUT_EX` and reports an unavailable count when
+  the query fails. Standalone
   512-byte-sector VHD/VHDX images are attached read-only through
   `virtdisk.dll` and copied from their disk; differencing disks are refused.
 - **Windows installer media.** The shared `windows_media.rs` layout, copy,
@@ -167,8 +176,16 @@ get-info access, which needs no elevation.
 - Drag-and-drop: winit registers the window as an OLE drop target and reports
   `DroppedFile`. The window never runs elevated, so Explorer can drop onto it
   (UIPI would block a drop onto an elevated window).
-- Theme: `RUFUST_THEME`, else a theme chosen by hand and saved (Ctrl+Alt+D or
-  Switch theme), else the "app mode" (`AppsUseLightTheme`) setting.
+- Start the workbench as a standard user. It refuses an elevated token,
+  including accounts where every process starts as administrator. Only the
+  worker needs elevation. The version command still works in either session.
+- Choose System, Light or Dark in the theme menu. System follows Windows
+  app mode. `RUFUST_THEME` overrides the saved choice at startup. The window
+  observes high contrast and reduced motion and fits its height to the work
+  area, from 400 to 720 logical pixels.
+- Tab and Shift+Tab stay in dialogs. Escape returns focus to the opener.
+  The Checksums dialog identifies the file, supports selection and Copy all,
+  and shows digests of the original file. Hashing can be cancelled.
 - Settings: `%APPDATA%\Rufust\settings.conf`, or a `settings.conf` that
   already sits beside `rufust.exe`, which makes that copy portable.
 - Persistent log (Ctrl+P): `rufust.log` in the same folder as `settings.conf`,
@@ -198,7 +215,7 @@ target\release\rufust.exe
 `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D
 warnings` run unelevated. So does the accessibility regression test for
 [#40](https://github.com/NitroDiesel/rufust/issues/40), which needs a desktop
-session but writes to no disk:
+session and refuses an elevated shell. It starts no media writes.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\windows\accessibility-tests.ps1 target\release\rufust.exe

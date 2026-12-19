@@ -21,6 +21,7 @@ rufust-core = { path = "../rufust-core", features = ["serde"] }
 rufust-helper-protocol = { path = "../rufust-helper-protocol" }
 rufust-platform = { path = "../rufust-platform" }
 thiserror = "2"
+crc32fast = "1"
 fs2 = "0.4"
 sha2 = "0.10"
 md-5 = "0.10"
@@ -33,8 +34,8 @@ zbus = { version = "4.4", default-features = false, features = ["async-io"] }
 [target.'cfg(windows)'.dependencies]
 bzip2 = "0.6"
 flate2 = "1"
-lzma-rust2 = { version = "0.15", default-features = false, features = ["std", "xz"] }
-ruzstd = { version = "0.7", default-features = false, features = ["std"] }
+lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz"] }
+ruzstd = "0.9.1"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
