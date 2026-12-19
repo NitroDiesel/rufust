@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use i_slint_backend_winit::winit::event_loop::ActiveEventLoop;
 use i_slint_backend_winit::WinitWindowAccessor;
 
 /// The window's width, in logical pixels.
@@ -21,8 +22,24 @@ fn height_for(available: f32) -> f32 {
 }
 
 /// The height the window opens with, before it is on any screen.
-pub fn startup_height() -> f32 {
-    platform_startup_room().map_or(FULL_HEIGHT, height_for)
+pub fn startup_height(event_loop: &ActiveEventLoop) -> f32 {
+    let Some((pixels, screen_scale)) = startup_room(event_loop) else {
+        return FULL_HEIGHT;
+    };
+    startup_height_for(pixels, forced_scale().unwrap_or(screen_scale))
+}
+
+fn startup_height_for(pixels: f32, scale: f32) -> f32 {
+    whole_pixels(height_for(pixels / scale), scale)
+}
+
+/// The scale Slint uses instead of the screen's own.
+fn forced_scale() -> Option<f32> {
+    std::env::var("SLINT_SCALE_FACTOR")
+        .ok()?
+        .parse()
+        .ok()
+        .filter(|scale: &f32| *scale > 0.0)
 }
 
 /// The height for the screen the window is on now; `None` until it is on one.
@@ -285,9 +302,20 @@ pub fn prefers_dark() -> bool {
 #[cfg(not(windows))]
 const LINUX_DESKTOP_PARTS: f32 = 88.0;
 
+/// Physical pixels for the window's contents on the main screen, and that
+/// screen's scale.
 #[cfg(not(windows))]
-fn platform_startup_room() -> Option<f32> {
-    None
+fn startup_room(event_loop: &ActiveEventLoop) -> Option<(f32, f32)> {
+    let monitor = event_loop
+        .primary_monitor()
+        .or_else(|| event_loop.available_monitors().next())?;
+    Some((monitor_room(&monitor)?, monitor.scale_factor() as f32))
+}
+
+#[cfg(not(windows))]
+fn monitor_room(monitor: &i_slint_backend_winit::winit::monitor::MonitorHandle) -> Option<f32> {
+    let height = monitor.size().height as f32;
+    (height > 0.0).then(|| height - LINUX_DESKTOP_PARTS * monitor.scale_factor() as f32)
 }
 
 /// Physical pixels for the window's contents on its screen.
@@ -296,8 +324,7 @@ fn screen_room(window: &i_slint_backend_winit::winit::window::Window) -> Option<
     let monitor = window
         .current_monitor()
         .or_else(|| window.available_monitors().next())?;
-    let height = monitor.size().height as f32;
-    (height > 0.0).then(|| height - LINUX_DESKTOP_PARTS * monitor.scale_factor() as f32)
+    monitor_room(&monitor)
 }
 
 /// Linux: the window manager places windows.
@@ -319,10 +346,10 @@ pub fn prefers_reduced_motion() -> bool {
     false
 }
 
-/// Windows: room on the primary screen, from its work area less a title bar
-/// and borders at the same scale.
+/// Physical pixels for the window's contents on the primary screen, from its
+/// work area less a title bar and borders, and that screen's scale.
 #[cfg(windows)]
-fn platform_startup_room() -> Option<f32> {
+fn startup_room(_event_loop: &ActiveEventLoop) -> Option<(f32, f32)> {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -350,7 +377,7 @@ fn platform_startup_room() -> Option<f32> {
         )
     };
     let pixels = area.bottom - area.top - frame;
-    (pixels > 0 && dpi > 0).then(|| pixels as f32 * 96.0 / dpi as f32)
+    (pixels > 0 && dpi > 0).then(|| (pixels as f32, dpi as f32 / 96.0))
 }
 
 #[cfg(windows)]
@@ -510,8 +537,13 @@ mod tests {
         assert_eq!(height_for(768.0 - 48.0 - 39.0), 681.0);
         // Never too short to hold the footer and some controls.
         assert_eq!(height_for(120.0), LEAST_HEIGHT);
-        let startup = startup_height();
-        assert!((LEAST_HEIGHT..=FULL_HEIGHT).contains(&startup));
+        // CI's 800x488 screen, and 1080 rows under a forced scale of 2.
+        assert_eq!(startup_height_for(488.0 - 88.0, 1.0), LEAST_HEIGHT);
+        assert_eq!(startup_height_for(1080.0 - 88.0, 2.0), 496.0);
+        assert_eq!(startup_height_for(1800.0 - 88.0, 1.25), FULL_HEIGHT);
+        // 1366x768: 680 rows either way.
+        assert_eq!(startup_height_for(768.0 - 88.0, 1.0), 680.0);
+        assert_eq!(startup_height_for(768.0 - 88.0, 1.25) * 1.25, 680.0);
         // A whole number of physical pixels at every scale.
         assert_eq!(whole_pixels(633.0, 1.0), 633.0);
         assert_eq!(whole_pixels(633.0, 1.5), 632.0);

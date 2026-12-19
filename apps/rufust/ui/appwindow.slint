@@ -196,6 +196,12 @@ export component AppWindow inherits Window {
     callback volume-label-edited(string);
     callback close-clicked();
 
+    // Call after showing or hiding part of the workbench. Reading the content's
+    // height creates that part now. Left to itself, Slint 1.15 may create it
+    // while it updates the accessibility tree, and then leaves it out of the
+    // tree, so a screen reader cannot find it.
+    public function settle-layout() { workbench.scroll-by(0px); }
+
     FocusScope {
         property <bool> searching: Traversal.searching;
         focus-on-click: false;
@@ -208,13 +214,13 @@ export component AppWindow inherits Window {
         changed searching => { Traversal.searching = false; }
 
         VerticalLayout {
-            ScrollArea {
+            workbench := ScrollArea {
                 vertical-stretch: 1;
                 enabled: !root.modal-open;
                 VerticalLayout {
                     padding-left: Theme.space-4;
                     padding-right: Theme.space-4;
-                    padding-top: Theme.space-4;
+                    padding-top: Theme.space-3;
                     padding-bottom: Theme.space-3;
                     spacing: Theme.space-3;
 
@@ -340,8 +346,7 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // Format options
-                    Card {
+                    format-options := Card {
                         SectionHeader { title: "Format options"; }
                         LabeledLineEdit {
                             label: "Volume label";
@@ -566,7 +571,14 @@ export component AppWindow inherits Window {
                             tip: root.show-advanced ? "Hide expert options" : "Show expert options";
                             enabled: !root.modal-open;
                             selected: root.show-advanced;
-                            clicked => { root.toggle-advanced(); }
+                            clicked => {
+                                root.toggle-advanced();
+                                root.settle-layout();
+                                // They open below the fold: bring them into view.
+                                if root.show-advanced {
+                                    workbench.scroll-by(-format-options.y - format-options.height - workbench.offset);
+                                }
+                            }
                         }
                         checksum-tool := ToolButton {
                             icon: @image-url("../../../assets/icons/toolbar/checksum.svg");

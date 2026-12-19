@@ -311,7 +311,10 @@ WS_MINIMIZEBOX` without `WS_THICKFRAME`): a 560 logical-pixel-wide dialog
 that can be minimized but not resized or maximized. It uses 720 logical
 pixels of height when available, shrinking down to 400 on shorter displays.
 Windows uses the work area. Linux estimates available space by reserving
-88 logical pixels for desktop panels and decorations. Keep Drive properties,
+88 logical pixels for desktop panels and decorations. On the winit backend,
+`opening.rs` sizes the workbench in the first `resumed` callback, before
+creating the GLX drawable. Resizing a full-height window after startup left
+black rows and hid the footer on short X11 displays. Keep Drive properties,
 Format options, and Status sections. Content that does not fit, such as Expert
 options, scrolls inside the window. Tokens live in
 `apps/rufust/ui/theme.slint`. The std-widgets palette cannot take these

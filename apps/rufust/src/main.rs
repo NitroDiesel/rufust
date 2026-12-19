@@ -10,6 +10,7 @@ mod desktop;
 mod helper_client;
 mod hotplug;
 mod image_inspection;
+mod opening;
 mod regional;
 mod session_log;
 mod settings;
@@ -79,37 +80,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    // Match AppWindow's fixed size before Slint creates the GLX drawable. Like
-    // upstream Rufus, the window can be minimized but not resized or maximized.
-    // Other explicit backend selections retain Slint's normal selection behavior.
+    // Like upstream Rufus, the window can be minimized but not resized or
+    // maximized. Other explicit backend selections retain Slint's normal
+    // selection behavior, and open the window at its full height.
     let backend = std::env::var("SLINT_BACKEND").unwrap_or_default();
-    if matches!(
+    let opening = if matches!(
         backend.to_ascii_lowercase().as_str(),
         "" | "winit" | "gl" | "femtovg" | "winit-gl" | "winit-femtovg"
     ) {
+        let opening = opening::Opening::default();
         let backend = i_slint_backend_winit::Backend::builder()
             .with_window_attributes_hook(|attributes| {
                 use i_slint_backend_winit::winit::window::WindowButtons;
-                let attributes = attributes
+                attributes
                     .with_resizable(false)
-                    .with_enabled_buttons(WindowButtons::CLOSE | WindowButtons::MINIMIZE);
-                let size = i_slint_backend_winit::winit::dpi::LogicalSize::new(
-                    f64::from(desktop::WIDTH),
-                    f64::from(desktop::startup_height()),
-                );
-                let scale = std::env::var("SLINT_SCALE_FACTOR")
-                    .ok()
-                    .and_then(|value| value.parse::<f32>().ok())
-                    .filter(|scale| *scale > 0.0);
-                if let Some(scale) = scale {
-                    attributes.with_inner_size(size.to_physical::<u32>(f64::from(scale)))
-                } else {
-                    attributes.with_inner_size(size)
-                }
+                    .with_enabled_buttons(WindowButtons::CLOSE | WindowButtons::MINIMIZE)
             })
+            .with_custom_application_handler(Box::new(opening.clone()))
             .build()?;
         slint::platform::set_platform(Box::new(backend))?;
-    }
+        Some(opening)
+    } else {
+        None
+    };
 
     let ui = AppWindow::new()?;
     let state = Rc::new(RefCell::new(AppState::new()));
@@ -175,7 +168,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the user picks a theme in the window.
     let forced_theme = Rc::new(RefCell::new(std::env::var("RUFUST_THEME").ok()));
     show_theme(&ui, &state.borrow(), forced_theme.borrow().as_deref());
-    ui.set_fit_height(desktop::startup_height());
     ui.set_show_advanced(state.borrow().settings.show_advanced);
     let (action_sender, action_receiver) = mpsc::channel::<WindowAction>();
     window_events::install(ui.window(), action_sender);
@@ -320,6 +312,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else if settling.get() > 0 {
                 settling.set(settling.get() - 1);
                 desktop::settle_size(ui.window(), ui.get_fit_height());
+                // On X11 the frame after a resize may still have the old size.
+                ui.window().request_redraw();
             }
             // One image at a time, as upstream takes the first file of a drop.
             if let Some(path) = dropped.first() {
@@ -884,7 +878,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    let result = ui.run();
+    let result = match opening {
+        Some(opening) => opening.run(&ui),
+        None => ui.run(),
+    };
     // The window is closed; with the persistent log on, keep this session's.
     state.borrow().persist_session_log();
     result?;
@@ -1325,4 +1322,5 @@ fn apply_state_to_ui(ui: &AppWindow, state: &AppState) {
     ui.set_old_bios_fixes(fixes && state.old_bios_fixes);
     ui.set_old_bios_fixes_note(state.old_bios_fixes_note().into());
     apply_status(ui, state);
+    ui.invoke_settle_layout();
 }

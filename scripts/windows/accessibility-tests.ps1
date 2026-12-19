@@ -9,9 +9,9 @@
 #
 # AccessKit builds its tree only when a UI Automation client asks for it, as
 # Narrator does. This script is that client. It reads every node, then opens
-# and closes the About and Log dialogs, toggles the Advanced panel, and chooses
-# from the Boot selection and Theme lists through UI Automation patterns,
-# reading the tree after each step. It also checks that a dialog disables the
+# and closes the About and Log dialogs, toggles the Advanced panel (which must
+# scroll into view), and chooses from the Boot selection and Theme lists through
+# UI Automation patterns, reading the tree after each step. It also checks that a dialog disables the
 # workbench behind it and that the whole window fits the screen. The
 # dialogs are created on demand and move keyboard focus to their button, as
 # the Start confirmation and Windows User Experience dialogs do; with Slint
@@ -92,10 +92,12 @@ function Read-Tree($window, [string] $label) {
     return ,$nodes
 }
 
-function Count-Buttons($nodes) {
+# Whether the tree holds this control. Controls scrolled out of view are not in
+# the tree, so a total says nothing about which dialog or panel is open.
+function Test-Control($nodes, $type, [string] $name) {
     return @($nodes | Where-Object {
-        $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button
-    }).Count
+        $_.Current.ControlType -eq $type -and $_.Current.Name -eq $name
+    }).Count -gt 0
 }
 
 # The last button with this name: a dialog's buttons follow the workbench's.
@@ -131,12 +133,15 @@ function Get-Field($window, [string] $name) {
 # Open a list field, check the options it announces, choose one, and check
 # that the list closes and the field reads the choice.
 function Select-Option($window, [string] $name, [string[]] $options, [string] $choice) {
-    Invoke-Step "open $name" {
-        (Get-Pattern (Get-Field $window $name) `
-            ([System.Windows.Automation.InvokePattern]::Pattern) $name).Invoke()
-    } | Out-Null
     $items = @()
     for ($attempt = 0; $attempt -lt 20 -and $items.Count -eq 0; $attempt++) {
+        # A list closes when another window takes the focus, so open it again.
+        if ($attempt % 5 -eq 0) {
+            Invoke-Step "open $name" {
+                (Get-Pattern (Get-Field $window $name) `
+                    ([System.Windows.Automation.InvokePattern]::Pattern) $name).Invoke()
+            } | Out-Null
+        }
         $items = @(Invoke-Step "read $name" { Read-Tree $window "with $name list" } | ForEach-Object { $_ } |
             Where-Object { $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::ListItem })
     }
@@ -146,21 +151,30 @@ function Select-Option($window, [string] $name, [string[]] $options, [string] $c
     Invoke-Step "choose $choice" {
         (Get-Pattern $item ([System.Windows.Automation.SelectionItemPattern]::Pattern) $choice).Select()
     } | Out-Null
-    $nodes = Invoke-Step "read after $name" { Read-Tree $window "after $name = $choice" }
-    $left = @($nodes | Where-Object {
-        $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::ListItem
-    }).Count
+    $left = 1
+    for ($attempt = 0; $attempt -lt 20 -and $left -ne 0; $attempt++) {
+        $nodes = Invoke-Step "read after $name" { Read-Tree $window "after $name = $choice" }
+        $left = @($nodes | Where-Object {
+            $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::ListItem
+        }).Count
+    }
     if ($left -ne 0) { throw "the $name list did not close" }
     $value = (Get-Pattern (Get-Field $window $name) `
         ([System.Windows.Automation.ValuePattern]::Pattern) $name).Current.Value
     if ($value -ne $choice) { throw "$name reads '$value' after choosing '$choice'" }
 }
 
-# While a dialog is open, none of the workbench's fields may take input.
-function Assert-WorkbenchBlocked($window, [string] $label) {
-    foreach ($name in 'Boot selection', 'Size unit', 'Speed unit', 'Theme') {
-        if ((Get-Field $window $name).Current.IsEnabled) {
-            throw "$name is still enabled behind the $label"
+# While a dialog is open, none of the workbench's controls may take input. The
+# About and Log dialogs have none of these types themselves.
+function Assert-WorkbenchBlocked($nodes, [string] $label) {
+    $types = [System.Windows.Automation.ControlType]
+    $fields = @($nodes | Where-Object {
+        $_.Current.ControlType -in $types::ComboBox, $types::CheckBox, $types::Edit
+    })
+    if ($fields.Count -eq 0) { throw "no workbench control was found behind the $label" }
+    foreach ($field in $fields) {
+        if ($field.Current.IsEnabled) {
+            throw "$($field.Current.Name) is still enabled behind the $label"
         }
     }
 }
@@ -190,32 +204,37 @@ try {
         throw "the window ($bounds) does not fit the work area ($area)"
     }
 
-    # Each step: the button that opens it, the button that closes it, and how
-    # many buttons the window has while it is open (a dialog adds its own).
-    $workbenchButtons = Count-Buttons $nodes
+    $boot = @('Disk or ISO image', 'Non bootable', 'FreeDOS', 'Windows To Go')
+    Select-Option $window 'Boot selection' $boot 'FreeDOS'
+    Select-Option $window 'Boot selection' $boot 'Disk or ISO image'
+
+    # Each step: the button that opens it, the button that closes it, and a
+    # control that only it has.
+    $types = [System.Windows.Automation.ControlType]
     $steps = @(
-        @('About', 'Close', 'About dialog', ($workbenchButtons + 1)),
-        @('Log', 'Close', 'Log dialog', ($workbenchButtons + 2)),
-        @('Advanced', 'Advanced', 'Advanced panel', $workbenchButtons)
+        @('About', 'Close', 'About dialog', $types::Group, 'About Rufust'),
+        @('Log', 'Close', 'Log dialog', $types::Group, 'Log'),
+        @('Advanced', 'Advanced', 'Advanced panel', $types::CheckBox, 'List USB hard drives')
     )
     foreach ($step in $steps) {
-        $open, $close, $label, $expected = $step
+        $open, $close, $label, $type, $mark = $step
         Invoke-Step "open $label" { Invoke-Button $window $open } | Out-Null
         $opened = $false
         for ($attempt = 0; $attempt -lt 20 -and -not $opened; $attempt++) {
             $nodes = Invoke-Step "read $label" { Read-Tree $window "with $label" }
-            $opened = (Count-Buttons $nodes) -eq $expected
+            $opened = Test-Control $nodes $type $mark
         }
         if (-not $opened) { throw "the $label did not open" }
-        if ($label -like '*dialog') { Assert-WorkbenchBlocked $window $label }
+        if ($label -like '*dialog') { Assert-WorkbenchBlocked $nodes $label }
         Invoke-Step "close $label" { Invoke-Button $window $close } | Out-Null
-        $nodes = Invoke-Step "read after $label" { Read-Tree $window "after $label" }
-        if ((Count-Buttons $nodes) -ne $workbenchButtons) { throw "the $label did not close" }
+        $closed = $false
+        for ($attempt = 0; $attempt -lt 20 -and -not $closed; $attempt++) {
+            $nodes = Invoke-Step "read after $label" { Read-Tree $window "after $label" }
+            $closed = -not (Test-Control $nodes $type $mark)
+        }
+        if (-not $closed) { throw "the $label did not close" }
     }
 
-    $boot = @('Disk or ISO image', 'Non bootable', 'FreeDOS', 'Windows To Go')
-    Select-Option $window 'Boot selection' $boot 'FreeDOS'
-    Select-Option $window 'Boot selection' $boot 'Disk or ISO image'
     $themes = @('System', 'Light', 'Dark')
     foreach ($theme in 'Light', 'Dark', 'System') { Select-Option $window 'Theme' $themes $theme }
     Write-Host 'accessibility tree stayed consistent through every dialog and list'

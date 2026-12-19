@@ -72,6 +72,11 @@ jobs:
           timeout 60s xvfb-run -a -s '-screen 0 800x488x24'
           dbus-run-session bash scripts/ci/desktop-render.sh
           target/release/rufust target/ui-validation/short short
+      - name: Desktop rendering on a 1366x768 screen at 100% and 125%
+        run: >-
+          timeout 60s xvfb-run -a -s '-screen 0 1366x768x24'
+          dbus-run-session bash scripts/ci/desktop-render.sh
+          target/release/rufust target/ui-validation/laptop laptop
       - name: Save light and dark desktop frames
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

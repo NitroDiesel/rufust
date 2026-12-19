@@ -21,7 +21,7 @@ After changing dependencies, run `cargo +stable audit --deny unsound --deny yank
 with cargo-audit 0.23.0. The dependency workflow checks lockfile and manifest
 pull requests and runs weekly. Review maintenance warnings separately.
 
-Linux CI saves the light and dark startup frames at normal and minimum
+Linux CI saves light and dark startup frames at full, intermediate and minimum
 window heights in the `linux-desktop-frames` artifact. The private loop
 device test also exercises an exclusive claim, a competing open, the
 surface test and read-back through the same descriptor.
@@ -35,10 +35,10 @@ handling tests support a change.
 
 Use `cargo build --release` for packaging. Do not run the complete GUI with `sudo`; privileged steps belong to udisks2 or the helper only.
 
-The desktop pins a direct winit-backend dependency to the same version as Slint
-to set the initial native window size before creating the OpenGL drawable. It
-reuses the existing renderer dependencies. Keep the Rust initial dimensions and
-Slint preferred dimensions together when changing the default window size.
+The desktop pins the winit backend to the same version as Slint. The first
+`resumed` callback supplies the monitor dimensions before Slint creates the
+OpenGL drawable. Keep the Rust initial dimensions and Slint preferred
+dimensions together when changing the default window size.
 
 Slint is pinned to 1.15.1 (`slint`, `i-slint-backend-winit`, `slint-build`, and
 `i-slint-common`, all with `=`), with AccessKit accessibility enabled. Slint
@@ -66,10 +66,18 @@ without a window manager on a private display:
 timeout 90s xvfb-run -a -s '-screen 0 2200x1800x24' \
   dbus-run-session bash scripts/ci/desktop-render.sh \
   target/release/rufust target/ui-validation/ci
+timeout 60s xvfb-run -a -s '-screen 0 800x488x24' \
+  dbus-run-session bash scripts/ci/desktop-render.sh \
+  target/release/rufust target/ui-validation/short short
+timeout 60s xvfb-run -a -s '-screen 0 1366x768x24' \
+  dbus-run-session bash scripts/ci/desktop-render.sh \
+  target/release/rufust target/ui-validation/laptop laptop
 ```
 
-It launches only the unprivileged GUI, captures light/dark frames at three
-scale factors and sizes, and checks for unpainted startup gutters. It does not
+These tests launch only the unprivileged GUI and check the fixed window
+dimensions and canvas at both edges and the midpoint. The short screen
+exercises the 400-pixel minimum. The laptop screen leaves 680 physical
+pixels for the window at both 100% and 125% application scale. The tests never
 write devices or replace keyboard, modal, real-desktop, or physical-media tests.
 
 ## Runtime capability providers
