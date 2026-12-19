@@ -1,6 +1,8 @@
 //! Non-destructive visual fixture for the Windows User Experience dialog.
 //! No device discovery or helper callbacks. `--silent` opens the silent
-//! install confirmation; `--expert` adds the S Mode option.
+//! install confirmation; `--expert` adds the S Mode option. `--iso` opens the
+//! ISOHybrid write mode choice instead, and `--dd-only` the same with ISO mode
+//! unavailable. `--short` uses the smallest supported window.
 #[allow(dead_code)]
 #[path = "../src/wue.rs"]
 mod wue;
@@ -16,18 +18,9 @@ use rufust_image::windows::{WindowsEdition, WindowsImage};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use wue::WueOption;
 
-fn rows(options: &[WueOption], selection: &[WueOption]) -> (Vec<WueRow>, i32) {
+fn rows(options: &[WueOption], selection: &[WueOption]) -> Vec<WueRow> {
     let silent_allowed = wue::silent_allowed(selection);
-    let mut next = 0;
-    let mut take = |focusable: bool| {
-        if focusable {
-            next += 1;
-            next - 1
-        } else {
-            -1
-        }
-    };
-    let rows = options
+    options
         .iter()
         .map(|&option| {
             let (label, detail) = option.text();
@@ -37,23 +30,23 @@ fn rows(options: &[WueOption], selection: &[WueOption]) -> (Vec<WueRow>, i32) {
                 WueOption::SilentInstall => "edition",
                 _ => "",
             };
-            let slot = take(enabled);
-            let control_slot = take(enabled && !kind.is_empty());
             WueRow {
                 label: label.into(),
                 detail: detail.into(),
                 checked: selection.contains(&option),
                 enabled,
                 kind: kind.into(),
-                slot,
-                control_slot,
             }
         })
-        .collect();
-    (rows, next + 2)
+        .collect()
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let height = if std::env::args().any(|arg| arg == "--short") {
+        400.0
+    } else {
+        720.0
+    };
     let scale: f64 = std::env::var("SLINT_SCALE_FACTOR")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -61,13 +54,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = i_slint_backend_winit::Backend::builder()
         .with_window_attributes_hook(move |attributes| {
             attributes.with_resizable(false).with_inner_size(
-                i_slint_backend_winit::winit::dpi::LogicalSize::new(560.0, 720.0)
+                i_slint_backend_winit::winit::dpi::LogicalSize::new(560.0, height)
                     .to_physical::<f64>(scale),
             )
         })
         .build()?;
     slint::platform::set_platform(Box::new(backend))?;
     let ui = AppWindow::new()?;
+    ui.set_fit_height(height as f32);
     ui.set_dark_mode(std::env::var("RUFUST_THEME").as_deref() == Ok("dark"));
     let windows = WindowsImage {
         major: 11,
@@ -94,10 +88,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_wue_edition(editions[wue::default_edition(&windows)].clone());
     ui.set_wue_editions(ModelRc::new(VecModel::from(editions)));
     ui.set_wue_username("preview".into());
-    let (initial, slots) = rows(&options, &selection.borrow());
+    let initial = rows(&options, &selection.borrow());
     ui.set_wue_rows(ModelRc::new(VecModel::from(initial)));
-    ui.set_wue_slot_count(slots);
-    ui.set_show_wue(true);
+    let dd_only = std::env::args().any(|arg| arg == "--dd-only");
+    let write_mode = dd_only || std::env::args().any(|arg| arg == "--iso");
+    ui.set_iso_mode_available(!dd_only);
+    ui.set_iso_mode_reason(
+        "ISO Image mode needs FAT32 or NTFS. Choose one under File system.".into(),
+    );
+    ui.set_show_iso_mode(write_mode);
+    ui.set_show_wue(!write_mode);
     ui.set_show_silent_warning(std::env::args().any(|arg| arg == "--silent"));
     {
         let ui_weak = ui.as_weak();
@@ -113,8 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !wue::silent_allowed(&selection) {
                 selection.retain(|selected| *selected != WueOption::SilentInstall);
             }
-            let (rows, slots) = rows(&options, &selection);
-            ui.set_wue_slot_count(slots);
+            let rows = rows(&options, &selection);
             let current = ui.get_wue_rows();
             let model = current
                 .as_any()
@@ -134,6 +133,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = slint::quit_event_loop();
     });
     ui.on_wue_rejected(|| {
+        println!("Preview cancelled.");
+        let _ = slint::quit_event_loop();
+    });
+    ui.on_iso_mode_accepted(|iso| {
+        println!("ISO Image mode: {iso}; no operation was run.");
+        let _ = slint::quit_event_loop();
+    });
+    ui.on_iso_mode_rejected(|| {
         println!("Preview cancelled.");
         let _ = slint::quit_event_loop();
     });

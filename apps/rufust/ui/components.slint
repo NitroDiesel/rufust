@@ -1,5 +1,142 @@
 import { Theme } from "theme.slint";
 
+// Keyboard traversal across scrolled content. Slint's Tab search skips a
+// control that its container clips, so AppWindow sets `searching` for the
+// length of one Tab press and every ScrollArea stops clipping until the next
+// control is found. The control then asks to be scrolled into view.
+export global Traversal {
+    in-out property <bool> searching: false;
+    // Window coordinates of the control that took focus.
+    out property <length> top;
+    out property <length> extent;
+    out property <int> tick: 0;
+
+    public function reveal(top: length, extent: length) {
+        root.top = top;
+        root.extent = extent;
+        root.tick += 1;
+    }
+}
+
+// The one tooltip. Controls say what it should read and where they are;
+// AppWindow waits, then draws it above everything else.
+export global Tip {
+    out property <string> text;
+    out property <length> center;
+    out property <length> top;
+    out property <length> bottom;
+    in-out property <bool> shown: false;
+
+    public function offer(text: string, center: length, top: length, bottom: length, now: bool) {
+        root.text = text;
+        root.center = center;
+        root.top = top;
+        root.bottom = bottom;
+        root.shown = now;
+    }
+    public function withdraw(text: string) {
+        if root.text == text {
+            root.text = "";
+            root.shown = false;
+        }
+    }
+}
+
+// Positions are read from a child that fills its control, never from the
+// control itself: Slint 1.15 adds the offset of a component whose root has
+// `opacity` or `clip` twice.
+
+// A vertically scrolling region: wheel, touch or mouse drag, scrollbar, and
+// keyboard focus. `offset` is 0 at the top and negative further down.
+export component ScrollArea inherits Rectangle {
+    in property <bool> enabled: true;
+    // Off where dragging selects text instead.
+    in property <bool> draggable: true;
+    in-out property <length> offset: 0px;
+    out property <length> content-height: content.preferred-height;
+    property <length> lowest: min(0px, root.height - root.content-height);
+    property <int> reveal-tick: Traversal.tick;
+
+    public function scroll-by(delta: length) {
+        root.offset = clamp(root.offset + delta, root.lowest, 0px);
+    }
+
+    min-height: 0px;
+    clip: !Traversal.searching;
+    // Keep the offset in range when a section collapses.
+    changed lowest => { root.scroll-by(0px); }
+    changed reveal-tick => {
+        if !root.enabled { return; }
+        if Traversal.top - area.absolute-position.y < 28px {
+            root.scroll-by(28px - (Traversal.top - area.absolute-position.y));
+        } else if Traversal.top + Traversal.extent - area.absolute-position.y > root.height - 28px {
+            root.scroll-by(root.height - 28px - (Traversal.top + Traversal.extent - area.absolute-position.y));
+        }
+    }
+
+    area := TouchArea {
+        enabled: root.enabled;
+        scroll-event(event) => {
+            root.scroll-by(event.delta-y);
+            return accept;
+        }
+        SwipeGestureHandler {
+            property <length> start;
+            property <bool> held: false;
+            enabled: root.enabled && root.draggable && root.lowest < 0px;
+            handle-swipe-up: true;
+            handle-swipe-down: true;
+            moved => {
+                if !self.swiping { return; }
+                if !self.held {
+                    self.held = true;
+                    self.start = root.offset;
+                }
+                root.offset = clamp(self.start + self.current-position.y - self.pressed-position.y,
+                    root.lowest, 0px);
+            }
+            swiped => { self.held = false; }
+            cancelled => { self.held = false; }
+            content := VerticalLayout {
+                y: root.offset;
+                width: root.width;
+                height: self.preferred-height;
+                @children
+            }
+        }
+    }
+
+    // Thin overlay scrollbar. The drag strip stays put while the thumb
+    // moves, so pointer deltas map linearly to the offset.
+    if root.lowest < 0px: Rectangle {
+        property <length> track: root.height - 8px;
+        property <length> thumb: max(32px, self.track * root.height / root.content-height);
+        x: parent.width - self.width;
+        width: 10px;
+        height: parent.height;
+        Rectangle {
+            x: 1px;
+            y: 4px + (parent.track - parent.thumb) * clamp(root.offset / root.lowest, 0, 1);
+            width: 6px;
+            height: parent.thumb;
+            border-radius: 3px;
+            background: strip.pressed || strip.has-hover ? Theme.muted : Theme.input;
+        }
+        strip := TouchArea {
+            property <length> start;
+            enabled: root.enabled;
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down { self.start = root.offset; }
+            }
+            moved => {
+                root.offset = clamp(
+                    self.start + (self.mouse-y - self.pressed-y) * (root.lowest / max(1px, parent.track - parent.thumb)),
+                    root.lowest, 0px);
+            }
+        }
+    }
+}
+
 export component FieldLabel inherits Text {
     in property <string> label;
     text: label;
@@ -100,14 +237,22 @@ export component WorkbenchButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> compact: false;
     in property <bool> initial-focus: false;
-    in property <bool> handles-escape: false;
+    // Inside a ScrollArea, which then follows keyboard focus.
+    in property <bool> in-scroll: false;
+    // Names an icon-only button for sighted users.
+    in property <string> tip: "";
     out property <bool> has-keyboard-focus: button-focus.has-focus;
     in property <string> accessible-name: text;
     callback clicked;
-    callback escape-pressed;
 
     public function focus-button() {
         if root.enabled { button-focus.focus(); }
+    }
+    function offer-tip(now: bool) {
+        if root.tip != "" {
+            Tip.offer(root.tip, touch.absolute-position.x + root.width / 2,
+                touch.absolute-position.y, touch.absolute-position.y + root.height, now);
+        }
     }
 
     property <bool> has-icon: root.icon.width > 0 && root.icon.height > 0;
@@ -143,7 +288,7 @@ export component WorkbenchButton inherits Rectangle {
         height: parent.height + 6px;
         border-radius: parent.border-radius + 3px;
         border-width: 2px;
-        border-color: button-focus.has-focus ? Theme.focus.with-alpha(0.55) : transparent;
+        border-color: root.enabled && button-focus.has-focus ? Theme.focus.with-alpha(0.55) : transparent;
     }
 
     if root.has-icon: Image {
@@ -153,6 +298,7 @@ export component WorkbenchButton inherits Rectangle {
         height: 16px;
         source: root.icon;
         colorize: root.ink;
+        accessible-role: none;
     }
 
     label := Text {
@@ -168,24 +314,39 @@ export component WorkbenchButton inherits Rectangle {
         font-weight: 500;
         horizontal-alignment: center;
         vertical-alignment: center;
+        accessible-role: none;
     }
 
     touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        clicked => {
+            Tip.withdraw(root.tip);
+            root.clicked();
+        }
+        changed has-hover => {
+            if self.has-hover { root.offer-tip(false); } else { Tip.withdraw(root.tip); }
+        }
     }
 
     button-focus := FocusScope {
         width: 0px;
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if root.handles-escape && event.text == Key.Escape {
-                root.escape-pressed();
-                return accept;
+        // Not `enabled`: a disabled scope is never told that it lost focus.
+        focus-on-click: root.enabled;
+        focus-on-tab-navigation: root.enabled;
+        focus-gained(reason) => {
+            if reason == FocusReason.tab-navigation { root.offer-tip(true); }
+            if root.in-scroll && reason != FocusReason.programmatic {
+                Traversal.reveal(touch.absolute-position.y, root.height);
             }
+        }
+        focus-lost(reason) => { Tip.withdraw(root.tip); }
+        key-pressed(event) => {
+            if !root.enabled { return reject; }
             if event.text == " " || event.text == "\n" {
-                root.clicked();
+                // A held key must not press the button that replaced the one
+                // it was pressed on, such as Cancel after a confirmation.
+                if !event.repeat { root.clicked(); }
                 return accept;
             }
             return reject;
@@ -193,34 +354,31 @@ export component WorkbenchButton inherits Rectangle {
     }
 }
 
+// Blocks the workbench behind a dialog. The workbench disables every control
+// while a dialog is open, so Tab and Shift+Tab stay inside the dialog.
 export component ModalOverlay inherits FocusScope {
-    in property <bool> keyboard-scroll-enabled: false;
     callback dismiss;
-    callback advance-focus;
+    // Focus the safe control after a click beside the dialog.
     callback restore-focus;
-    callback scroll-content(float);
+    callback scroll-content(length);
 
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
     changed has-focus => {
         if self.has-focus { root.restore-focus(); }
     }
     key-pressed(event) => {
         if event.text == Key.Escape {
-            root.dismiss();
+            if !event.repeat { root.dismiss(); }
             return accept;
         }
-        if event.text == Key.Tab || event.text == Key.Backtab {
-            root.advance-focus();
+        if event.text == Key.DownArrow || event.text == Key.PageDown {
+            root.scroll-content(event.text == Key.PageDown ? -160px : -32px);
             return accept;
         }
-        if root.keyboard-scroll-enabled {
-            if event.text == Key.DownArrow || event.text == Key.PageDown {
-                root.scroll-content(event.text == Key.PageDown ? -160 : -32);
-                return accept;
-            }
-            if event.text == Key.UpArrow || event.text == Key.PageUp {
-                root.scroll-content(event.text == Key.PageUp ? 160 : 32);
-                return accept;
-            }
+        if event.text == Key.UpArrow || event.text == Key.PageUp {
+            root.scroll-content(event.text == Key.PageUp ? 160px : 32px);
+            return accept;
         }
         return reject;
     }
@@ -249,14 +407,35 @@ export component DialogPanel inherits Rectangle {
     drop-shadow-offset-y: 8px;
     drop-shadow-color: #00000059;
     clip: false;
+    accessible-role: groupbox;
+    accessible-label: title;
+}
+
+export component DialogTitle inherits Text {
+    in property <string> tone: "neutral";
+    color: tone == "danger" ? Theme.danger : Theme.text;
+    font-family: Theme.display-font;
+    font-size: 16px;
+    font-weight: 600;
+    vertical-alignment: center;
 }
 
 export component ToolButton inherits Rectangle {
     in property <image> icon;
     in property <string> label;
+    // What the tooltip reads: the label, plus a shortcut if there is one.
+    in property <string> tip: label;
     in property <bool> selected: false;
     in property <bool> enabled: true;
     callback clicked;
+
+    public function focus-button() {
+        if root.enabled { tool-focus.focus(); }
+    }
+    function offer-tip(now: bool) {
+        Tip.offer(root.tip, touch.absolute-position.x + root.width / 2,
+            touch.absolute-position.y, touch.absolute-position.y + root.height, now);
+    }
 
     width: Theme.icon-button-size;
     height: Theme.icon-button-size;
@@ -267,8 +446,8 @@ export component ToolButton inherits Rectangle {
         : !enabled ? transparent
         : touch.pressed ? Theme.pressed
         : touch.has-hover ? Theme.hover : transparent;
-    border-width: tool-focus.has-focus ? 2px : 0px;
-    border-color: tool-focus.has-focus ? Theme.focus.with-alpha(0.7) : transparent;
+    border-width: root.enabled && tool-focus.has-focus ? 2px : 0px;
+    border-color: root.enabled && tool-focus.has-focus ? Theme.focus.with-alpha(0.7) : transparent;
     opacity: enabled ? 1 : 0.4;
     accessible-role: button;
     accessible-label: label;
@@ -283,20 +462,34 @@ export component ToolButton inherits Rectangle {
         height: 16px;
         source: root.icon;
         colorize: root.selected ? Theme.selection : (touch.has-hover && root.enabled ? Theme.text : Theme.muted);
+        accessible-role: none;
     }
 
     touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        clicked => {
+            Tip.withdraw(root.tip);
+            root.clicked();
+        }
+        changed has-hover => {
+            if self.has-hover { root.offer-tip(false); } else { Tip.withdraw(root.tip); }
+        }
     }
 
     tool-focus := FocusScope {
         width: 0px;
-        enabled: root.enabled;
+        // Not `enabled`: a disabled scope is never told that it lost focus.
+        focus-on-click: root.enabled;
+        focus-on-tab-navigation: root.enabled;
+        focus-gained(reason) => {
+            if reason == FocusReason.tab-navigation { root.offer-tip(true); }
+        }
+        focus-lost(reason) => { Tip.withdraw(root.tip); }
         key-pressed(event) => {
+            if !root.enabled { return reject; }
             if event.text == " " || event.text == "\n" {
-                root.clicked();
+                if !event.repeat { root.clicked(); }
                 return accept;
             }
             return reject;
@@ -379,13 +572,24 @@ export component TextField inherits Rectangle {
         vertical-alignment: center;
         accessible-role: text-input;
         accessible-label: root.accessible-name;
+        accessible-action-set-value(value) => {
+            if root.enabled {
+                self.text = value;
+                root.edited(value);
+            }
+        }
         edited => { root.edited(self.text); }
+        changed has-focus => {
+            if self.has-focus { Traversal.reveal(input.absolute-position.y, root.height); }
+        }
     }
 }
 
 // Select control. Arrow keys step through choices without opening the list;
 // Space, Enter, or Alt+Down opens it. A controlled field (the write target)
-// never changes on a bare arrow key: arrows open the list instead.
+// never changes on a bare arrow key: arrows open the list instead. In the
+// open list, arrows move, Enter or Space chooses, and Escape or Tab leaves
+// the choice alone.
 export component SelectField inherits Rectangle {
     in property <[string]> choices;
     in property <bool> enabled: true;
@@ -396,14 +600,24 @@ export component SelectField inherits Rectangle {
     // Compact chips sit in section headers; the prefix names what they set.
     in property <bool> compact: false;
     in property <string> prefix: "";
+    // With an icon, the field is a toolbar button that opens the list.
+    in property <image> icon;
+    in property <string> tip: "";
+    in property <length> list-width: root.width;
     in-out property <string> value;
     out property <bool> has-keyboard-focus: field-focus.has-focus;
     callback selected(string);
 
+    property <bool> icon-only: root.icon.width > 0;
     property <int> current-index: -1;
+    // -1 when the value is not one of the choices, such as a placeholder.
+    property <int> selected-index: root.current-index >= 0 && root.current-index < root.choices.length
+        && root.choices[root.current-index] == root.value ? root.current-index : -1;
+    property <int> highlight: 0;
+    property <bool> expanded: false;
     property <length> chevron: compact ? 14px : 16px;
-    min-width: 72px;
-    preferred-width: 160px;
+    min-width: icon-only ? Theme.icon-button-size : 72px;
+    preferred-width: icon-only ? Theme.icon-button-size : 160px;
     property <bool> can-open: root.enabled && root.choices.length > 0;
 
     function pick(index: int) {
@@ -414,19 +628,41 @@ export component SelectField inherits Rectangle {
         }
         root.selected(root.choices[index]);
     }
+    function open() {
+        if !root.can-open { return; }
+        Tip.withdraw(root.tip);
+        root.highlight = max(root.selected-index, 0);
+        popup.show();
+    }
+    function offer-tip(now: bool) {
+        if root.tip != "" {
+            Tip.offer(root.tip, touch.absolute-position.x + root.width / 2,
+                touch.absolute-position.y, touch.absolute-position.y + root.height, now);
+        }
+    }
 
-    height: compact ? 22px : Theme.field-height;
+    height: icon-only ? Theme.icon-button-size : compact ? 22px : Theme.field-height;
     border-radius: Theme.control-radius;
-    border-width: Theme.border-width;
-    border-color: field-focus.has-focus ? Theme.focus : Theme.input;
-    background: !enabled ? transparent : (touch.has-hover ? Theme.hover : Theme.inset);
-    opacity: enabled ? 1 : 0.7;
+    border-width: icon-only ? (root.enabled && field-focus.has-focus ? 2px : 0px) : Theme.border-width;
+    border-color: root.enabled && field-focus.has-focus ? Theme.focus : Theme.input;
+    background: !enabled ? transparent : touch.has-hover ? Theme.hover : icon-only ? transparent : Theme.inset;
+    opacity: enabled ? 1 : icon-only ? 0.4 : 0.7;
     accessible-role: combobox;
     accessible-label: accessible-name;
-    accessible-value: value;
+    accessible-value: value == "" ? placeholder : value;
     accessible-enabled: enabled;
-    accessible-action-default => { if root.can-open { list.show(); } }
+    // AccessKit 0.30 has no expand pattern on Windows, and withholds Invoke
+    // from a control that says it expands; there, Invoke opens the list.
+    accessible-expandable: Platform.os != OperatingSystemType.windows;
+    accessible-expanded: expanded;
+    accessible-action-default => { root.open(); }
+    accessible-action-expand => { root.open(); }
     forward-focus: field-focus;
+
+    // A list whose choices changed under the pointer (a drive was unplugged)
+    // or whose field was disabled must not stay open for a late click.
+    changed choices => { popup.close(); }
+    changed can-open => { if !root.can-open { popup.close(); } }
 
     for choice[i] in root.choices: Rectangle {
         width: 0px;
@@ -437,17 +673,27 @@ export component SelectField inherits Rectangle {
         changed current => { if self.current { root.current-index = i; } }
     }
 
-    Rectangle {
+    if !root.icon-only: Rectangle {
         x: -3px;
         y: -3px;
         width: parent.width + 6px;
         height: parent.height + 6px;
         border-radius: parent.border-radius + 3px;
         border-width: 3px;
-        border-color: field-focus.has-focus ? Theme.focus.with-alpha(0.22) : transparent;
+        border-color: root.enabled && field-focus.has-focus ? Theme.focus.with-alpha(0.22) : transparent;
     }
 
-    HorizontalLayout {
+    if root.icon-only: Image {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 16px;
+        height: 16px;
+        source: root.icon;
+        colorize: touch.has-hover ? Theme.text : Theme.muted;
+        accessible-role: none;
+    }
+
+    if !root.icon-only: HorizontalLayout {
         x: root.compact ? Theme.space-2 : Theme.space-3;
         width: parent.width - self.x - root.chevron - (root.compact ? 8px : 16px);
         height: parent.height;
@@ -459,6 +705,7 @@ export component SelectField inherits Rectangle {
             font-family: Theme.body-font;
             font-size: root.compact ? 12px : 13px;
             vertical-alignment: center;
+            accessible-role: none;
         }
         Text {
             horizontal-stretch: 1;
@@ -469,16 +716,18 @@ export component SelectField inherits Rectangle {
             font-weight: root.compact ? 500 : 400;
             vertical-alignment: center;
             overflow: elide;
+            accessible-role: none;
         }
     }
 
-    Image {
+    if !root.icon-only: Image {
         x: parent.width - self.width - (root.compact ? 5px : 10px);
         y: (parent.height - self.height) / 2;
         width: root.chevron;
         height: root.chevron;
         source: @image-url("../../../assets/icons/toolbar/chevron.svg");
         colorize: Theme.muted;
+        accessible-role: none;
     }
 
     touch := TouchArea {
@@ -486,34 +735,43 @@ export component SelectField inherits Rectangle {
         mouse-cursor: pointer;
         clicked => {
             field-focus.focus();
-            list.show();
+            root.open();
+        }
+        changed has-hover => {
+            if self.has-hover { root.offer-tip(false); } else { Tip.withdraw(root.tip); }
         }
     }
 
     field-focus := FocusScope {
         width: 0px;
-        enabled: root.enabled;
+        // Not `enabled`: a disabled scope is never told that it lost focus.
+        focus-on-click: root.enabled;
+        focus-on-tab-navigation: root.enabled;
+        focus-gained(reason) => {
+            if reason == FocusReason.tab-navigation { root.offer-tip(true); }
+            // The toolbar's icon fields do not scroll.
+            if !root.icon-only && reason != FocusReason.programmatic {
+                Traversal.reveal(touch.absolute-position.y, root.height);
+            }
+        }
+        focus-lost(reason) => { Tip.withdraw(root.tip); }
         key-pressed(event) => {
             if !root.can-open { return reject; }
-            if event.text == Key.Escape {
-                list.close();
-                return reject;
-            }
             if (event.text == Key.DownArrow || event.text == Key.UpArrow)
                 && (event.modifiers.alt || root.controlled) {
-                list.show();
+                root.open();
                 return accept;
             }
             if event.text == Key.DownArrow {
-                root.pick(min(root.current-index + 1, root.choices.length - 1));
+                root.pick(min(root.selected-index + 1, root.choices.length - 1));
                 return accept;
             }
             if event.text == Key.UpArrow {
-                root.pick(max(root.current-index - 1, 0));
+                root.pick(max(root.selected-index - 1, 0));
                 return accept;
             }
             if event.text == " " || event.text == "\n" {
-                list.show();
+                if !event.repeat { root.open(); }
                 return accept;
             }
             if root.controlled { return reject; }
@@ -529,12 +787,13 @@ export component SelectField inherits Rectangle {
         }
     }
 
-    list := PopupWindow {
+    popup := PopupWindow {
         x: 0px;
-        y: root.absolute-position.y + root.height + 4px + self.height <= Theme.window-height - 8px
+        y: touch.absolute-position.y + root.height + 4px + self.height <= Theme.window-height - 8px
             ? root.height + 4px : -self.height - 4px;
-        width: root.width;
+        width: root.list-width;
         height: min(root.choices.length * 32px + 10px, 260px);
+        forward-focus: list-focus;
 
         Rectangle {
             border-radius: Theme.control-radius + 2px;
@@ -546,41 +805,105 @@ export component SelectField inherits Rectangle {
             drop-shadow-color: #00000040;
             clip: true;
 
-            Flickable {
-                x: 4px;
-                y: 5px;
-                width: parent.width - 8px;
-                height: parent.height - 10px;
-                viewport-height: root.choices.length * 32px;
-                for choice[i] in root.choices: Rectangle {
-                    y: i * 32px;
-                    width: parent.width;
-                    height: 32px;
-                    border-radius: 6px;
-                    background: item-touch.has-hover ? Theme.hover : transparent;
-                    Text {
-                        x: Theme.space-2;
-                        width: parent.width - Theme.space-2 - 28px;
-                        height: parent.height;
-                        text: choice;
-                        color: Theme.text;
-                        font-family: Theme.body-font;
-                        font-size: 13px;
-                        font-weight: choice == root.value ? 500 : 400;
-                        vertical-alignment: center;
-                        overflow: elide;
+            // Focus stays here; the highlighted option is what a screen
+            // reader reads as focused.
+            list-focus := FocusScope {
+                function move-to(index: int) {
+                    root.highlight = clamp(index, 0, root.choices.length - 1);
+                    if root.highlight * 32px < -view.viewport-y {
+                        view.viewport-y = -(root.highlight * 32px);
+                    } else if (root.highlight + 1) * 32px > view.height - view.viewport-y {
+                        view.viewport-y = view.height - (root.highlight + 1) * 32px;
                     }
-                    if choice == root.value: Image {
-                        x: parent.width - 24px;
-                        y: (parent.height - self.height) / 2;
-                        width: 14px;
-                        height: 14px;
-                        source: @image-url("../../../assets/icons/toolbar/check.svg");
-                        colorize: Theme.accent;
+                }
+                init => {
+                    self.focus();
+                    self.move-to(root.highlight);
+                }
+                accessible-role: list;
+                accessible-label: root.accessible-name;
+                accessible-delegate-focus: root.highlight;
+                focus-changed-event(reason) => { root.expanded = self.has-focus; }
+                key-pressed(event) => {
+                    if event.text == Key.Escape || event.text == Key.Tab || event.text == Key.Backtab {
+                        popup.close();
+                        return accept;
                     }
-                    item-touch := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.pick(i); }
+                    if event.text == Key.DownArrow {
+                        self.move-to(root.highlight + 1);
+                        return accept;
+                    }
+                    if event.text == Key.UpArrow {
+                        if event.modifiers.alt { popup.close(); } else { self.move-to(root.highlight - 1); }
+                        return accept;
+                    }
+                    if event.text == Key.PageDown || event.text == Key.End {
+                        self.move-to(event.text == Key.End ? root.choices.length - 1 : root.highlight + 7);
+                        return accept;
+                    }
+                    if event.text == Key.PageUp || event.text == Key.Home {
+                        self.move-to(event.text == Key.Home ? 0 : root.highlight - 7);
+                        return accept;
+                    }
+                    if event.text == " " || event.text == "\n" {
+                        if !event.repeat {
+                            root.pick(root.highlight);
+                            popup.close();
+                        }
+                        return accept;
+                    }
+                    return reject;
+                }
+
+                view := Flickable {
+                    x: 4px;
+                    y: 5px;
+                    width: parent.width - 8px;
+                    height: parent.height - 10px;
+                    viewport-height: root.choices.length * 32px;
+                    for choice[i] in root.choices: Rectangle {
+                        y: i * 32px;
+                        width: parent.width;
+                        height: 32px;
+                        border-radius: 6px;
+                        background: i == root.highlight ? Theme.selection-soft : transparent;
+                        accessible-role: list-item;
+                        accessible-label: choice;
+                        accessible-item-selectable: true;
+                        accessible-item-selected: choice == root.value;
+                        accessible-item-index: i;
+                        accessible-item-count: root.choices.length;
+                        accessible-action-default => {
+                            root.pick(i);
+                            popup.close();
+                        }
+                        Text {
+                            x: Theme.space-2;
+                            width: parent.width - Theme.space-2 - 28px;
+                            height: parent.height;
+                            text: choice;
+                            color: Theme.text;
+                            font-family: Theme.body-font;
+                            font-size: 13px;
+                            font-weight: choice == root.value ? 500 : 400;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+                        if choice == root.value: Image {
+                            x: parent.width - 24px;
+                            y: (parent.height - self.height) / 2;
+                            width: 14px;
+                            height: 14px;
+                            source: @image-url("../../../assets/icons/toolbar/check.svg");
+                            colorize: Theme.accent;
+                            accessible-role: none;
+                        }
+                        item-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            changed has-hover => { if self.has-hover { root.highlight = i; } }
+                            clicked => { root.pick(i); }
+                        }
                     }
                 }
             }
@@ -628,7 +951,7 @@ export component CheckRow inherits Rectangle {
             height: parent.height + 6px;
             border-radius: 6px;
             border-width: 2px;
-            border-color: check-focus.has-focus ? Theme.focus.with-alpha(0.55) : transparent;
+            border-color: root.enabled && check-focus.has-focus ? Theme.focus.with-alpha(0.55) : transparent;
         }
         if root.checked: Image {
             x: 2px;
@@ -637,6 +960,7 @@ export component CheckRow inherits Rectangle {
             height: 12px;
             source: @image-url("../../../assets/icons/toolbar/check.svg");
             colorize: Theme.accent-ink;
+            accessible-role: none;
         }
     }
 
@@ -648,6 +972,7 @@ export component CheckRow inherits Rectangle {
         font-family: Theme.body-font;
         font-size: 13px;
         vertical-alignment: center;
+        accessible-role: none;
     }
 
     touch := TouchArea {
@@ -661,10 +986,18 @@ export component CheckRow inherits Rectangle {
 
     check-focus := FocusScope {
         width: 0px;
-        enabled: root.enabled;
+        // Not `enabled`: a disabled scope is never told that it lost focus.
+        focus-on-click: root.enabled;
+        focus-on-tab-navigation: root.enabled;
+        focus-gained(reason) => {
+            if reason != FocusReason.programmatic {
+                Traversal.reveal(touch.absolute-position.y, root.height);
+            }
+        }
         key-pressed(event) => {
+            if !root.enabled { return reject; }
             if event.text == " " || event.text == "\n" {
-                root.toggle();
+                if !event.repeat { root.toggle(); }
                 return accept;
             }
             return reject;

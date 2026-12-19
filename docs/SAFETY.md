@@ -23,7 +23,7 @@ Slint desktop application (user)
 
 Privileged helper (root, no UI)
   -> independently resolve and revalidate the target
-  -> unmount/swapoff and obtain exclusive access
+  -> refuse active swap, unmount target filesystems and lock the device
   -> execute only allowlisted operations
   -> stream structured progress/errors
   -> flush, reread, close, and exit
@@ -47,7 +47,7 @@ Do not trust `/dev/sdX` names. Capture a stable `/dev/disk/by-id` path where ava
 
 ## Destructive confirmation
 
-The final confirmation names the device, model, serial (or a clearly marked unavailable value), capacity, and partitions that will be removed. It uses the exact action name—“Write image,” “Format device,” “Erase device”—and states that all data will be destroyed.
+The final confirmation names the device, model, serial (or a clearly marked unavailable value), capacity, and the number of existing partitions when available. An unknown count is shown as unavailable. It uses the exact action name—“Write image,” “Format device,” “Erase device”—and states that all data will be destroyed.
 
 Additional confirmations are required for:
 
@@ -63,14 +63,26 @@ The silent installer retains three separate acknowledgements: other destination 
 
 1. Open the source read-only and reject symlinks unless the user selected the resolved regular file.
 2. Verify the source is not on the target device graph.
-3. Unmount every target filesystem, disable target-backed swap, and recheck the
-   device graph before opening the target.
+3. Refuse active swap partitions and swap files on the target. Leave swap
+   enabled. Unmount target filesystems and recheck the device graph before
+   opening the target. Linux DD writes keep a kernel-exclusive device claim
+   through verification. The fallback formatter uses an advisory lock because
+   the filesystem tools must be able to open child partitions.
 4. Refuse if any consumer remains. Never silently fall back from exclusive to shared write access.
 5. Check source size, decompressed upper bound, target size, partition arithmetic, sector alignment, filesystem limits, and integer overflow.
 6. Write within an explicit byte range. Short reads/writes are errors.
 7. On cancellation, stop at a safe boundary, flush, and explain that the device may be unusable.
 8. `fsync` written descriptors, request the kernel block flush, reread the partition table, then close.
 9. Report success only after flushing has completed. Verification failures are failures, not warnings.
+
+A read-back compares the device with the bytes emitted by the decoder.
+The decoder must independently reach a clean end of input. For ZIP, both
+engines require one regular file, a matching expanded length and CRC, and
+a size within the target capacity. Linux keeps bsdtar unprivileged. Windows
+consumes every Zstandard frame and checks any frame checksums. Both platforms
+limit XZ and LZMA decoder memory to 256 MiB. These checks
+detect corruption. Verify a publisher's trusted digest separately for image
+authenticity.
 
 Image contents are untrusted input. The ISO and WIM readers in
 `rufust-image` bound every count, length, offset, and decompressed size
@@ -126,9 +138,9 @@ fixed `PATH` like the formatters), writes `autorun.inf` and `autorun.ico`
 characters in, so it cannot add INF keys), and unmounts and removes the
 directory again before the request ends. A volume that will not
 mount or take the files is only logged; one that will not unmount is an error.
-The request carries the bad-block choice as a closed enum, so no free text
-reaches the `badblocks` arguments, which are fixed apart from its pattern
-number.
+The request carries the bad-block choice as a closed enum. Native DD writes
+use the built-in test on the exclusively opened disk. The fallback formatter
+uses `badblocks` with fixed arguments and a numeric pattern.
 
 FreeDOS media adds no privileged surface: the request carries only a
 keyboard code and code page, checked against the bundled FreeDOS tables, and

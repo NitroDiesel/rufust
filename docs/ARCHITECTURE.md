@@ -53,7 +53,7 @@ reporting and Windows-media planning shared with the udisks2 engine live in
 
 ### Privileged helper
 
-The helper is the fallback where udisks2 is not running. It has a small allowlist: revalidate, unmount/swapoff, lock, test, partition, format, bounded disk-image write, verify and flush. External tools are selected from reviewed absolute paths, run with a cleared environment and never through a shell. The helper exchanges versioned NDJSON over standard I/O and exits after one operation.
+The helper is the fallback where udisks2 is not running. It refuses devices with active swap. Its operations cover identity checks, unmounting, locking, testing, partitioning, formatting, bounded image writes, verification and flushing. A raw write retains its exclusive disk handle through read-back. External tools are selected from reviewed absolute paths, run with a cleared environment and never through a shell. The helper exchanges versioned NDJSON over standard I/O and exits after one operation.
 
 ## Dependency strategy
 

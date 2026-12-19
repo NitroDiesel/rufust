@@ -40,9 +40,22 @@ impl ThemePreference {
             .find(|theme| key.eq_ignore_ascii_case(theme.key()))
     }
 
-    /// The preference to remember after the user switches the theme by hand.
+    /// The entry in the Theme list.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::from_key(label)
+    }
+
+    /// The preference to remember after Ctrl+Alt+D switches the theme.
     /// Switching to what the system already shows goes back to following it,
-    /// so the Switch theme button reaches all three states.
+    /// so the chord reaches all three states.
     pub fn after_switch(dark: bool, system_dark: bool) -> Self {
         match (dark, system_dark) {
             (true, true) | (false, false) => Self::System,
@@ -419,5 +432,20 @@ mod tests {
         );
         assert_eq!(windows_path(Some(&exe), None), Some(beside));
         std::fs::remove_dir_all(&folder).expect("cleanup");
+    }
+
+    #[test]
+    fn the_theme_list_offers_each_preference_by_name() {
+        for theme in [
+            ThemePreference::System,
+            ThemePreference::Light,
+            ThemePreference::Dark,
+        ] {
+            assert_eq!(ThemePreference::from_label(theme.label()), Some(theme));
+            // An explicit choice holds whatever the system shows.
+            let follows = theme.is_dark(None, true) != theme.is_dark(None, false);
+            assert_eq!(follows, theme == ThemePreference::System);
+        }
+        assert_eq!(ThemePreference::from_label("Sepia"), None);
     }
 }
