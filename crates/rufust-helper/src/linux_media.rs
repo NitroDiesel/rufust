@@ -262,7 +262,14 @@ pub(crate) fn plan(
         ));
     }
     let layout = crate::engine::plan_iso_layout(format, needs, disk_size, geometry, log)?;
-    let copy = winmedia::plan_copy(&mut iso, &listing, format.filesystem, layout.data.size)?;
+    let cluster = crate::engine::data_cluster_size(format, disk_size, geometry);
+    let copy = winmedia::plan_copy(
+        &mut iso,
+        &listing,
+        format.filesystem,
+        cluster,
+        layout.data.size,
+    )?;
     if let Some(syslinux) = &boot.syslinux {
         log(format!(
             "Uses Syslinux {} ({})",
@@ -296,7 +303,7 @@ pub(crate) fn plan(
     let validation = if validate {
         Some(crate::engine::plan_validation(
             &listing,
-            None,
+            copy.split.as_ref(),
             boot.efi_image
                 .as_ref()
                 .is_some_and(|image| !image.loaders.is_empty()),

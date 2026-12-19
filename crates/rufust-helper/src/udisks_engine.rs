@@ -278,6 +278,11 @@ pub fn execute_with_udisks(
     if let (HelperOperation::WriteMedia { source, .. }, Some(file)) =
         (&mut request.operation, source_file.as_ref())
     {
+        if let Some(entry) =
+            crate::zip_image::check_source(file, source, request.target.fingerprint.size_bytes)?
+        {
+            source.decompressed_size_bytes = Some(entry.size);
+        }
         if virtual_disk::is_virtual(source.kind) {
             let size = virtual_disk::inspect(
                 file,
@@ -541,7 +546,7 @@ fn write_disk_image(
 
 /// Upstream's bad-block test: each pass writes a pattern over the device, then
 /// reads it back.
-fn test_bad_blocks(
+pub(super) fn test_bad_blocks(
     passes: BadBlockPasses,
     device: &File,
     size: u64,
@@ -1779,6 +1784,7 @@ mod tests {
             &iso_path,
             fixture::udf(vec![
                 Node::File("bootmgr", 4096),
+                Node::Bytes("md5sum.txt", winmedia::tests::wim_list(&wim.bytes)),
                 Node::Dir(
                     "efi",
                     vec![Node::Dir("boot", vec![Node::File("bootx64.efi", 9000)])],
@@ -1861,7 +1867,7 @@ mod tests {
                 format: &format,
                 verification: VerificationLevel::FullReadback,
                 bad_blocks: None,
-                uefi_validation: false,
+                uefi_validation: true,
                 customization: None,
             },
             &mut report,
@@ -1904,6 +1910,7 @@ mod tests {
             }
         }
         assert!(parts.len() >= 4, "{} parts", parts.len());
+        winmedia::tests::assert_split_list(&mounted.path, &parts);
         assert_parts_rebuild(&parts, &wim);
         mounted.unmount().expect("unmount data");
         drop(disk);

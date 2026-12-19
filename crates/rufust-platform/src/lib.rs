@@ -19,6 +19,29 @@ use rufust_core::device::{
 #[cfg(windows)]
 pub mod windows;
 
+/// Count existing partitions for the destructive confirmation. A failed
+/// query must never be presented as an empty drive.
+pub fn partition_count(device: &BlockDevice) -> Option<usize> {
+    #[cfg(windows)]
+    {
+        windows::partition_count(device)
+    }
+    #[cfg(not(windows))]
+    {
+        let disk = &device.fingerprint.canonical_sysfs_path;
+        let mut count = 0;
+        for entry in std::fs::read_dir(disk).ok()? {
+            let entry = entry.ok()?;
+            if entry.file_type().ok()?.is_dir()
+                && entry.path().join("partition").try_exists().ok()?
+            {
+                count += 1;
+            }
+        }
+        Some(count)
+    }
+}
+
 /// A disk as the platform reports it. On Windows, `node` is
 /// `\\.\PhysicalDriveN`, `sysfs_path` is the disk's device interface path,
 /// `major` is 0, and `minor` is the disk number.
@@ -297,7 +320,7 @@ pub fn list_block_devices(show_fixed: bool) -> Result<Vec<BlockDevice>, Platform
 
 #[cfg(not(windows))]
 fn list_mounted_block_devices(show_fixed: bool) -> Result<Vec<BlockDevice>, PlatformError> {
-    let mounts = mount_records().unwrap_or_default();
+    let mounts = mount_records()?;
     let identities = discover_devices(show_fixed)?;
     Ok(identities
         .into_iter()
@@ -306,7 +329,74 @@ fn list_mounted_block_devices(show_fixed: bool) -> Result<Vec<BlockDevice>, Plat
 }
 
 pub fn mount_records() -> Result<Vec<MountRecord>, PlatformError> {
-    parse_mountinfo(Path::new("/proc/self/mountinfo"))
+    let mut records = parse_mountinfo(Path::new("/proc/self/mountinfo"))?;
+    let swaps = match std::fs::read_to_string("/proc/swaps") {
+        Ok(swaps) => swaps,
+        // CONFIG_SWAP=n kernels omit this interface.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(records),
+        Err(e) => return Err(PlatformError::Io(e.to_string())),
+    };
+    append_swaps(&mut records, &swaps)?;
+    Ok(records)
+}
+
+/// Swap partitions never appear in mountinfo. A swap file belongs to
+/// the filesystem at its longest enclosing mount point.
+fn append_swaps(records: &mut Vec<MountRecord>, input: &str) -> Result<(), PlatformError> {
+    let mut lines = input.lines();
+    let invalid = |line: &str| invalid_mountinfo(Path::new("/proc/swaps"), line);
+    let header = lines.next().ok_or_else(|| invalid(""))?;
+    if !header
+        .split_whitespace()
+        .eq(["Filename", "Type", "Size", "Used", "Priority"])
+    {
+        return Err(invalid(header));
+    }
+    for line in lines.filter(|line| !line.trim().is_empty()) {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let [name, kind, _, _, _] = fields.as_slice() else {
+            return Err(invalid(line));
+        };
+        let source = unescape_mount_field(name);
+        let path = Path::new(&source);
+        let (major, minor, backing) = match *kind {
+            "file" => {
+                let mount = records
+                    .iter()
+                    .filter(|m| m.filesystem != "swap" && path.starts_with(&m.mount_point))
+                    .max_by_key(|m| m.mount_point.as_os_str().len())
+                    .ok_or_else(|| invalid(line))?;
+                // Filesystems such as btrfs can report an anonymous device
+                // number. Keep the backing source for the node fallback.
+                (mount.major, mount.minor, mount.source.clone())
+            }
+            "partition" => {
+                let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+                let name = resolved.file_name().ok_or_else(|| invalid(line))?;
+                let numbers =
+                    std::fs::read_to_string(Path::new("/sys/class/block").join(name).join("dev"))
+                        .map_err(|e| PlatformError::Io(e.to_string()))?;
+                let (major, minor) = numbers
+                    .trim()
+                    .split_once(':')
+                    .ok_or_else(|| invalid(line))?;
+                (
+                    major.parse().map_err(|_| invalid(line))?,
+                    minor.parse().map_err(|_| invalid(line))?,
+                    source.clone(),
+                )
+            }
+            _ => return Err(invalid(line)),
+        };
+        records.push(MountRecord {
+            major,
+            minor,
+            mount_point: path.to_owned(),
+            source: backing,
+            filesystem: "swap".into(),
+        });
+    }
+    Ok(())
 }
 
 pub fn parse_mountinfo(path: &Path) -> Result<Vec<MountRecord>, PlatformError> {
@@ -794,6 +884,35 @@ mod linux {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn active_swap_is_not_an_ordinary_mount() {
+        let mut records = vec![MountRecord {
+            major: 8,
+            minor: 1,
+            mount_point: "/media".into(),
+            filesystem: "ext4".into(),
+            source: "/dev/sda1".into(),
+        }];
+        let header = "Filename Type Size Used Priority\n";
+        assert!(append_swaps(&mut records, "").is_err());
+        assert!(append_swaps(&mut records, &format!("{header}/dev/sdb1 partition")).is_err());
+        append_swaps(
+            &mut records,
+            &format!("{header}/media/swapfile file 100 0 -2\n"),
+        )
+        .expect("swap file");
+        assert_eq!((records[1].major, records[1].minor), (8, 1));
+        assert_eq!(records[1].filesystem, "swap");
+        records[0].major = 0;
+        records[0].filesystem = "btrfs".into();
+        append_swaps(
+            &mut records,
+            &format!("{header}/media/file file 100 0 -2\n"),
+        )
+        .expect("btrfs swap");
+        assert_eq!(records[2].source, "/dev/sda1");
+    }
+
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 

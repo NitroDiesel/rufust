@@ -1,0 +1,27 @@
+name: Dependency audit
+
+on:
+  pull_request:
+    paths:
+      - Cargo.lock
+      - '**/Cargo.toml'
+      - .github/workflows/dependencies.yml
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check the locked dependency graph against RustSec
+        run: |
+          cargo +stable install cargo-audit --version 0.23.0 --locked
+          cargo +stable audit --deny unsound --deny yanked
