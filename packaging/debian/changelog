@@ -1,3 +1,13 @@
+rufust (1.3.1-1) unstable; urgency=medium
+
+  * Decode LZMA disk images and check ZIP sizes and checksums.
+  * Leave active swap enabled and hold the disk exclusively for DD writes.
+  * Account for file allocation and validate split Windows installer files.
+  * Keep drive selection explicit and the footer visible on short screens.
+  * Improve keyboard and screen reader access to dialogs and options.
+
+ -- Rufust contributors <rufust@users.noreply.github.com>  Sun, 20 Dec 2026 08:00:00 +0800
+
 rufust (1.3.0-1) unstable; urgency=medium
 
   * FreeDOS boot drives; Linux and other ISOs in ISO Image (file copy) mode;

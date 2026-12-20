@@ -87,6 +87,20 @@ Blocked only on Windows: ext2/3/4 creation (no Windows formatter) and ReFS
 creation (only Pro for Workstations, Enterprise, and Server editions allow it,
 through VDS).
 
+## Changes in 1.3.1
+
+- Windows writes every frame of a Zstandard image. Both platforms decode
+  LZMA, limit XZ and LZMA decoder memory, and check the size and CRC of the
+  single file in a ZIP archive.
+- Linux refuses active swap and holds the target exclusively throughout DD
+  writes. Windows checks the disk again before format retries and attempts
+  a flush even if an image write is interrupted.
+- File-copy planning accounts for allocation units and filesystem overhead.
+  UEFI validation updates existing lists to cover split Windows installer files.
+- Confirmation shows the mode, boot code and partition count when available.
+  Unplugging the selected drive requires a new choice. Checksums are cancellable,
+  and dialogs and lists support keyboard navigation on shorter displays.
+
 ## Changes in 1.3.0
 
 New boot media: FreeDOS drives in upstream's layout, and Windows ISOs on FAT32

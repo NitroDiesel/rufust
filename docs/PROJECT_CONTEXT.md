@@ -18,15 +18,19 @@ Debian/Ubuntu, Fedora, and Windows 10/11 (x64). Feature parity means
 implementing an upstream concept safely on each platform; it does not mean exposing a control before its full operation
 is implemented and verified.
 
-## Changes after 1.3.0
+## Current baseline: 1.3.1
+
+Version 1.3.1 is the continuation baseline. Its public installers belong in the
+[v1.3.1 release](https://github.com/NitroDiesel/rufust/releases/tag/v1.3.1).
+
+### Changes in 1.3.1
 
 - Windows now consumes complete Zstandard streams with ruzstd 0.9.1 and
   attempts a disk flush on interrupted raw copies. Both platforms recognize
   LZMA. The analyzer and both writers use `rufust_image::Compression`.
   XZ and LZMA have a 256 MiB decoder limit. Shared single-member ZIP
   checks live in `zip_image.rs`. The Linux ZIP decoder runs as the invoking
-  user. Keep archive integrity tests
-  separate from the device read-back test.
+  user. Keep archive integrity tests separate from the device read-back test.
 - Linux discovery and revalidation include active swap from `/proc/swaps`.
   Rufust refuses that target and leaves swap enabled. The fallback DD path
   holds one kernel-exclusive handle for the surface test, write, flush,
@@ -58,10 +62,8 @@ dependency upgrade. Native Linux execution, elevated Windows VHD tests
 and release builds run separately in CI. These checks do not establish
 physical USB performance or firmware compatibility.
 
-## Current baseline: 1.3.0
+### Earlier releases
 
-Version 1.3.0 is the continuation baseline. Its public installers belong in the
-[v1.3.0 release](https://github.com/NitroDiesel/rufust/releases/tag/v1.3.0).
 1.2.0 is the first release with Windows support (below); 1.2.1 limits the
 device warning to unusual targets and names the reason; 1.2.2 hardens the
 Windows worker (System32-only DLLs, static C runtime, disk rechecks before

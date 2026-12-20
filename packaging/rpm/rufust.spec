@@ -1,5 +1,5 @@
 Name:           rufust
-Version:        1.3.0
+Version:        1.3.1
 Release:        1%{?dist}
 Summary:        Format and create bootable USB drives
 License:        GPL-3.0-or-later
@@ -58,6 +58,12 @@ done
 %{_datadir}/icons/hicolor/*/apps/io.github.nitrodiesel.rufust.png
 
 %changelog
+* Sun Dec 20 2026 Rufust contributors - 1.3.1-1
+- Decode LZMA disk images and check ZIP sizes and checksums
+- Refuse active swap and retain exclusive access for DD writes
+- Check allocation space and validate split Windows installer files
+- Improve drive selection, keyboard navigation and short screen layouts
+
 * Mon Dec 14 2026 Rufust contributors - 1.3.0-1
 - FreeDOS drives, Linux ISOs in ISO Image mode, FAT32 install.wim split
 - Rufus 4.16 options: CA 2023 bootloaders, runtime UEFI validation,
