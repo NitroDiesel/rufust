@@ -71,8 +71,8 @@ every write, never the drive Rufust runs from) and adds portable settings;
 1.3.0 adds FreeDOS and ISO file-copy media, the FAT32 `install.wim` split,
 and the Rufus 4.16 options listed under "Changes in 1.3.0" in
 [`CAPABILITIES.md`](CAPABILITIES.md). Release notes live in the publish step
-of `.github/workflows/release.yml`; keep each paragraph and list item on one
-line, because GitHub shows every line break in them.
+of `.github/workflows/release.yml`. Include only changes in that version.
+Keep each list item on one line because GitHub displays every line break.
 The project was
 named Rufus Linux (`rufus-linux`) up to 1.0.1; 1.1.0 renamed it to Rufust
 everywhere. Its packages replace `rufus-linux`, and the desktop app
