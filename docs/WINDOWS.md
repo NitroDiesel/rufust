@@ -249,15 +249,61 @@ media on FAT16 and FAT32 and read it back through Windows' FAT driver, run large
 FAT32 on a sparse 40 GiB disk, and drive the window's pipe launcher through a format and a
 cancellation. CI runs them on every push.
 
-`scripts\windows\usb-tests.ps1 -DiskNumber N -Serial S` runs the same tests on
-one disposable USB flash drive and erases it. The script and the tests refuse
-any physical disk that is not a removable USB drive with exactly that serial
-(`RUFUST_TEST_USB_SERIAL`). It passed on 2026-11-14 on a 16 GB Kingston
+`scripts\windows\usb-tests.ps1 -DiskNumber N -Serial S` runs destructive
+tests on one disposable USB flash drive. **It erases the drive.** The engine
+tests check the serial (`RUFUST_TEST_USB_SERIAL`) for physical targets.
+The script's final cleanup uses the original disk number alone. Keep the
+device connected and avoid concurrent disk changes. If the drive disconnects,
+stop the script before cleanup and identify the device again.
+
+An earlier run passed on 2026-11-14 on a 16 GB Kingston
 DataTraveler 101 G2 (USB 2.0 flash drive) under Windows 11: every file system
 provider, raw, gzip, and VHDX image writes with read-back, Windows installer
 media in all three layouts, and a format and a cancelled bad-block test
 through the worker pipes. The drive is under 32 GB, so large FAT32 did not
 run on it.
+
+### USB and boot tests for 1.3.1
+
+On 2026-12-20 we tested the Windows engine from the `v1.3.1` source tag
+on a **16 GB Kingston DT 101 G2**. We ran individual tests with a temporary
+test harness that checked the USB identity before each stage. The engine
+code was unchanged. This exercise did not cover the installer or UAC prompt.
+
+**What read-back covers.** Image verification reads the written data back
+and checks it against the expected content. We skipped the full two-pass
+surface test. That test writes and reads the entire drive twice, about
+64 GB of I/O on this stick, and can take hours on USB 2.0. These results
+do not certify every sector or measure drive endurance.
+
+| Physical USB test | Result |
+| --- | --- |
+| NTFS, FAT32, exFAT and UDF | Each formatted volume passed a file write and read. |
+| Extended labels and icons | The first run stopped with Windows error 21 during dismount. The same test passed on retry. The cause remains unresolved. |
+| Raw, gzip, multi-frame Zstandard and VHDX | The engine completed read-back verification. |
+| Alpine Linux 3.25.1 | Both DD mode and ISO file copy to GPT/FAT32 with runtime validation passed read-back. |
+| FreeDOS | FAT32 system files, boot records, old BIOS compatibility and MBR options passed. FAT16 was omitted on the 16 GB stick. |
+| Synthetic installer images | Linux file copy, Windows layouts, a split WIM using a reduced test threshold and CA 2023 file replacement passed. These fixtures check file contents and layout, not Windows Setup startup. |
+| Windows worker | Cancellation during a bad-block test reached the worker. A subsequent NTFS format through the worker pipes passed. |
+
+**Firmware tests.** QEMU 11.2 presented Windows-built disk images as USB
+storage, with networking and Secure Boot disabled. These are emulated
+boots. No physical PC was rebooted.
+
+For the Kingston boot check, we captured both GPT headers, the FAT32
+metadata and the data through the last allocated cluster in a sparse disk
+image. QEMU booted this copy with runtime validation enabled. GRUB warned
+that it could not find the original ISO label, then reached the boot menu
+and started Alpine. The remaining boot checks used separate virtual disks.
+
+| Image | Firmware and layout | Result |
+| --- | --- | --- |
+| FreeDOS | SeaBIOS, MBR, FAT16 and FAT32 on separate 1 GiB images | Both reached the FreeCOM prompt. |
+| Alpine Linux 3.25.1 virt x86_64 in ISO mode | OVMF, GPT, FAT32 | Reached login with and without runtime validation. The validator processed 114 files with zero failures. |
+| Same Alpine ISO | OVMF, GPT, NTFS with UEFI:NTFS | UEFI:NTFS started GRUB 2.16. GRUB reported `unknown filesystem` for `(hd0,gpt1)` and stopped at its prompt. Use FAT32 for this image. |
+
+The Alpine image was `alpine-virt-3.25.1-x86_64.iso` with SHA-256
+`898a1dbca84095f8d154feb34c190d2e7d0c158057bf4013b41b666212d57352`.
 
 ## Packaging
 
@@ -288,7 +334,9 @@ Authenticode-signed yet, so SmartScreen may warn on first launch.
   format, image write, Windows media, verification, and cancellation.
 - Explorer showing the extended label and icon from `autorun.inf` on a
   physical USB drive (the VHD tests check the files, not the shell).
-- Boot tests of Windows-built media in QEMU/OVMF and on hardware.
+- Windows Setup boots from Windows-built media, Secure Boot, and physical
+  firmware tests. Check the Alpine NTFS limitation before assuming other
+  distributions support NTFS in ISO mode.
 - Authenticode signing of release executables and the installer.
 - ext2/3/4 and ReFS creation, drive capture, and the other features blocked
   on Linux remain blocked here.

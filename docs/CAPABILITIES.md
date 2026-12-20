@@ -42,7 +42,7 @@ Rufust preserves upstream concepts where each platform has a safe implementation
 
 | Capability | Why it is blocked |
 |---|---|
-| BIOS boot of Linux ISOs that use another Syslinux 5+ or GRUB version | Upstream downloads the matching `ldlinux.sys` or `core.img` from rufus.ie; Rufust does not download, so Start names the version and asks for UEFI (non CSM). Syslinux on NTFS, GRUB4DOS, ReactOS, and KolibriOS loaders are not installed yet. No per-distribution boot tests exist yet. |
+| BIOS boot of Linux ISOs that use another Syslinux 5+ or GRUB version | Upstream downloads the matching `ldlinux.sys` or `core.img` from rufus.ie; Rufust does not download, so Start names the version and asks for UEFI (non CSM). Syslinux on NTFS, GRUB4DOS, ReactOS, and KolibriOS loaders are not installed yet. |
 | Windows media on FAT32 with a file over 4 GB that cannot be split | Only a lone `sources/install.wim` is split, as upstream does. A solid-compressed (ESD/LZMS) WIM, a pipable or already-split WIM, an `install.esd`, or any other file over 4 GB keeps FAT32 blocked; Start names the file and the reason and asks for NTFS. |
 | Windows media through the native helper alone | Windows media is built through udisks2 only. The old-BIOS fixes belong to bootable media, so the native helper accepts them for FreeDOS and refuses them for disk-image writes and plain formats. |
 | Windows To Go | A WIM/ESD cannot be raw-copied. A real implementation needs partition, wimlib apply, BCD and offline-registry work. |
@@ -62,6 +62,12 @@ Windows-media code; the platform layer is described in
 [Windows](WINDOWS.md). Unless the table says otherwise, a capability above is
 available on Windows with the same checks, and every Linux block below still
 applies.
+
+**Boot compatibility depends on the image.** In [1.3.1 testing](WINDOWS.md#usb-and-boot-tests-for-131),
+Alpine Linux 3.25.1 virt x86_64 in UEFI ISO mode reached login on FAT32.
+On NTFS, UEFI:NTFS started GRUB, but GRUB reported an unknown file system
+on the data partition. A successful file verification alone cannot establish
+that the image's bootloader can read the selected file system.
 
 | Capability | Windows implementation | Notes |
 |---|---|---|

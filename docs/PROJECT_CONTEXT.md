@@ -404,10 +404,10 @@ included in 0.1.3.
 
 These are known follow-ups, not claims that the current release is broken:
 
-- Windows: the engine tests passed on a physical USB flash drive
-  (`scripts/windows/usb-tests.ps1`). Still open: a USB SSD and a drive over
-  32 GB, unplugging during a write, boot-testing Windows-built media, and
-  Authenticode-signing the executable and installer. See `WINDOWS.md`.
+- Windows: see the [1.3.1 USB and boot tests](WINDOWS.md#usb-and-boot-tests-for-131)
+  for the Kingston flash drive and QEMU results. Open checks include a full
+  physical surface scan, USB SSDs, drives over 32 GB, unplugging during a
+  write, real firmware boots and Authenticode signing.
 - Run a packaged, real-polkit smoke test on disposable physical USB media for
   formatting, raw writing, Windows media, verification, cancellation, and
   disconnect during write. Automated tests, loop-backed udisks2 tests, and
@@ -427,7 +427,8 @@ These are known follow-ups, not claims that the current release is broken:
 - Linux ISO file-copy follow-ups (first slice landed: UEFI, Syslinux 4/6 on
   FAT32, GRUB 2.16 on MBR, label patching, the ISOHybrid ISO/DD choice):
   Syslinux on NTFS, GRUB4DOS, ReactOS/KolibriOS, Rock Ridge long names and
-  symlinks (the reader uses Joliet), QEMU boot tests of real distributions,
+  symlinks (the reader uses Joliet), wider distribution testing beyond
+  Alpine 3.25.1 (FAT32 reached login in QEMU, NTFS stopped at GRUB),
   then persistence. Code: `rufust-image` `linux.rs`/`fat.rs`, helper
   `linux_media.rs`/`syslinux.rs`, dispatched from `engine::plan_iso_media`.
 - Windows media follow-ups: FAT32 media
@@ -463,8 +464,9 @@ These are known follow-ups, not claims that the current release is broken:
   localization.
 - FreeDOS works on every engine (`crates/rufust-boot`: `fat.rs` adds files
   to the new FAT volume through raw access, `freedos.rs` holds the boot
-  records and files, `dos_locale.rs` the keyboard/code-page choice). It has
-  not been boot-tested in QEMU/SeaBIOS or on hardware yet. Windows To Go
+  records and files, `dos_locale.rs` the keyboard/code-page choice). FreeDOS
+  reached the command prompt on FAT16 and FAT32 in QEMU/SeaBIOS. A hardware
+  boot is still open. Windows To Go
   remains a visible roadmap choice that resolves to a blocking explanation. If this interaction changes, decide deliberately
   between visible-disabled roadmap items and hiding unavailable modes, then
   test the chosen behavior.

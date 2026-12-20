@@ -20,6 +20,10 @@ Rufust is a native implementation for Linux and Windows 10/11, written in Rust; 
 - Bootable drives from ISOHybrid Linux ISOs, raw and compressed disk images, and VHD/VHDX.
 - Formatted drives in FAT, FAT32, exFAT, NTFS, UDF, or ext2/3/4, with optional verification and bad-block checks.
 
+**Writing Alpine Linux in ISO mode?** Choose FAT32 for UEFI. In QEMU, Alpine 3.25.1 virt x86_64 reached login on FAT32. On NTFS, GRUB could not read the partition and stopped at its prompt.
+
+The [USB and boot test results](docs/WINDOWS.md#usb-and-boot-tests-for-131) cover image read-back on a 16 GB flash drive and emulated firmware boots. We skipped the full two-pass surface test, which checks the entire drive and can take hours.
+
 Options that still need an unfinished workflow are recognized and blocked with a direct reason. These include BIOS boot of Linux ISOs that need a Syslinux or GRUB version Rufust does not embed, Windows To Go, and persistence. [PARITY.md](docs/PARITY.md) tracks every upstream Rufus feature, and the [capability matrix](docs/CAPABILITIES.md) is the authority for each release.
 
 The goal is output compatibility where each platform has a safe, maintained implementation. It is not to emulate Windows internals with unsafe shortcuts on Linux. On Windows, ext2/3/4 and ReFS creation are not offered; everything else above works the same.
