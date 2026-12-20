@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use rufust_core::capability::Capability;
-use rufust_core::device::{BlockDevice, DeviceClass};
+use rufust_core::device::{BlockDevice, DeviceClass, DeviceFingerprint};
 use rufust_core::plan::{
     build_steps, BadBlockPasses, BiosBootOptions, BootMode, FileSystem, ImageSource,
     ImageSourceKind, OperationPlan, PartitionPlan, PartitionScheme, PlanError, VerificationLevel,
@@ -18,8 +18,10 @@ use rufust_helper_protocol::{
 use rufust_image::ImageReport;
 use rufust_platform::{list_block_devices, probe_capabilities};
 
+use crate::checksum::Checksums;
+use crate::confirmation::{self, LinuxLoader};
 use crate::helper_client::{detect_backend, Backend};
-use crate::settings::Settings;
+use crate::settings::{Settings, ThemePreference};
 use crate::units::{SizeUnit, SpeedUnit};
 use crate::wue::{self, WueOption};
 
@@ -28,6 +30,8 @@ pub const DEFAULT_VOLUME_LABEL: &str = "RUFUST";
 pub const FREEDOS_LABEL: &str = rufust_boot::freedos::DEFAULT_LABEL;
 /// The only target system FreeDOS boots on.
 const BIOS_TARGET: &str = "BIOS (CSM)";
+/// The status line of an idle window.
+const READY_LINE: &str = "Select a device and image, then Start.";
 /// The Log window keeps this many of the newest lines.
 const MAX_LOG_LINES: usize = 500;
 /// Upstream's name for a whole-device filesystem without a partition table.
@@ -87,6 +91,10 @@ pub struct WuePrompt {
 pub struct AppState {
     pub devices: Vec<BlockDevice>,
     pub selected_device: Option<usize>,
+    /// The selected drive, once it disappeared while others remained. Until
+    /// it returns or the user picks a drive, none is selected: the write
+    /// target never moves to another drive by itself.
+    lost_device: Option<DeviceFingerprint>,
     pub boot_selection: BootSelection,
     pub image_path: Option<PathBuf>,
     pub image_report: Option<ImageReport>,
@@ -96,6 +104,7 @@ pub struct AppState {
     pub close_after_inspection: bool,
     image_generation: u64,
     image_cancel: Option<CancellationToken>,
+    pub checksums: Checksums,
     pub partition_scheme_label: String,
     pub target_system_label: String,
     pub filesystem_label: String,
@@ -120,6 +129,8 @@ pub struct AppState {
     pub persistence_max_gb: f64,
     pub can_start: bool,
     pub is_busy: bool,
+    /// The user cancelled, and the worker has not reported its end yet.
+    pub is_cancelling: bool,
     pub status_phase: String,
     pub status_operation: String,
     pub status_progress: f64,
@@ -135,6 +146,8 @@ pub struct AppState {
     pub status_active: bool,
     pub status_line: String,
     pub log: Vec<String>,
+    /// Changes with every line, so the window redraws only a log that grew.
+    pub log_revision: i32,
     /// Oldest log lines `push_log` has discarded to keep the log bounded.
     log_dropped: usize,
     pub capability_hint: String,
@@ -149,6 +162,7 @@ impl AppState {
         let mut s = Self {
             devices: Vec::new(),
             selected_device: None,
+            lost_device: None,
             boot_selection: BootSelection::DiskOrIso,
             image_path: None,
             image_report: None,
@@ -158,6 +172,7 @@ impl AppState {
             close_after_inspection: false,
             image_generation: 0,
             image_cancel: None,
+            checksums: Checksums::default(),
             partition_scheme_label: "GPT".into(),
             target_system_label: "UEFI (non CSM)".into(),
             filesystem_label: "FAT32".into(),
@@ -177,6 +192,7 @@ impl AppState {
             persistence_max_gb: 0.0,
             can_start: false,
             is_busy: false,
+            is_cancelling: false,
             status_phase: "READY".into(),
             status_operation: "Ready".into(),
             status_progress: 0.0,
@@ -187,8 +203,9 @@ impl AppState {
             hybrid_iso_mode: false,
             status_tone: "neutral".into(),
             status_active: false,
-            status_line: "Select a device and image, then Start.".into(),
+            status_line: READY_LINE.into(),
             log: vec![format!("Rufust {} ready.", env!("CARGO_PKG_VERSION"))],
+            log_revision: 0,
             log_dropped: 0,
             capability_hint: String::new(),
             capabilities,
@@ -205,6 +222,7 @@ impl AppState {
 
     pub fn push_log(&mut self, line: String) {
         self.log.push(line);
+        self.log_revision = self.log_revision.wrapping_add(1);
         if self.log.len() > MAX_LOG_LINES {
             let excess = self.log.len() - MAX_LOG_LINES;
             self.log.drain(0..excess);
@@ -250,6 +268,12 @@ impl AppState {
         self.settings.save();
     }
 
+    /// The user picked a theme from the Theme list.
+    pub fn choose_theme(&mut self, theme: ThemePreference) {
+        self.settings.theme = theme;
+        self.settings.save();
+    }
+
     /// A dropped image is meant to be written, so the boot selection moves to
     /// an image choice if it is not on one, as picking it with Select would
     /// have required.
@@ -290,8 +314,16 @@ impl AppState {
     pub fn select_device(&mut self, idx: usize) {
         if idx < self.devices.len() {
             self.selected_device = Some(idx);
+            self.clear_lost_device();
         }
         self.recompute();
+    }
+
+    fn clear_lost_device(&mut self) {
+        // Withdraw the notice that the drive went missing.
+        if self.lost_device.take().is_some() && self.status_phase == "READY" {
+            self.status_line = READY_LINE.into();
+        }
     }
 
     pub fn refresh_devices(&mut self) {
@@ -299,7 +331,6 @@ impl AppState {
         if self.backend.is_err() {
             self.backend = detect_backend();
         }
-        let selected_fingerprint = self.selected().map(|device| device.fingerprint.clone());
         let show_fixed = self.list_fixed_disks || self.list_usb_hdd;
         match list_block_devices(show_fixed) {
             Ok(mut devices) => {
@@ -325,16 +356,14 @@ impl AppState {
                 if self.list_usb_hdd {
                     // already handled
                 }
-                self.selected_device = match selected_fingerprint.as_ref() {
-                    Some(fingerprint) => devices
-                        .iter()
-                        .position(|device| device.fingerprint.matches(fingerprint)),
-                    None => (!devices.is_empty()).then_some(0),
-                };
-                self.devices = devices;
+                self.adopt_devices(devices);
                 self.push_log(format!("Found {} candidate device(s).", self.devices.len()));
             }
             Err(e) => {
+                // The drive may well still be there: look for it next time.
+                if let Some(device) = self.selected() {
+                    self.lost_device = Some(device.fingerprint.clone());
+                }
                 self.devices.clear();
                 self.selected_device = None;
                 self.push_log(format!("Device scan failed: {e}"));
@@ -343,11 +372,51 @@ impl AppState {
         self.recompute();
     }
 
+    /// Show a new list of drives. The selection follows its drive and is never
+    /// handed to another one; only a list that starts out fresh, or refills
+    /// after becoming empty, selects its first drive as upstream does.
+    fn adopt_devices(&mut self, devices: Vec<BlockDevice>) {
+        let previous = self
+            .selected()
+            .map(|device| (device.fingerprint.clone(), device.display_name.clone()));
+        let wanted = previous
+            .as_ref()
+            .map(|(fingerprint, _)| fingerprint.clone())
+            .or_else(|| self.lost_device.clone());
+        self.selected_device = match &wanted {
+            Some(fingerprint) => devices
+                .iter()
+                .position(|device| device.fingerprint.matches(fingerprint)),
+            None => (!devices.is_empty()).then_some(0),
+        };
+        self.devices = devices;
+        if self.selected_device.is_some() {
+            self.clear_lost_device();
+        } else if self.devices.is_empty() {
+            self.lost_device = None;
+        } else {
+            self.lost_device = wanted;
+        }
+        if let (Some((_, name)), None) = (previous, self.selected_device) {
+            let message = format!("{name} is no longer listed.");
+            if self.status_phase == "READY" {
+                self.status_line = if self.devices.is_empty() {
+                    message.clone()
+                } else {
+                    format!("{message} Select the drive to use.")
+                };
+            }
+            self.push_log(message);
+        }
+    }
+
     pub fn begin_image_inspection(&mut self, path: PathBuf) -> Option<(u64, CancellationToken)> {
         if self.is_busy || self.close_after_inspection {
             return None;
         }
         self.cancel_image_inspection();
+        // Checksums of the previous image must not appear for this one.
+        self.checksums.discard();
         self.image_generation = self.image_generation.wrapping_add(1);
         let cancel = CancellationToken::new();
         self.image_cancel = Some(cancel.clone());
@@ -359,6 +428,37 @@ impl AppState {
         self.image_notes.clear();
         self.recompute();
         Some((self.image_generation, cancel))
+    }
+
+    /// Start hashing the selected image: its path, the job's generation, and
+    /// how to cancel it. `None` while a write, an inspection, or another
+    /// checksum job runs, or without an image.
+    pub fn begin_checksums(&mut self) -> Option<(PathBuf, u64, CancellationToken)> {
+        if self.is_busy || self.image_inspecting {
+            return None;
+        }
+        let path = self.image_path.clone()?;
+        let (generation, cancel) = self.checksums.begin(&path)?;
+        Some((path, generation, cancel))
+    }
+
+    /// Take a checksum job's message. A finished result also goes to the log;
+    /// the status card belongs to disk operations and is left alone.
+    pub fn update_checksums(&mut self, generation: u64, update: crate::checksum::Update) -> bool {
+        let was_running = self.checksums.view.running;
+        if !self.checksums.update(generation, update) {
+            return false;
+        }
+        if was_running && !self.checksums.view.running {
+            let view = &self.checksums.view;
+            self.push_log(if view.error.is_empty() {
+                // One line per digest reads well in the log.
+                format!("Checksums: {}", view.text.replace("\n\n", "\n"))
+            } else {
+                format!("Checksum error: {}", view.error)
+            });
+        }
+        true
     }
 
     pub fn cancel_image_inspection(&self) {
@@ -950,7 +1050,20 @@ impl AppState {
         self.settings.save();
     }
 
+    /// The destructive confirmation for the current choices, or why the
+    /// operation cannot start.
     pub fn build_confirm(&self) -> Result<String, String> {
+        self.confirm_with(self.selected().and_then(rufust_platform::partition_count))
+    }
+
+    /// Whether Start can go on, without reading the drive.
+    pub fn check_start(&self) -> Result<(), String> {
+        self.confirm_with(None).map(drop)
+    }
+
+    /// `partitions` is how many the target has now; `None` when that could not
+    /// be read.
+    fn confirm_with(&self, partitions: Option<usize>) -> Result<String, String> {
         if self.image_inspecting {
             return Err("Wait for image inspection to finish.".into());
         }
@@ -981,12 +1094,14 @@ impl AppState {
             &rufust_image::format_size(dev.fingerprint.size_bytes),
             dev.fingerprint.serial.as_deref(),
         );
-        if plan.write_mode != WriteMode::FormatOnly {
-            if let Some(source) = &plan.source {
-                body.push_str("\n\n");
-                body.push_str(&crate::confirmation::source_details(source));
-            }
+        body.push_str("\n\n");
+        body.push_str(&confirmation::existing_partitions(partitions));
+        if let Some(source) = &plan.source {
+            body.push_str("\n\n");
+            body.push_str(&confirmation::source_details(source));
         }
+        body.push_str("\n\n");
+        body.push_str(&confirmation::media_details(&plan, self.linux_loader()));
         if plan.write_mode == WriteMode::FreeDos {
             body.push_str(&format!(
                 "\n\nFreeDOS will be installed with a {}.",
@@ -1006,7 +1121,8 @@ impl AppState {
             body.push_str("\n\n");
             body.push_str(UEFI_VALIDATION_SUMMARY);
         }
-        for extra in policy.extra_confirmations(dev, &snapshot, 1) {
+        // An unknown count has its own line above.
+        for extra in policy.extra_confirmations(dev, &snapshot, partitions.unwrap_or(0)) {
             body.push_str("\n\n");
             body.push_str(extra);
         }
@@ -1017,6 +1133,24 @@ impl AppState {
             ));
         }
         Ok(body)
+    }
+
+    /// The BIOS loader of the selected image, as the helper picks it: the
+    /// image's own for Linux, none for Windows media, which get an MBR of ours.
+    fn linux_loader(&self) -> Option<LinuxLoader> {
+        if self.boot_selection != BootSelection::DiskOrIso {
+            return None;
+        }
+        let report = self.image_report.as_ref()?;
+        if report.windows_installer {
+            return None;
+        }
+        let linux = report.linux.as_ref()?;
+        if linux.syslinux.is_some() {
+            Some(LinuxLoader::Syslinux)
+        } else {
+            linux.grub2.as_ref().map(|_| LinuxLoader::Grub2)
+        }
     }
 
     /// Upstream's `EnableUefiValidation`: runtime UEFI media validation
@@ -1059,14 +1193,27 @@ impl AppState {
 
     /// Whether "Create extended label and icon files" can apply: as upstream,
     /// not to ext2/3/4 (Windows cannot read them) and not to a disk image,
-    /// which brings its own partitions and files. ReFS is never formatted.
+    /// which brings its own partitions and files. ReFS is never formatted, and
+    /// FreeDOS media does not carry them yet.
     pub fn extended_label_applies(&self) -> bool {
-        self.parse_filesystem().is_ok_and(|filesystem| {
-            !matches!(
-                filesystem,
-                FileSystem::Ext2 | FileSystem::Ext3 | FileSystem::Ext4 | FileSystem::Refs
-            )
-        }) && (self.write_mode() != WriteMode::DdImage || self.iso_mode_possible())
+        self.boot_selection != BootSelection::FreeDos
+            && self.parse_filesystem().is_ok_and(|filesystem| {
+                !matches!(
+                    filesystem,
+                    FileSystem::Ext2 | FileSystem::Ext3 | FileSystem::Ext4 | FileSystem::Refs
+                )
+            })
+            && (self.write_mode() != WriteMode::DdImage || self.iso_mode_possible())
+    }
+
+    /// The line under the disabled checkbox where the other choices do not
+    /// make the reason plain.
+    pub fn extended_label_note(&self) -> &'static str {
+        if self.boot_selection == BootSelection::FreeDos {
+            "Extended label and icon files are not added to FreeDOS media."
+        } else {
+            ""
+        }
     }
 
     /// Whether the image is, or may still become, ISO file-copy media: an
@@ -1404,7 +1551,9 @@ impl AppState {
     }
 
     pub fn begin_operation(&mut self) {
+        self.checksums.discard();
         self.is_busy = true;
+        self.is_cancelling = false;
         self.status_active = true;
         self.status_tone = "neutral".into();
         self.status_phase = "PREPARE".into();
@@ -1415,6 +1564,34 @@ impl AppState {
         self.status_line = "Authorizing and preparing…".into();
         self.push_log(format!("Starting {}.", self.action_name()));
         self.recompute();
+    }
+
+    /// The user asked to stop. False when there is nothing to stop or it was
+    /// already asked. The window says so until the worker reports its end;
+    /// later progress does not take the message away.
+    pub fn request_cancel(&mut self) -> bool {
+        if !self.is_busy || self.is_cancelling {
+            return false;
+        }
+        self.is_cancelling = true;
+        self.status_phase = "CANCELLING".into();
+        self.status_operation = "Cancelling".into();
+        self.status_tone = "warning".into();
+        self.status_line =
+            "Cancelling… waiting for the current step to stop safely. Keep the drive connected."
+                .into();
+        self.push_log("Cancel requested.".into());
+        true
+    }
+
+    /// The request never reached the worker, which is still running: let the
+    /// user try again.
+    pub fn cancel_undelivered(&mut self, error: &str) {
+        self.is_cancelling = false;
+        self.status_phase = "RUNNING".into();
+        self.status_tone = "neutral".into();
+        self.status_line = format!("Could not cancel, and the operation is still running: {error}");
+        self.push_log(format!("Cancel failed: {error}"));
     }
 
     pub fn handle_helper_event(&mut self, event: &HelperEvent) {
@@ -1431,8 +1608,11 @@ impl AppState {
                 detail,
                 ..
             } => {
-                self.status_phase = stage_label(*stage).into();
-                self.status_operation = detail.clone().unwrap_or_else(|| format!("{stage:?}"));
+                if !self.is_cancelling {
+                    self.status_phase = stage_label(*stage).into();
+                    self.status_operation = detail.clone().unwrap_or_else(|| format!("{stage:?}"));
+                    self.status_line = self.status_operation.clone();
+                }
                 if let Some(t) = total {
                     if *t > 0 {
                         self.status_progress = (*completed as f64 / *t as f64) * 100.0;
@@ -1445,7 +1625,6 @@ impl AppState {
                     bytes_per_second: *bytes_per_second,
                 });
                 self.refresh_telemetry();
-                self.status_line = self.status_operation.clone();
             }
             HelperEvent::Log { line, .. } => self.push_log(line.clone()),
             HelperEvent::Finished { result, .. } => match result {
@@ -1478,6 +1657,7 @@ impl AppState {
 
     pub fn finish_ok(&mut self) {
         self.is_busy = false;
+        self.is_cancelling = false;
         self.last_sample = None;
         self.status_telemetry.clear();
         self.status_active = false;
@@ -1492,6 +1672,7 @@ impl AppState {
 
     pub fn fail_operation(&mut self, msg: String) {
         self.is_busy = false;
+        self.is_cancelling = false;
         self.status_active = false;
         self.status_phase = "ERROR".into();
         self.status_operation = "Failed".into();
@@ -1503,6 +1684,7 @@ impl AppState {
 
     pub fn cancel_operation(&mut self) {
         self.is_busy = false;
+        self.is_cancelling = false;
         self.status_active = false;
         self.status_phase = "CANCELLED".into();
         self.status_operation = "Cancelled".into();
@@ -1534,9 +1716,6 @@ fn stage_label(stage: ProgressStage) -> &'static str {
     }
 }
 
-/// The warning shown under the device picker, naming why the selected target
-/// is unusual, or `None` for an ordinary flash drive or card. Mounted volumes
-/// are ordinary: the engine unmounts or dismounts them before writing.
 /// A helper message as a sentence: capitalized, ending in a period.
 fn sentence(message: &str) -> String {
     let mut chars = message.chars();
@@ -1550,6 +1729,9 @@ fn sentence(message: &str) -> String {
     out
 }
 
+/// The warning shown under the device picker, naming why the selected target
+/// is unusual, or `None` for an ordinary flash drive or card. Mounted volumes
+/// are ordinary: the engine unmounts or dismounts them before writing.
 pub fn device_warning(device: &BlockDevice) -> Option<String> {
     use rufust_core::device::DeviceRisk;
 
@@ -2780,5 +2962,252 @@ mod tests {
                 disable_rufus_mbr: true,
             }
         );
+    }
+
+    fn stick(serial: &str, minor: u32) -> BlockDevice {
+        let mut device = sample_device();
+        device.display_name = format!("Stick {serial}");
+        device.node = test_path(&format!("/dev/{serial}"));
+        device.fingerprint.number = DeviceNumber::new(8, minor);
+        device.fingerprint.serial = Some(serial.into());
+        device
+    }
+
+    fn selected_name(st: &AppState) -> Option<&str> {
+        st.selected().map(|device| device.display_name.as_str())
+    }
+
+    #[test]
+    fn unplugging_the_target_never_selects_another_drive() {
+        let mut st = AppState::new();
+        st.devices.clear();
+        st.selected_device = None;
+        let (a, b, c) = (stick("a", 16), stick("b", 32), stick("c", 48));
+        // A fresh list selects its first drive, as upstream.
+        st.adopt_devices(vec![a.clone(), b.clone()]);
+        assert_eq!(selected_name(&st), Some("Stick a"));
+
+        // However often the list is refreshed, B is never chosen for the user.
+        for _ in 0..3 {
+            st.adopt_devices(vec![b.clone()]);
+            assert_eq!(selected_name(&st), None);
+        }
+        st.recompute();
+        assert!(!st.can_start);
+        assert_eq!(
+            st.status_line,
+            "Stick a is no longer listed. Select the drive to use."
+        );
+        st.adopt_devices(vec![b.clone(), c.clone()]);
+        assert_eq!(selected_name(&st), None);
+
+        // The same drive coming back is selected again, wherever it is listed.
+        st.adopt_devices(vec![b.clone(), a.clone()]);
+        assert_eq!(selected_name(&st), Some("Stick a"));
+        assert_eq!(st.status_line, READY_LINE);
+
+        // The user's own choice ends the wait for A.
+        st.adopt_devices(vec![b.clone(), c.clone()]);
+        st.select_device(1);
+        st.adopt_devices(vec![a.clone(), b.clone(), c]);
+        assert_eq!(selected_name(&st), Some("Stick c"));
+
+        // An emptied list starts over.
+        st.adopt_devices(Vec::new());
+        assert_eq!(selected_name(&st), None);
+        st.adopt_devices(vec![b]);
+        assert_eq!(selected_name(&st), Some("Stick b"));
+    }
+
+    #[test]
+    fn unplugging_after_a_write_keeps_its_result_on_screen() {
+        let mut st = AppState::new();
+        st.devices.clear();
+        st.selected_device = None;
+        st.adopt_devices(vec![stick("a", 16)]);
+        st.begin_operation();
+        st.finish_ok();
+        let result = st.status_line.clone();
+        st.adopt_devices(Vec::new());
+        assert_eq!(st.status_line, result);
+        assert!(st
+            .log
+            .iter()
+            .any(|line| line == "Stick a is no longer listed."));
+    }
+
+    #[test]
+    fn checksums_follow_the_image_and_never_touch_an_operation() {
+        use crate::checksum::Update;
+        let mut st = AppState::new();
+        st.devices = vec![sample_device()];
+        st.selected_device = Some(0);
+        assert!(st.begin_checksums().is_none(), "no image");
+        inspect(&mut st, report_with_label(None));
+        let (_, first, cancel) = st.begin_checksums().expect("first job");
+        assert!(st.begin_checksums().is_none(), "one job at a time");
+
+        // Another image: A's job stops and its late result is dropped.
+        inspect(&mut st, report_with_label(Some("B")));
+        assert!(cancel.is_requested());
+        let before = (st.status_line.clone(), st.log.len());
+        assert!(!st.update_checksums(first, Update::Finished(Ok("A".into()))));
+        assert_eq!((st.status_line.clone(), st.log.len()), before);
+        assert!(st.checksums.view.text.is_empty());
+
+        // A result is logged; the status card is not its place.
+        let (_, second, _) = st.begin_checksums().expect("second job");
+        assert!(st.update_checksums(second, Update::Finished(Ok("b.iso\n\nMD5\n00".into()))));
+        assert_eq!(
+            st.log.last().map(String::as_str),
+            Some("Checksums: b.iso\nMD5\n00")
+        );
+        assert_eq!(st.status_line, before.0);
+
+        // A write stops the job, and its messages cannot change the write's.
+        let (_, third, cancel) = st.begin_checksums().expect("third job");
+        st.begin_operation();
+        assert!(cancel.is_requested());
+        let line = st.status_line.clone();
+        assert!(!st.update_checksums(third, Update::Finished(Err("late".into()))));
+        assert_eq!(st.status_line, line);
+        assert!(st.begin_checksums().is_none(), "not during a write");
+    }
+
+    fn progress(completed: u64) -> HelperEvent {
+        HelperEvent::Progress {
+            job_id: JobId::new(1),
+            stage: ProgressStage::WritingImage,
+            unit: rufust_core::progress::ProgressUnit::Bytes,
+            completed,
+            total: Some(100),
+            bytes_per_second: None,
+            cancellability: rufust_core::progress::Cancellability::Immediate,
+            detail: Some("Writing image".into()),
+        }
+    }
+
+    #[test]
+    fn a_requested_cancel_stays_visible_until_the_worker_stops() {
+        let mut st = AppState::new();
+        assert!(!st.request_cancel(), "nothing to cancel");
+        st.begin_operation();
+        st.handle_helper_event(&progress(10));
+        assert_eq!(st.status_phase, "WRITE");
+        assert!(st.request_cancel());
+        assert!(!st.request_cancel(), "asked once");
+        let line = st.status_line.clone();
+        st.handle_helper_event(&progress(50));
+        assert_eq!(st.status_phase, "CANCELLING");
+        assert_eq!(st.status_line, line);
+        assert_eq!(st.status_progress, 50.0);
+        assert!(st.is_busy && st.is_cancelling);
+
+        // Undelivered: the operation is shown running, and cancel works again.
+        st.cancel_undelivered("pipe closed");
+        assert!(!st.is_cancelling && st.is_busy);
+        assert!(st.status_line.contains("still running"));
+        st.handle_helper_event(&progress(60));
+        assert_eq!(st.status_phase, "WRITE");
+        assert!(st.request_cancel());
+        st.cancel_operation();
+        assert!(!st.is_cancelling && !st.is_busy);
+        assert_eq!(st.status_phase, "CANCELLED");
+    }
+
+    #[test]
+    fn the_confirmation_states_the_mode_layout_and_boot_code() {
+        // An ISOHybrid in each mode.
+        let mut st = udisks_state();
+        inspect(&mut st, linux_report((0x0604, "/pre1"), true));
+        st.filesystem_label = "FAT32".into();
+        st.recompute();
+        let body = st.confirm_with(Some(1)).expect("DD confirmation");
+        assert!(body.contains("Write mode: DD Image"), "{body}");
+        assert!(body.contains("boot code: from the image"), "{body}");
+        assert!(!body.contains("Partition scheme:"), "{body}");
+        st.hybrid_iso_mode = true;
+        st.recompute();
+        let body = st.confirm_with(Some(1)).expect("ISO confirmation");
+        for line in [
+            "Write mode: ISO Image (file copy)",
+            "Partition scheme: MBR",
+            "File system: FAT32",
+            "Target system: BIOS or UEFI",
+            "Boot code: Syslinux",
+        ] {
+            assert!(body.contains(line), "{line}: {body}");
+        }
+
+        // Windows media take the MBR that Alt+A chooses, for BIOS only.
+        let mut st = udisks_state();
+        st.settings = Settings::default();
+        inspect(&mut st, windows_report());
+        st.filesystem_label = "NTFS".into();
+        st.select_partition_scheme("MBR");
+        assert!(st
+            .confirm_with(Some(1))
+            .expect("Rufus MBR")
+            .contains("Boot code: Rufus MBR"));
+        st.settings.disable_rufus_mbr = true;
+        assert!(st
+            .confirm_with(Some(1))
+            .expect("Windows 7 MBR")
+            .contains("Boot code: Windows 7 MBR"));
+        st.select_partition_scheme("GPT");
+        assert!(st
+            .confirm_with(Some(1))
+            .expect("UEFI")
+            .contains("Boot code: none for BIOS"));
+
+        // Plain formats say that they do not boot.
+        st.select_boot(BootSelection::NonBootable);
+        let body = st.confirm_with(Some(1)).expect("format");
+        assert!(body.contains("will not be bootable"), "{body}");
+        assert!(!body.contains("Target system:"), "{body}");
+        st.select_boot(BootSelection::FreeDos);
+        let body = st.confirm_with(Some(1)).expect("FreeDOS");
+        assert!(body.contains("Boot code: Windows 7 MBR"), "{body}");
+    }
+
+    #[test]
+    fn the_confirmation_says_what_is_known_of_the_partitions() {
+        let mut st = udisks_state();
+        st.select_boot(BootSelection::NonBootable);
+        let body = |count| st.confirm_with(count).expect("confirmation");
+        assert!(body(Some(0)).contains("Existing partitions: none found"));
+        assert!(body(Some(1)).contains("Existing partitions: 1."));
+        assert!(!body(Some(1)).contains("Multiple partitions"));
+        let several = body(Some(4));
+        assert!(several.contains("Existing partitions: 4."));
+        assert!(several.contains("Multiple partitions will be permanently removed."));
+        let unknown = body(None);
+        assert!(unknown.contains("Existing partitions: unknown."));
+        assert!(!unknown.contains("none found"));
+        // The fixture's drive does not exist, so its partitions are unknown.
+        assert!(st.check_start().is_ok());
+    }
+
+    #[test]
+    fn freedos_offers_no_extended_label_and_keeps_the_choice() {
+        let mut st = udisks_state();
+        st.select_boot(BootSelection::NonBootable);
+        assert!(st.extended_label_applies());
+        assert_eq!(st.extended_label_note(), "");
+        st.select_boot(BootSelection::FreeDos);
+        assert!(!st.extended_label_applies());
+        assert!(st.extended_label_note().contains("FreeDOS"));
+        st.read_extended_label(false);
+        assert_eq!(st.extended_label_text(), None);
+        if st.operation_unavailable_reason().is_none() {
+            let request = st.build_helper_request().expect("FreeDOS request");
+            let HelperOperation::FormatMedia { format, .. } = &request.operation else {
+                panic!("FreeDOS is a format request");
+            };
+            assert_eq!(format.extended_label, None);
+            request.validate().expect("the helper accepts it");
+        }
+        st.select_boot(BootSelection::NonBootable);
+        assert!(st.extended_label && st.extended_label_text().is_some());
     }
 }

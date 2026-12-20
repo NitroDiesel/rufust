@@ -591,8 +591,8 @@ mod tests {
                 std::fs::read(&destination_path).expect("read decoded output"),
                 payload
             );
-            verify_device_hash(
-                &destination_path,
+            udisks_engine::verify_file_hash(
+                &File::open(&destination_path).expect("reopen decoded output"),
                 receipt.bytes_written,
                 &receipt.sha256,
                 &CancellationToken::new(),
@@ -879,8 +879,10 @@ mod tests {
         assert!(converted.success(), "qemu-img convert");
         let backing = fixture.dir.join("loop.img");
         std::fs::write(&backing, vec![0u8; payload.len()]).expect("write loop backing");
+        // The helper rereads the partition table after a DD write. A loop
+        // without partition scanning rejects BLKRRPART with EINVAL.
         let attached = Command::new(losetup)
-            .args(["--find", "--show", "--"])
+            .args(["--find", "--show", "--partscan", "--"])
             .arg(&backing)
             .output()
             .expect("attach loop");
@@ -889,11 +891,6 @@ mod tests {
             .expect("loop name")
             .trim()
             .to_owned();
-        let detach = || {
-            let _ = Command::new(losetup)
-                .args(["--detach", "--", &node])
-                .status();
-        };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let user = InvokingUser::from_uid(65534).expect("nobody");
             let source_file = File::open(&vhd).expect("open VHD");
@@ -911,8 +908,15 @@ mod tests {
             let destination = OpenOptions::new()
                 .read(true)
                 .write(true)
+                .custom_flags(libc::O_EXCL)
                 .open(&node)
-                .expect("open loop");
+                .expect("claim private loop");
+            let competing = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_EXCL)
+                .open(&node)
+                .expect_err("a second exclusive open must fail");
+            assert_eq!(competing.raw_os_error(), Some(libc::EBUSY));
             let source = SourceSpec {
                 path: vhd.clone(),
                 kind: ImageSourceKind::Vhd,
@@ -921,6 +925,19 @@ mod tests {
                 expected_sha256: None,
             };
             let mut sink: EventSink = Box::new(|_| {});
+            udisks_engine::test_bad_blocks(
+                rufust_core::plan::BadBlockPasses::One,
+                &destination,
+                size,
+                &CancellationToken::new(),
+                &mut engine::Reporter {
+                    job_id: JobId(1),
+                    sink: &mut sink,
+                    step: 0,
+                    total: 7,
+                },
+            )
+            .expect("test the claimed loop without reopening it");
             let receipt = write_image(
                 &destination,
                 WriteSource {
@@ -936,17 +953,22 @@ mod tests {
             )
             .expect("write converted image to loop");
             assert_eq!(receipt.bytes_written, payload.len() as u64);
+            flush_and_reread(&destination, &CancellationToken::new()).expect("flush loop");
+            udisks_engine::verify_file_hash(
+                &destination,
+                size,
+                &receipt.sha256,
+                &CancellationToken::new(),
+            )
+            .expect("verify while still holding the claim");
             drop(destination);
-            Command::new("/usr/bin/blockdev")
-                .args(["--flushbufs", "--", &node])
-                .status()
-                .ok();
             let written = std::fs::read(&backing).expect("read loop backing");
             assert_eq!(written, payload);
         }));
-        detach();
+        let detached = Command::new(losetup).args(["--detach", &node]).status();
         if let Err(payload) = result {
             std::panic::resume_unwind(payload);
         }
+        assert!(detached.expect("detach loop").success(), "losetup detach");
     }
 }

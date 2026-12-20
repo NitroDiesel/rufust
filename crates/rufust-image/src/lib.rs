@@ -22,6 +22,34 @@ pub mod wim_split;
 pub mod windows;
 mod xpress;
 
+/// The analyzer and both writers must agree on compressed image extensions.
+/// A missing decoder must stop a write before any compressed bytes reach disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compression {
+    Gzip,
+    UnixCompress,
+    Bzip2,
+    Xz,
+    Lzma,
+    Zstd,
+    Zip,
+}
+
+impl Compression {
+    pub fn for_path(path: &Path) -> Option<Self> {
+        match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "gz" => Some(Self::Gzip),
+            "z" => Some(Self::UnixCompress),
+            "bz2" => Some(Self::Bzip2),
+            "xz" => Some(Self::Xz),
+            "lzma" => Some(Self::Lzma),
+            "zst" | "zstd" => Some(Self::Zstd),
+            "zip" => Some(Self::Zip),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ImageError {
     #[error("io error: {0}")]
@@ -160,7 +188,7 @@ pub fn analyze_file(path: &Path, file: &mut File) -> Result<ImageReport, ImageEr
         || header.starts_with(b"BZh")
         || header.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00])
         || header.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
-        || matches!(ext.as_str(), "gz" | "bz2" | "xz" | "zst" | "zip" | "z")
+        || Compression::for_path(path).is_some()
     {
         report.kind = ImageSourceKind::CompressedRaw;
         report.preferred_write_mode = WriteMode::DdImage;
@@ -545,6 +573,17 @@ mod tests {
                 .expect("system clock after Unix epoch")
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    fn compressed_extensions_cannot_fall_back_to_raw() {
+        for extension in ["lzma", "LZMA", "ZSTD", "zip", "xz", "bz2", "gz", "zst", "Z"] {
+            let path = temp_path("compressed").with_extension(extension);
+            std::fs::write(&path, [0x5d, 0, 0, 0x80, 0]).expect("fixture");
+            let report = analyze(&path).expect("probe");
+            std::fs::remove_file(path).expect("cleanup");
+            assert_eq!(report.kind, ImageSourceKind::CompressedRaw, "{extension}");
+        }
     }
 
     #[test]

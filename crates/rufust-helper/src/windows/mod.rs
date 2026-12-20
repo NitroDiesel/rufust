@@ -15,6 +15,7 @@ mod pipe;
 mod source;
 #[cfg(test)]
 mod vhd_tests;
+mod zstd;
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -274,6 +275,13 @@ pub fn execute(
         _ => None,
     };
     if let HelperOperation::WriteMedia { source, .. } = &mut request.operation {
+        if let Some(file) = source_file.as_ref() {
+            if let Some(entry) =
+                crate::zip_image::check_source(file, source, request.target.fingerprint.size_bytes)?
+            {
+                source.decompressed_size_bytes = Some(entry.size);
+            }
+        }
         if matches!(source.kind, ImageSourceKind::Vhd | ImageSourceKind::Vhdx) {
             let size = source::virtual_size(&source.path, source.kind)?;
             if source
@@ -519,17 +527,19 @@ fn write_disk_image(
     bad_blocks: Option<BadBlockPasses>,
     report: &mut Reporter<'_>,
 ) -> Result<(), HelperError> {
-    let (locks, disk) = target.open(report)?;
-    if let Some(passes) = bad_blocks {
-        test_bad_blocks(passes, &disk, target.cancel, report)?;
-    }
-    report.stage(ProgressStage::WritingImage, "Writing the image");
+    // Reject invalid headers before the optional destructive surface test.
     let mut attached = None;
     let (reader, total): (Box<dyn Read + Send>, Option<u64>) = match spec.kind {
-        ImageSourceKind::CompressedRaw => (
-            source::decoder(file, &spec.path)?,
-            spec.decompressed_size_bytes,
-        ),
+        ImageSourceKind::CompressedRaw => {
+            let mut decoder = source::decoder(file, &spec.path)?;
+            // XZ validates its first block's memory budget on the first read.
+            let mut prefix = [0; 1];
+            decoder.read_exact(&mut prefix).map_err(decode_error)?;
+            (
+                Box::new(io::Cursor::new(prefix).chain(decoder)),
+                spec.decompressed_size_bytes,
+            )
+        }
         ImageSourceKind::Vhd | ImageSourceKind::Vhdx => {
             let virtual_disk = source::attach(&spec.path, spec.kind)?;
             if spec
@@ -551,8 +561,14 @@ fn write_disk_image(
             (Box::new(plain), Some(spec.size_bytes))
         }
     };
+    check_cancel(target.cancel)?;
+    let (locks, disk) = target.open(report)?;
+    if let Some(passes) = bad_blocks {
+        test_bad_blocks(passes, &disk, target.cancel, report)?;
+    }
+    report.stage(ProgressStage::WritingImage, "Writing the image");
     let limit = total.unwrap_or(disk.size).min(disk.size);
-    let receipt = copy_to_disk(
+    let result = copy_to_disk(
         &disk,
         reader,
         limit,
@@ -560,8 +576,12 @@ fn write_disk_image(
         &spec.path,
         target.cancel,
         report,
-    )?;
+    );
     drop(attached);
+    if result.is_ok() {
+        report.stage(ProgressStage::Syncing, "Flushing");
+    }
+    let receipt = finish_copy(result, || disk.flush())?;
     if matches!(spec.kind, ImageSourceKind::Raw | ImageSourceKind::IsoHybrid)
         && receipt.bytes_written != spec.size_bytes
     {
@@ -584,8 +604,6 @@ fn write_disk_image(
             ));
         }
     }
-    report.stage(ProgressStage::Syncing, "Flushing");
-    disk.flush()?;
     if verification == VerificationLevel::FullReadback {
         report.stage(ProgressStage::Verifying, "Reading the device back");
         verify_disk(
@@ -599,6 +617,17 @@ fn write_disk_image(
     drop(locks);
     disk.rescan();
     Ok(())
+}
+
+// The caller keeps the disk and volume locks alive through both outcomes.
+fn finish_copy<T>(
+    result: Result<T, HelperError>,
+    flush: impl FnOnce() -> Result<(), HelperError>,
+) -> Result<T, HelperError> {
+    let synced = flush();
+    let value = result?;
+    synced?;
+    Ok(value)
 }
 
 fn copy_to_disk(
@@ -622,6 +651,7 @@ fn copy_to_disk(
         let bytes = buffer.as_mut_slice();
         let mut filled = 0;
         while filled < chunk {
+            check_cancel(cancel)?;
             match reader.read(&mut bytes[filled..]) {
                 Ok(0) => break,
                 Ok(count) => filled += count,
@@ -637,6 +667,7 @@ fn copy_to_disk(
                 "decoded image exceeds its declared size or target capacity".into(),
             ));
         }
+        check_cancel(cancel)?;
         hasher.update(&bytes[..filled]);
         // Devices take whole sectors; pad the final partial sector.
         let padded = filled.div_ceil(sector) * sector;
@@ -807,6 +838,7 @@ fn format_filesystem(
     let mut meter = Meter::new(span.size);
     let detail = format!("Formatting {}", format.filesystem.as_str());
     format::format_volume(
+        disk,
         &volume.name,
         format.filesystem,
         &label,
@@ -1109,6 +1141,7 @@ fn write_iso_media(
         if let Some(volume) = &uefi {
             disk.confirm()?;
             format::format_volume(
+                &disk,
                 &volume.name,
                 FileSystem::Fat,
                 winmedia::UEFI_NTFS_LABEL,
@@ -1286,6 +1319,18 @@ fn install_bios_boot_code(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_copy_flushes_and_preserves_the_original_error() {
+        let mut flushed = false;
+        let result = finish_copy::<()>(Err(HelperError::Cancelled), || {
+            flushed = true;
+            Err(HelperError::Operation("flush".into()))
+        });
+        assert!(flushed);
+        assert!(matches!(result, Err(HelperError::Cancelled)));
+        assert!(finish_copy(Ok(()), || Err(HelperError::Operation("flush".into()))).is_err());
+    }
 
     #[test]
     fn plain_partitions_leave_room_for_the_backup_gpt() {

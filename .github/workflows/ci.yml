@@ -21,7 +21,7 @@ jobs:
         run: |
           scripts/ci/apt-install.sh pkg-config libfontconfig1-dev libfreetype-dev \
             libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
-            desktop-file-utils appstream libxml2-utils parted dosfstools qemu-utils libnbd-bin bzip2 \
+            desktop-file-utils appstream libxml2-utils parted dosfstools qemu-utils libnbd-bin bzip2 libarchive-tools \
             xvfb xauth xdotool x11-utils imagemagick libgl1-mesa-dri \
             libxkbcommon-x11-0 libxcursor1 libx11-xcb1 libxi6 \
             libwayland-client0 libwayland-egl1 libgl1 libegl1 btrfs-progs strace
@@ -67,6 +67,23 @@ jobs:
           timeout 90s xvfb-run -a -s '-screen 0 2200x1800x24'
           dbus-run-session bash scripts/ci/desktop-render.sh
           target/release/rufust target/ui-validation/ci
+      - name: Desktop rendering at minimum height
+        run: >-
+          timeout 60s xvfb-run -a -s '-screen 0 800x488x24'
+          dbus-run-session bash scripts/ci/desktop-render.sh
+          target/release/rufust target/ui-validation/short short
+      - name: Desktop rendering on a 1366x768 screen at 100% and 125%
+        run: >-
+          timeout 60s xvfb-run -a -s '-screen 0 1366x768x24'
+          dbus-run-session bash scripts/ci/desktop-render.sh
+          target/release/rufust target/ui-validation/laptop laptop
+      - name: Save light and dark desktop frames
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: linux-desktop-frames
+          path: target/ui-validation/**/*.png
+          retention-days: 7
       - name: Desktop metadata
         run: |
           desktop-file-validate packaging/desktop/io.github.nitrodiesel.rufust.desktop

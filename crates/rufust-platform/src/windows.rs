@@ -145,6 +145,41 @@ pub fn ioctl(
     Ok(returned as usize)
 }
 
+pub(super) fn partition_count(device: &BlockDevice) -> Option<usize> {
+    use std::mem::{offset_of, size_of};
+    use windows_sys::Win32::System::Ioctl::{
+        DRIVE_LAYOUT_INFORMATION_EX as Layout, IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+        PARTITION_INFORMATION_EX as Partition,
+    };
+    let disk = open(&device.fingerprint.canonical_sysfs_path, 0, 0).ok()?;
+    if read_opened_disk(&disk).ok()?.number != device.fingerprint.number.minor {
+        return None;
+    }
+    let start = offset_of!(Layout, PartitionEntry);
+    let stride = size_of::<Partition>();
+    let mut buffer = vec![0u8; start + stride * 256];
+    let returned = ioctl(&disk, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut buffer).ok()?;
+    occupied_partitions(buffer.get(..returned)?)
+}
+
+fn occupied_partitions(buffer: &[u8]) -> Option<usize> {
+    use std::mem::{offset_of, size_of};
+    use windows_sys::Win32::System::Ioctl::{
+        DRIVE_LAYOUT_INFORMATION_EX as Layout, PARTITION_INFORMATION_EX as Partition,
+    };
+    let stride = size_of::<Partition>();
+    let entries = buffer.get(offset_of!(Layout, PartitionEntry)..)?;
+    let count = u32_at(buffer, offset_of!(Layout, PartitionCount)) as usize;
+    // MBR tables include unused placeholders in groups of four.
+    Some(
+        entries
+            .get(..count.checked_mul(stride)?)?
+            .chunks_exact(stride)
+            .filter(|entry| u64_at(entry, offset_of!(Partition, PartitionLength)) != 0)
+            .count(),
+    )
+}
+
 fn u32_at(bytes: &[u8], offset: usize) -> u32 {
     bytes
         .get(offset..offset + 4)
@@ -897,6 +932,25 @@ pub(super) fn probe_capabilities() -> CapabilityReport {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn partition_count_ignores_unused_slots_and_rejects_short_layouts() {
+        use std::mem::{offset_of, size_of};
+        use windows_sys::Win32::System::Ioctl::{
+            DRIVE_LAYOUT_INFORMATION_EX as Layout, PARTITION_INFORMATION_EX as Partition,
+        };
+        let start = offset_of!(Layout, PartitionEntry);
+        let stride = size_of::<Partition>();
+        let mut data = vec![0u8; start + 4 * stride];
+        data[offset_of!(Layout, PartitionCount)] = 4;
+        assert_eq!(super::occupied_partitions(&data), Some(0));
+        for i in 0..2 {
+            data[start + i * stride + offset_of!(Partition, PartitionLength) + 2] = 1;
+            assert_eq!(super::occupied_partitions(&data), Some(i + 1));
+        }
+        data.pop();
+        assert_eq!(super::occupied_partitions(&data), None);
+    }
+
     use super::*;
 
     #[test]

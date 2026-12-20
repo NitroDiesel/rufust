@@ -1,6 +1,7 @@
 //! Native window events that Slint does not deliver itself: files dropped on
-//! the window (upstream's `WM_DROPFILES`) and the cheat-mode key chords that
-//! upstream's message loop handles before any control sees the key.
+//! the window (upstream's `WM_DROPFILES`), the cheat-mode key chords that
+//! upstream's message loop handles before any control sees the key, and
+//! changes to the system theme or the screen the window is on.
 //!
 //! The winit backend reports a drop as `WindowEvent::DroppedFile` on Windows
 //! (OLE) and on X11 (XDND). winit has no drag-and-drop on Wayland, so a window
@@ -9,7 +10,7 @@
 //! handled from a timer, so no application state is touched from inside
 //! winit's event dispatch.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
@@ -26,13 +27,31 @@ pub enum WindowAction {
     /// One file of a drop. A drop of several files arrives as several events.
     DroppedFile(PathBuf),
     Shortcut(Shortcut),
+    /// The system theme, the scale, or the screen may have changed.
+    DisplayChanged,
 }
 
 /// Watch `window`'s native events. Does nothing when the window is not backed
 /// by winit.
 pub fn install(window: &slint::Window, sender: Sender<WindowAction>) {
     let modifiers = Cell::new(Modifiers::default());
-    window.on_winit_window_event(move |_, event| match event {
+    let monitor = RefCell::new(None);
+    window.on_winit_window_event(move |window, event| match event {
+        // Taskbar, resolution, and contrast changes have no event of their
+        // own; coming back from Settings brings focus with it.
+        WindowEvent::ThemeChanged(_)
+        | WindowEvent::ScaleFactorChanged { .. }
+        | WindowEvent::Focused(true) => {
+            let _ = sender.send(WindowAction::DisplayChanged);
+            EventResult::Propagate
+        }
+        WindowEvent::Moved(_) => {
+            let current = window.with_winit_window(|window| window.current_monitor());
+            if monitor.replace(current.clone()) != current {
+                let _ = sender.send(WindowAction::DisplayChanged);
+            }
+            EventResult::Propagate
+        }
         WindowEvent::ModifiersChanged(state) => {
             let state = state.state();
             modifiers.set(Modifiers {

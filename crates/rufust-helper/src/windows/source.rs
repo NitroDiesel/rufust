@@ -102,165 +102,39 @@ pub(crate) fn final_path(file: &File) -> Option<std::path::PathBuf> {
 
 /// Built-in decoder for a compressed image, chosen by extension as the
 /// Linux helper chooses its external tool.
-pub(crate) fn decoder_kind(path: &Path) -> Result<&'static str, HelperError> {
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match extension.as_str() {
-        "gz" => Ok("gzip"),
-        "bz2" => Ok("bzip2"),
-        "xz" => Ok("xz"),
-        "lzma" => Ok("lzma"),
-        "zst" | "zstd" => Ok("zstd"),
-        "zip" => Ok("zip"),
-        _ => Err(HelperError::Operation(
-            "this compressed image format is not supported on Windows".into(),
-        )),
-    }
+pub(crate) fn decoder_kind(path: &Path) -> Result<rufust_image::Compression, HelperError> {
+    rufust_image::Compression::for_path(path)
+        .filter(|kind| *kind != rufust_image::Compression::UnixCompress)
+        .ok_or_else(|| {
+            HelperError::Operation(
+                "this compressed image format is not supported on Windows".into(),
+            )
+        })
 }
 
 /// A pull-based decoder over the bound source.
 pub(crate) fn decoder(source: &File, path: &Path) -> Result<Box<dyn Read + Send>, HelperError> {
     let mut file = source.try_clone()?;
     file.seek(SeekFrom::Start(0))?;
+    const LIMIT_KIB: u32 = 256 * 1024;
     let input = BufReader::with_capacity(1024 * 1024, file);
+    use rufust_image::Compression;
     Ok(match decoder_kind(path)? {
-        "gzip" => Box::new(flate2::read::MultiGzDecoder::new(input)),
-        "bzip2" => Box::new(bzip2::read::MultiBzDecoder::new(input)),
-        "xz" => Box::new(lzma_rust2::XzReader::new(input, true)),
-        "lzma" => Box::new(
-            lzma_rust2::LzmaReader::new_mem_limit(input, u32::MAX, None)
+        Compression::Gzip => Box::new(flate2::read::MultiGzDecoder::new(input)),
+        Compression::Bzip2 => Box::new(bzip2::read::MultiBzDecoder::new(input)),
+        Compression::Xz => Box::new(lzma_rust2::XzReader::new_mem_limit(input, true, LIMIT_KIB)),
+        Compression::Lzma => Box::new(
+            lzma_rust2::LzmaReader::new_mem_limit(input, LIMIT_KIB, None)
                 .map_err(|error| HelperError::Operation(format!("invalid LZMA image: {error}")))?,
         ),
-        "zstd" => Box::new(
-            ruzstd::StreamingDecoder::new(input)
-                .map_err(|error| HelperError::Operation(format!("invalid zstd image: {error}")))?,
-        ),
-        _ => zip_entry(source.try_clone()?)?,
-    })
-}
-
-fn u16_at(bytes: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([bytes[at], bytes[at + 1]])
-}
-
-fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
-}
-
-fn u64_at(bytes: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]))
-}
-
-/// The single file inside a zip archive, decompressed. Archives holding
-/// several files are refused rather than concatenated.
-pub(crate) fn zip_entry(mut file: File) -> Result<Box<dyn Read + Send>, HelperError> {
-    let length = file.metadata()?.len();
-    // The end-of-central-directory record sits in the last 64 KiB + 22 bytes.
-    let tail_length = length.min(65_557);
-    let mut tail = vec![0u8; tail_length as usize];
-    file.seek(SeekFrom::Start(length - tail_length))?;
-    file.read_exact(&mut tail)?;
-    let eocd = (0..tail.len().saturating_sub(21))
-        .rev()
-        .find(|at| tail[*at..*at + 4] == [0x50, 0x4B, 0x05, 0x06])
-        .ok_or_else(|| HelperError::Operation("not a zip archive".into()))?;
-    let mut entries = u64::from(u16_at(&tail, eocd + 10));
-    let mut directory = u64::from(u32_at(&tail, eocd + 16));
-    // Zip64: the locator just before the record points to the real one.
-    if (entries == 0xFFFF || directory == 0xFFFF_FFFF) && eocd >= 20 {
-        let locator = eocd - 20;
-        if tail[locator..locator + 4] == [0x50, 0x4B, 0x06, 0x07] {
-            let mut record = [0u8; 56];
-            file.seek(SeekFrom::Start(u64_at(&tail, locator + 8)))?;
-            file.read_exact(&mut record)?;
-            if record[..4] != [0x50, 0x4B, 0x06, 0x06] {
-                return Err(HelperError::Operation("damaged zip64 archive".into()));
-            }
-            entries = u64_at(&record, 32);
-            directory = u64_at(&record, 48);
-        }
-    }
-    if entries > 4096 {
-        return Err(HelperError::Operation(
-            "zip archive has too many entries".into(),
-        ));
-    }
-    file.seek(SeekFrom::Start(directory))?;
-    let mut found = None;
-    for _ in 0..entries {
-        let mut header = [0u8; 46];
-        file.read_exact(&mut header)?;
-        if header[..4] != [0x50, 0x4B, 0x01, 0x02] {
-            return Err(HelperError::Operation("damaged zip directory".into()));
-        }
-        let method = u16_at(&header, 10);
-        let mut compressed = u64::from(u32_at(&header, 20));
-        let mut uncompressed = u64::from(u32_at(&header, 24));
-        let name_length = usize::from(u16_at(&header, 28));
-        let extra_length = usize::from(u16_at(&header, 30));
-        let comment_length = i64::from(u16_at(&header, 32));
-        let mut offset = u64::from(u32_at(&header, 42));
-        let mut name = vec![0u8; name_length];
-        file.read_exact(&mut name)?;
-        let mut extra = vec![0u8; extra_length];
-        file.read_exact(&mut extra)?;
-        file.seek(SeekFrom::Current(comment_length))?;
-        if name.last() == Some(&b'/') {
-            continue;
-        }
-        // Zip64 extended information replaces saturated fields in order.
-        let mut at = 0;
-        while at + 4 <= extra.len() {
-            let id = u16_at(&extra, at);
-            let size = usize::from(u16_at(&extra, at + 2));
-            let body = &extra[(at + 4).min(extra.len())..(at + 4 + size).min(extra.len())];
-            if id == 1 {
-                let mut fields = body.chunks_exact(8).map(|c| u64_at(c, 0));
-                if uncompressed == 0xFFFF_FFFF {
-                    uncompressed = fields.next().unwrap_or(uncompressed);
-                }
-                if compressed == 0xFFFF_FFFF {
-                    compressed = fields.next().unwrap_or(compressed);
-                }
-                if offset == 0xFFFF_FFFF {
-                    offset = fields.next().unwrap_or(offset);
-                }
-            }
-            at += 4 + size;
-        }
-        if found.is_some() {
+        Compression::Zstd => Box::new(super::zstd::Frames::new(input)),
+        Compression::Zip => crate::zip_image::decoder(source.try_clone()?)?,
+        Compression::UnixCompress => {
             return Err(HelperError::Operation(
-                "the zip archive holds more than one file; extract the image first".into(),
-            ));
+                "Unix compress is unsupported on Windows".into(),
+            ))
         }
-        found = Some((method, compressed, uncompressed, offset));
-    }
-    let (method, compressed, _uncompressed, offset) =
-        found.ok_or_else(|| HelperError::Operation("the zip archive is empty".into()))?;
-    let mut local = [0u8; 30];
-    file.seek(SeekFrom::Start(offset))?;
-    file.read_exact(&mut local)?;
-    if local[..4] != [0x50, 0x4B, 0x03, 0x04] {
-        return Err(HelperError::Operation("damaged zip entry".into()));
-    }
-    if u16_at(&local, 6) & 1 != 0 {
-        return Err(HelperError::Operation(
-            "encrypted zip archives are not supported".into(),
-        ));
-    }
-    let skip = i64::from(u16_at(&local, 26)) + i64::from(u16_at(&local, 28));
-    file.seek(SeekFrom::Current(skip))?;
-    let data = BufReader::with_capacity(1024 * 1024, file).take(compressed);
-    match method {
-        0 => Ok(Box::new(data)),
-        8 => Ok(Box::new(flate2::read::DeflateDecoder::new(data))),
-        other => Err(HelperError::Operation(format!(
-            "zip compression method {other} is not supported"
-        ))),
-    }
+    })
 }
 
 /// A VHD or VHDX attached read-only for as long as this value lives.
@@ -448,42 +322,7 @@ mod tests {
         output
     }
 
-    fn stored_zip(name: &str, body: &[u8], extra_file: bool) -> Vec<u8> {
-        let mut zip = Vec::new();
-        let mut central = Vec::new();
-        let mut files = vec![(name, body)];
-        if extra_file {
-            files.push(("second.img", body));
-        }
-        for (name, body) in &files {
-            let offset = zip.len() as u32;
-            zip.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04, 20, 0, 0, 0, 0, 0]);
-            zip.extend_from_slice(&[0; 8]);
-            zip.extend_from_slice(&(body.len() as u32).to_le_bytes());
-            zip.extend_from_slice(&(body.len() as u32).to_le_bytes());
-            zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            zip.extend_from_slice(&[0, 0]);
-            zip.extend_from_slice(name.as_bytes());
-            zip.extend_from_slice(body);
-            central.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02, 20, 0, 20, 0, 0, 0, 0, 0]);
-            central.extend_from_slice(&[0; 8]);
-            central.extend_from_slice(&(body.len() as u32).to_le_bytes());
-            central.extend_from_slice(&(body.len() as u32).to_le_bytes());
-            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            central.extend_from_slice(&[0; 12]);
-            central.extend_from_slice(&offset.to_le_bytes());
-            central.extend_from_slice(name.as_bytes());
-        }
-        let directory = zip.len() as u32;
-        zip.extend_from_slice(&central);
-        zip.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06, 0, 0, 0, 0]);
-        zip.extend_from_slice(&(files.len() as u16).to_le_bytes());
-        zip.extend_from_slice(&(files.len() as u16).to_le_bytes());
-        zip.extend_from_slice(&(central.len() as u32).to_le_bytes());
-        zip.extend_from_slice(&directory.to_le_bytes());
-        zip.extend_from_slice(&[0, 0]);
-        zip
-    }
+    use crate::zip_image::stored_zip;
 
     #[test]
     fn decodes_gzip_and_zip_images() {
@@ -504,10 +343,126 @@ mod tests {
     }
 
     #[test]
+    fn xz_checks_the_dictionary_budget_on_later_streams_too() {
+        // printf hello | xz
+        let mut stream = [
+            253, 55, 122, 88, 90, 0, 0, 4, 230, 214, 180, 70, 4, 192, 9, 5, 33, 1, 22, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 191, 121, 37, 103, 1, 0, 4, 104, 101, 108, 108, 111, 0, 0, 0, 0, 177,
+            55, 185, 219, 229, 218, 30, 155, 0, 1, 37, 5, 67, 145, 31, 184, 31, 182, 243, 125, 1,
+            0, 0, 0, 0, 4, 89, 90,
+        ];
+        let valid = temp("two.xz", &[stream, stream].concat());
+        let file = File::open(&valid.0).expect("open");
+        assert_eq!(
+            read_all(decoder(&file, &valid.0).expect("XZ")),
+            b"hellohello"
+        );
+        let mut input = stream.to_vec();
+        stream[18] = 34; // LZMA2 dictionary size of 512 MiB.
+        let crc = crc32fast::hash(&stream[12..28]);
+        stream[28..32].copy_from_slice(&crc.to_le_bytes());
+        input.extend(stream);
+        let large = temp("large.xz", &input);
+        let file = File::open(&large.0).expect("open");
+        let mut reader = decoder(&file, &large.0).expect("first stream");
+        assert!(reader.read_to_end(&mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn lzma_round_trip_and_memory_budget() {
+        let mut bytes = [
+            0x5D, 0, 0, 0x80, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0x34, 0x19,
+            0x49, 0xEE, 0x8D, 0xE9, 0x17, 0x89, 0x3A, 0x33, 0x60, 0x05, 0xF7, 0xCF, 0x64, 0xFF,
+            0xFB, 0x78, 0x20, 0,
+        ];
+        let image = temp("hello.LZMA", &bytes);
+        assert_eq!(
+            rufust_image::analyze(&image.0).expect("probe").kind,
+            ImageSourceKind::CompressedRaw
+        );
+        let file = File::open(&image.0).expect("open");
+        assert_eq!(
+            read_all(decoder(&file, &image.0).expect("LZMA")),
+            b"hello world"
+        );
+        bytes[1..5].copy_from_slice(&(512u32 << 20).to_le_bytes());
+        let large = temp("large.lzma", &bytes);
+        assert!(decoder(&File::open(&large.0).expect("open"), &large.0).is_err());
+    }
+
+    #[test]
+    fn stored_zip_rejects_bad_crc_and_wrong_size() {
+        let mut bytes = stored_zip("x", b"abcd", false);
+        bytes[31] ^= 1;
+        let bad = temp("bad-crc.zip", &bytes);
+        let mut reader = decoder(&File::open(&bad.0).expect("open"), &bad.0).expect("ZIP");
+        assert!(reader.read_to_end(&mut Vec::new()).is_err());
+        bytes[31] ^= 1;
+        bytes[35 + 24] = 5;
+        let wrong = temp("wrong-size.zip", &bytes);
+        assert!(decoder(&File::open(&wrong.0).expect("open"), &wrong.0).is_err());
+    }
+
+    #[test]
+    fn zip64_sizes_are_required_and_checked() {
+        let mut bytes = stored_zip("x", b"abcd", false);
+        let directory = 35;
+        let data_end = directory + 47;
+        bytes[directory + 20..directory + 28].fill(0xff);
+        let broken = temp("missing-zip64.zip", &bytes);
+        assert!(decoder(&File::open(&broken.0).expect("open"), &broken.0).is_err());
+        bytes[directory + 30] = 20;
+        let mut extra = vec![1, 0, 16, 0];
+        extra.extend(4u64.to_le_bytes());
+        extra.extend(4u64.to_le_bytes());
+        bytes.splice(data_end..data_end, extra);
+        bytes[data_end + 20 + 12] = 67;
+        let valid = temp("zip64.zip", &bytes);
+        assert_eq!(
+            read_all(decoder(&File::open(&valid.0).expect("open"), &valid.0).expect("ZIP64")),
+            b"abcd"
+        );
+    }
+
+    #[test]
+    fn deflated_zip_requires_complete_data_and_matching_metadata() {
+        let body = b"disk image".repeat(10000);
+        let mut deflate =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        deflate.write_all(&body).expect("encode");
+        let compressed = deflate.finish().expect("compress");
+        let make = |payload: &[u8]| {
+            let mut bytes = stored_zip("x", payload, false);
+            let central = 31 + payload.len();
+            bytes[8] = 8;
+            bytes[central + 10] = 8;
+            for offset in [14, central + 16] {
+                bytes[offset..offset + 4].copy_from_slice(&crc32fast::hash(&body).to_le_bytes());
+                bytes[offset + 8..offset + 12].copy_from_slice(&(body.len() as u32).to_le_bytes());
+            }
+            bytes
+        };
+        let valid = temp("compressed.zip", &make(&compressed));
+        assert_eq!(
+            read_all(decoder(&File::open(&valid.0).expect("open"), &valid.0).expect("ZIP")),
+            body
+        );
+        let short = temp("short.zip", &make(&compressed[..compressed.len() - 1]));
+        let mut reader = decoder(&File::open(&short.0).expect("open"), &short.0).expect("ZIP");
+        assert!(reader.read_to_end(&mut Vec::new()).is_err());
+    }
+
+    #[test]
     fn unknown_compression_is_refused() {
         assert!(decoder_kind(Path::new("image.img.Z")).is_err());
-        assert_eq!(decoder_kind(Path::new("IMAGE.XZ")).ok(), Some("xz"));
-        assert_eq!(decoder_kind(Path::new("a.zstd")).ok(), Some("zstd"));
+        assert_eq!(
+            decoder_kind(Path::new("IMAGE.XZ")).ok(),
+            Some(rufust_image::Compression::Xz)
+        );
+        assert_eq!(
+            decoder_kind(Path::new("a.zstd")).ok(),
+            Some(rufust_image::Compression::Zstd)
+        );
     }
 
     #[test]

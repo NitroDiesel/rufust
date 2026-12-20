@@ -186,6 +186,7 @@ pub(crate) fn provider_name(filesystem: FileSystem) -> Result<&'static str, Help
 /// Format `volume` (`\\?\Volume{GUID}\`), reporting percent done.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn format_volume(
+    disk: &super::disk::Disk,
     volume: &str,
     filesystem: FileSystem,
     label: &str,
@@ -226,6 +227,10 @@ pub(crate) fn format_volume(
     let label = wide(label);
     let mut attempt = 1;
     loop {
+        if cancel.is_requested() {
+            return Err(HelperError::Cancelled);
+        }
+        disk.confirm()?;
         CANCELLED.store(false, Ordering::Relaxed);
         SUCCEEDED.store(false, Ordering::Relaxed);
         FAILURE.store(0, Ordering::Relaxed);
@@ -284,7 +289,7 @@ pub(crate) fn format_volume(
             break;
         }
         let failure = FAILURE.load(Ordering::Relaxed);
-        if attempt < FORMAT_ATTEMPTS && is_transient(failure) {
+        if should_retry(attempt, failure) {
             attempt += 1;
             wait_before_retry(cancel)?;
             continue;
@@ -315,8 +320,8 @@ const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(5);
 /// Failures that pass once Windows lets go of a new volume, which another
 /// program (Explorer, an indexer, antivirus) can briefly hold open. Upstream
 /// retries every failure; the others here would fail again the same way.
-fn is_transient(failure: u32) -> bool {
-    matches!(failure, FCC_VOLUME_IN_USE | FCC_DEVICE_NOT_READY)
+fn should_retry(attempt: u32, failure: u32) -> bool {
+    attempt < FORMAT_ATTEMPTS && matches!(failure, FCC_VOLUME_IN_USE | FCC_DEVICE_NOT_READY)
 }
 
 fn wait_before_retry(cancel: &CancellationToken) -> Result<(), HelperError> {
@@ -359,8 +364,16 @@ mod tests {
 
     #[test]
     fn only_a_busy_or_unready_volume_is_formatted_again() {
-        assert!(is_transient(FCC_VOLUME_IN_USE));
-        assert!(is_transient(FCC_DEVICE_NOT_READY));
+        assert!(should_retry(1, FCC_VOLUME_IN_USE));
+        assert!(should_retry(1, FCC_DEVICE_NOT_READY));
+        for failure in [FCC_VOLUME_IN_USE, FCC_DEVICE_NOT_READY] {
+            assert_eq!(
+                (1..=5)
+                    .filter(|&n| should_retry(n, failure))
+                    .collect::<Vec<_>>(),
+                [1, 2, 3]
+            );
+        }
         for lasting in [
             FCC_ACCESS_DENIED,
             FCC_MEDIA_WRITE_PROTECTED,
@@ -370,7 +383,7 @@ mod tests {
             0,
         ] {
             assert!(
-                !is_transient(lasting),
+                !should_retry(1, lasting),
                 "{lasting:#x} fails the same way again"
             );
         }

@@ -87,7 +87,7 @@ impl Shortcut {
         }
         match self {
             Self::ToggleLog | Self::PersistentLog => true,
-            // Display only, like the Switch theme button.
+            // Display only, like the Theme list.
             Self::DarkMode => !context.log_open,
             Self::RufusMbr | Self::ListUsbHardDrives | Self::ExpertMode => {
                 !context.busy && !context.inspecting && !context.log_open
@@ -138,8 +138,7 @@ impl Settings {
         self.persistent_log
     }
 
-    /// Ctrl+Alt+D and the Switch theme button, after the window has switched
-    /// to `dark`.
+    /// Ctrl+Alt+D, which switches the window to `dark`.
     pub fn remember_theme(&mut self, dark: bool, system_dark: bool) {
         self.theme = ThemePreference::after_switch(dark, system_dark);
     }

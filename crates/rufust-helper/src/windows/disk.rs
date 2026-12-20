@@ -308,6 +308,23 @@ pub(crate) fn cycle_volume(volume: &Volume) -> Result<(), HelperError> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum VolumeWait {
+    Wait,
+    Rescan,
+    Timeout,
+}
+
+fn volume_wait(elapsed: Duration, rescanned: bool) -> VolumeWait {
+    if elapsed >= Duration::from_secs(20) {
+        VolumeWait::Timeout
+    } else if !rescanned && elapsed >= Duration::from_secs(10) {
+        VolumeWait::Rescan
+    } else {
+        VolumeWait::Wait
+    }
+}
+
 /// Wait for the volume that starts at `offset` on `disk`.
 ///
 /// The disk number is read from the open handle on every poll. A device that
@@ -324,7 +341,6 @@ pub(crate) fn wait_for_volume(
     cancel: &CancellationToken,
 ) -> Result<Volume, HelperError> {
     let start = Instant::now();
-    let deadline = start + Duration::from_secs(20);
     let mut rescanned = false;
     loop {
         check_cancel(cancel)?;
@@ -338,7 +354,9 @@ pub(crate) fn wait_for_volume(
             disk.confirm()?;
             return Ok(volume.clone());
         }
-        if Instant::now() >= deadline {
+        let action = volume_wait(start.elapsed(), rescanned);
+        if action == VolumeWait::Timeout {
+            check_cancel(cancel)?;
             // Say what Windows did create, so a timeout can be told apart
             // from a volume at another offset or on another disk.
             let seen = volumes
@@ -370,7 +388,7 @@ pub(crate) fn wait_for_volume(
                 disk.number
             )));
         }
-        if !rescanned && start.elapsed() >= Duration::from_secs(10) {
+        if action == VolumeWait::Rescan {
             disk.rescan();
             rescanned = true;
         }
@@ -617,6 +635,20 @@ pub(crate) fn set_mbr_type(disk: &Disk, index: usize, kind: u8) -> Result<(), He
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn volume_rescan_is_once_and_cleanup_only_after_timeout() {
+        assert_eq!(volume_wait(Duration::from_secs(9), false), VolumeWait::Wait);
+        assert_eq!(
+            volume_wait(Duration::from_secs(10), false),
+            VolumeWait::Rescan
+        );
+        assert_eq!(volume_wait(Duration::from_secs(19), true), VolumeWait::Wait);
+        assert_eq!(
+            volume_wait(Duration::from_secs(20), true),
+            VolumeWait::Timeout
+        );
+    }
+
     use super::*;
 
     #[test]

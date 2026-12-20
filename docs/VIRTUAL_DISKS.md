@@ -301,11 +301,13 @@ creates an initial 800x600 native window before requesting the workbench's
 difference matches the observed offset. A stale drawable is the inferred cause;
 the graphics driver was not instrumented.
 
-The desktop now sets the native initial size before graphics-context creation,
-using the pinned winit backend's public window-attributes hook. Native DPI uses
-logical dimensions; an explicit positive `SLINT_SCALE_FACTOR` uses physical
-dimensions. Other backend selections retain Slint's normal selection behavior.
-Keep these dimensions synchronized with `AppWindow`'s preferred dimensions.
+The original fix set the native size in winit's window-attributes hook. With
+adaptive height, a 720-pixel initial window shrunk to 400 on Xvfb left 320
+black rows above the content. The workbench now sets its height in the first
+`resumed` callback in `apps/rufust/src/opening.rs`, when the monitor is known
+and before native window creation. The logical size uses the monitor scale or
+a positive `SLINT_SCALE_FACTOR`. Keep the Slint and native sizes synchronized
+and check both edges of the rendered frame on short displays.
 
 On 2026-09-12, the corrected no-window-manager frame matched its post-resize
 capture pixel-for-pixel. The new `scripts/ci/desktop-render.sh` passed all 18

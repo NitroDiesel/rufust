@@ -343,6 +343,11 @@ impl HelperRequest {
                 match freedos {
                     Some(options) => {
                         options.locale()?;
+                        if format.extended_label.is_some() {
+                            return Err(ProtocolError::InvalidRequest(
+                                "FreeDOS media does not support extended label files".into(),
+                            ));
+                        }
                         if format.scheme != PartitionScheme::Mbr
                             || format.boot_mode != BootMode::Bios
                             || !matches!(format.filesystem, FileSystem::Fat | FileSystem::Fat32)
@@ -821,6 +826,15 @@ mod tests {
         };
         assert!(with("gr\r\n", 858, format.clone()).is_err());
         assert!(with("gr", 65001, format.clone()).is_err());
+        assert!(with(
+            "gr",
+            858,
+            FormatSpec {
+                extended_label: Some("DOS".into()),
+                ..format.clone()
+            }
+        )
+        .is_err());
         for bad in [
             FormatSpec {
                 scheme: PartitionScheme::Gpt,

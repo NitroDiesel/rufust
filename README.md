@@ -27,11 +27,12 @@ The goal is output compatibility where each platform has a safe, maintained impl
 ## Current product direction
 
 - Native Slint desktop interface on Wayland, X11, and Windows, with light and dark themes that follow the system.
-- Automatic sysfs-backed device discovery with mount and device-holder safety checks.
+- Device discovery checks mounts, active swap and device holders on Linux. If the selected drive disappears, Rufust waits for you to choose another one.
 - Plug and play: writes go through the system udisks2 service, so nothing extra has to be installed. A small polkit-authorized helper is the fallback.
 - On Windows: an installer or a single portable `rufust.exe`. The window stays unprivileged; each operation runs in an elevated worker after one UAC approval, using Windows' own partitioning and file system providers plus a built-in large-FAT32 formatter.
 - MBR/GPT partitioning, raw image writing, verification, and common Linux/portable filesystems.
-- ISO/ISOHybrid and compressed-image analysis with clear compatibility and safety feedback.
+- ISO/ISOHybrid and compressed images, including multi-frame Zstandard, XZ, LZMA and single-file ZIP. XZ and LZMA decoding have a 256 MiB memory limit.
+- Cancellable checksums for the selected file. Compare its SHA-256 with the publisher's digest before writing. Read-back verifies the decoded bytes written to the device.
 - Logged, cancellable operations with a final flush before a device is reported ready.
 
 The visual language is intentionally based on the physical act of preparing media: device identity is prominent, destructive state is unmistakable, and advanced controls stay quiet until requested. A progress “write track” is the signature element; it reflects the actual stages—prepare, write, verify, flush—rather than showing decorative motion.
@@ -77,8 +78,8 @@ cargo build --release -p rufust
 target\release\rufust.exe
 ```
 
-Run the window as yourself, never "as administrator": Windows asks for
-approval at Start, and only the disk work runs elevated. See
+Start Rufust normally. The window refuses to run as administrator. Windows
+asks for approval at Start, and only the disk work runs elevated. See
 [Windows](docs/WINDOWS.md) for the design and the virtual-disk test script.
 
 For the full formatter and image-tool set, install the runtime dependencies listed in [Building and packaging](docs/BUILDING.md). During development, raw writes should be tested against disposable image files or loop devices, never a disk containing useful data.

@@ -18,6 +18,46 @@ Debian/Ubuntu, Fedora, and Windows 10/11 (x64). Feature parity means
 implementing an upstream concept safely on each platform; it does not mean exposing a control before its full operation
 is implemented and verified.
 
+## Changes after 1.3.0
+
+- Windows now consumes complete Zstandard streams with ruzstd 0.9.1 and
+  attempts a disk flush on interrupted raw copies. Both platforms recognize
+  LZMA. The analyzer and both writers use `rufust_image::Compression`.
+  XZ and LZMA have a 256 MiB decoder limit. Shared single-member ZIP
+  checks live in `zip_image.rs`. The Linux ZIP decoder runs as the invoking
+  user. Keep archive integrity tests
+  separate from the device read-back test.
+- Linux discovery and revalidation include active swap from `/proc/swaps`.
+  Rufust refuses that target and leaves swap enabled. The fallback DD path
+  holds one kernel-exclusive handle for the surface test, write, flush,
+  partition reread and verification. FreeDOS excludes extended label files.
+- File-copy planning counts allocation units, directory space and filesystem
+  overhead. Linux skips preallocation on FAT and exFAT. Keep NTFS
+  preallocation and per-file sync. Runtime UEFI validation updates existing
+  lists for split WIMs and logs unresolved entries. On installation errors,
+  it attempts to restore the original loaders and list.
+- Windows refuses elevated GUI launches. Its worker validates the start of
+  compressed input before the optional surface test, rechecks disk identity
+  before each format attempt and flushes failed copies while locks are held.
+- Confirmation includes the current partition count or an unavailable
+  indication, the write mode and boot code. Removing the selected device
+  requires another explicit choice. Checksum jobs are cancellable and tied
+  to the selected file. The results dialog offers selectable text and Copy all.
+- Run `cargo audit --deny unsound --deny yanked` after dependency changes.
+  The dependency workflow also runs weekly. Review unmaintained dependencies
+  separately when upgrading Slint or the Linux D-Bus stack.
+
+### Verification after the review
+
+Local Windows checks covered the locked workspace tests, Slint accessibility
+in a standard desktop session, and Clippy for Windows and the Linux GNU
+target with Rust 1.88. Cargo audit reported no known vulnerabilities,
+unsound or yanked packages and 13 unmaintained package warnings. The
+remaining warnings concern transitive dependencies. Recheck them at each
+dependency upgrade. Native Linux execution, elevated Windows VHD tests
+and release builds run separately in CI. These checks do not establish
+physical USB performance or firmware compatibility.
+
 ## Current baseline: 1.3.0
 
 Version 1.3.0 is the continuation baseline. Its public installers belong in the
@@ -93,8 +133,7 @@ Completed product work includes:
   Windows installer media on MBR with a BIOS target (the typed `bios` field of
   the request's `FormatSpec`; udisks2 and Windows engines). As in Rufus 4.16
   the Rufus MBR is the default boot code (`use_rufus_mbr`), turned off by the
-  `disable_rufus_mbr` setting (`SETTING_DISABLE_RUFUS_MBR`, Alt-A upstream; the
-  chord waits for the shortcut table of #33), and the boot flag is 0x80. The
+  `disable_rufus_mbr` setting (`SETTING_DISABLE_RUFUS_MBR`, Alt+A), and the boot flag is 0x80. The
   `needs_masquerading` 0x81 is for WinPE 1.x images, which Rufust does not
   build. FreeDOS media carries both. Linux ISO file-copy media takes the
   old-BIOS fixes but keeps the Syslinux or GRUB MBR, as upstream `WriteMBR`
@@ -268,8 +307,14 @@ Windows window chrome. Since 0.1.4 its skin follows T3 Code: a neutral
 `#0a0a0a`/`#fcfcfc` canvas, hairline borders, flat 12-pixel-radius cards, the
 desktop default sans font, and one indigo-blue primary action. Its window and
 layout follow upstream Rufus (`IDD_DIALOG` uses `DS_MODALFRAME |
-WS_MINIMIZEBOX` without `WS_THICKFRAME`): a fixed 560x720 logical-pixel dialog
-that can be minimized but not resized or maximized, with Drive properties,
+WS_MINIMIZEBOX` without `WS_THICKFRAME`): a 560 logical-pixel-wide dialog
+that can be minimized but not resized or maximized. It uses 720 logical
+pixels of height when available, shrinking down to 400 on shorter displays.
+Windows uses the work area. Linux estimates available space by reserving
+88 logical pixels for desktop panels and decorations. On the winit backend,
+`opening.rs` sizes the workbench in the first `resumed` callback, before
+creating the GLX drawable. Resizing a full-height window after startup left
+black rows and hid the footer on short X11 displays. Keep Drive properties,
 Format options, and Status sections. Content that does not fit, such as Expert
 options, scrolls inside the window. Tokens live in
 `apps/rufust/ui/theme.slint`. The std-widgets palette cannot take these
@@ -288,7 +333,7 @@ these resolved decisions:
   spacer; Slint then gives the spacer zero width and centers everything;
 - normalized 36-pixel action buttons and 13-pixel action labels, with visible
   focus rings and Space/Enter activation;
-- Log, About, and destructive confirmation overlays block all interaction with
+- Log, About, Checksums, ISO mode, Windows customization, silent install and destructive confirmation overlays block all interaction with
   the workbench, support Escape, and give initial focus to the safe action;
 - essential status text and badges share a centerline, and progress uses one
   continuous trough/fill rather than segmented blocks;
@@ -296,8 +341,8 @@ these resolved decisions:
   packages, and AppImage at its exact source sizes.
 
 For UI work, use the `frontend-design` skill and a bounded UI review subagent
-when the agent environment provides them. Verify both themes in the fixed
-560x720 window at scale factors 1, 1.25, and 2, including keyboard traversal,
+when the agent environment provides them. Verify both themes at
+560x400 and 560x720, including scale factors 1, 1.25, and 2, keyboard traversal,
 select lists near the bottom edge, and modal click blocking. Keep the UI truthful: unavailable choices stay disabled or absent
 with a concise reason.
 
@@ -389,7 +434,7 @@ These are known follow-ups, not claims that the current release is broken:
   still open. Rufust does not rewrite `boot.wim`, so the hardware bypass
   always uses upstream's `RunSynchronous` fallback from the root
   `autounattend.xml`.
-- The Windows CA 2023 bootloader option (unreleased) reads `boot.wim` with
+- The Windows CA 2023 bootloader option reads `boot.wim` with
   the pure-Rust, read-only WIM reader in `rufust-image` (`wim_read.rs`,
   `lzx.rs`, `xpress.rs`, `ca2023.rs`), ported from wimlib as bundled
   upstream; it reuses `wim_split.rs` for the header, the blob table, and
@@ -403,7 +448,7 @@ These are known follow-ups, not claims that the current release is broken:
   (`theme=` in `settings.conf`: system, light, or dark), else `GTK_THEME` on
   Linux or the app-mode setting on Windows. Portal-backed system theme
   detection remains unimplemented.
-- Desktop conveniences (unreleased): winit window events (`window_events.rs`)
+- Since 1.3.0, winit window events (`window_events.rs`)
   feed dropped files and the Rufus key chords (`shortcuts.rs`) to the main
   loop; the Log window can save its text and, opt-in, append sessions to
   `rufust.log` (`session_log.rs`). Winit has no Wayland drag-and-drop, so a

@@ -20,14 +20,19 @@
 //!   Upstream's substring search can match `./sources/setup.exe` when it
 //!   looks for `/setup.exe`.
 //! * An unusable setup stops the operation before anything is written (no
-//!   UEFI loader to validate) or after a loader could not be installed
-//!   (undone first), rather than leaving media that claims validation and
-//!   has none.
+//!   UEFI loader to validate) or after a loader or the list could not be
+//!   installed (every loader is put back first), rather than leaving media
+//!   that claims validation and has none.
+//! * An image's own `md5sum.txt` is made to describe the media: an
+//!   `install.wim` the copy split is listed as its parts, and lines the
+//!   validator would reject the whole list for are commented out. Lines that
+//!   cannot pass at boot (a missing file, a sum the image does not match) are
+//!   kept and logged; upstream says nothing about either.
 //! * `md5sum.txt` is finalized whichever name the image's own sum list has;
 //!   upstream finalizes `MD5SUMS` instead when that is what the image has.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use md5::{Digest as _, Md5};
 use rufust_image::isofs::{IsoEntry, IsoListing};
@@ -42,8 +47,24 @@ pub(crate) const MD5SUM_NAME: &str = "md5sum.txt";
 /// progress before it has read the list.
 const TOTAL_BYTES_KEY: &str = "# md5sum_totalbytes = 0x";
 
-/// Longest list upstream rewrites (`md5_size > 64 * MB`).
+/// Longest list upstream rewrites (`md5_size > 64 * MB`), and the longest the
+/// validator reads (`HASH_FILE_SIZE_MAX`).
 const MAX_LIST_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Most lines the validator reads (`HASH_FILE_LINES_MAX`). It starts the
+/// original loader without checking anything when the list has more.
+const MAX_LIST_LINES: usize = 100_000;
+
+/// Longest path the validator reads, in bytes (`PATH_MAX`). One longer path
+/// makes it reject the whole list.
+const MAX_LISTED_PATH: usize = 512;
+
+/// Syslinux's loader, which the engine writes before the copy in place of any
+/// the image has, and patches after the list is final.
+const PATCHED_LATER: &str = "ldlinux.sys";
+
+/// How many file names one log line spells out.
+const NAMES_LOGGED: usize = 10;
 
 /// The validation bootloaders from upstream `res/md5`, by the architecture
 /// name in `boot<arch>.efi`, in upstream's `efi_archname` order. Only some
@@ -87,6 +108,9 @@ pub(crate) struct Plan {
     /// The image has its own root `md5sum.txt`, which is kept (with its
     /// bootloader lines renamed) instead of generating one.
     pub(crate) own_list: bool,
+    /// The file the copy writes in parts, which an image's own list names
+    /// whole.
+    split: Option<Split>,
     /// Where each image file falls in upstream's traversal of the image: a
     /// directory's contents come where the directory is, in the order the
     /// image lists them. A generated list follows it.
@@ -129,6 +153,7 @@ pub(crate) fn plan(
         archs,
         own_list: listing.has_file(MD5SUM_NAME),
         order: traversal_order(listing, split.as_ref()),
+        split,
     })
 }
 
@@ -205,9 +230,29 @@ fn moved_name(listed_as: &str) -> String {
     format!("{}_original.efi", stem.unwrap_or(listed_as))
 }
 
-/// Writes a validator at a path, adding its record.
-type LoaderWriter<'a> =
-    dyn FnMut(&Path, &[u8], &mut Vec<CopiedFile>) -> Result<(), HelperError> + 'a;
+/// Writes a new file (a validator or the list) at a path, adding its record.
+type FileWriter<'a> = dyn FnMut(&Path, &[u8], &mut Vec<CopiedFile>) -> Result<(), HelperError> + 'a;
+
+/// A validator in the place of a loader, and how to undo it.
+struct InstalledLoader {
+    original: PathBuf,
+    moved: PathBuf,
+    validator: PathBuf,
+}
+
+impl InstalledLoader {
+    /// Remove the validator, whole or partly written, and give the media's
+    /// own loader its name back.
+    fn undo(&self) -> std::io::Result<()> {
+        // Not left to the rename: where names are case sensitive, the
+        // validator need not be at the original's path.
+        match std::fs::remove_file(&self.validator) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        std::fs::rename(&self.moved, &self.original)
+    }
+}
 
 /// Whether the media has a copied file at `relative`, matched without regard to case.
 fn has_record(root: &Path, relative: &str, copies: &[CopiedFile]) -> bool {
@@ -231,8 +276,8 @@ fn install_loader(
     bytes: &[u8],
     copies: &mut Vec<CopiedFile>,
     log: &mut dyn FnMut(String),
-    write: &mut LoaderWriter<'_>,
-) -> Result<(), HelperError> {
+    write: &mut FileWriter<'_>,
+) -> Result<InstalledLoader, HelperError> {
     let wanted = loader_path(arch);
     let destination = winmedia::destination(root, &wanted)?;
     let target = copies
@@ -249,45 +294,60 @@ fn install_loader(
             ))
         })?;
     let original = copies[target].path.clone();
-    let moved = original.with_file_name(original_name(arch));
-    if std::fs::symlink_metadata(&moved).is_ok() {
-        return Err(HelperError::Operation(format!(
-            "{} already exists on the media",
-            moved.display()
-        )));
+    let loader = InstalledLoader {
+        moved: original.with_file_name(original_name(arch)),
+        validator: original.with_file_name(format!("boot{arch}.efi")),
+        original,
+    };
+    let taken = |path: &Path| {
+        HelperError::Operation(format!("{} already exists on the media", path.display()))
+    };
+    if std::fs::symlink_metadata(&loader.moved).is_ok() {
+        return Err(taken(&loader.moved));
     }
-    std::fs::rename(&original, &moved).map_err(|error| {
+    std::fs::rename(&loader.original, &loader.moved).map_err(|error| {
         HelperError::Operation(format!(
             "could not rename {wanted} to its original name: {error}"
         ))
     })?;
-    let validator = original.with_file_name(format!("boot{arch}.efi"));
     let shown = |path: &Path| relative(root, path).unwrap_or_else(|| path.display().to_string());
-    log(format!("Renamed: {} → {}", shown(&original), shown(&moved)));
+    // Another file by that name, in another case: not ours to remove.
+    if std::fs::symlink_metadata(&loader.validator).is_ok() {
+        let error = taken(&loader.validator);
+        return Err(match std::fs::rename(&loader.moved, &loader.original) {
+            Ok(()) => error,
+            Err(undo) => HelperError::Operation(format!(
+                "{error}; the original loader could not be put back: {undo}"
+            )),
+        });
+    }
+    log(format!(
+        "Renamed: {} → {}",
+        shown(&loader.original),
+        shown(&loader.moved)
+    ));
     let mut added = Vec::new();
-    if let Err(error) = write(&validator, bytes, &mut added) {
+    if let Err(error) = write(&loader.validator, bytes, &mut added) {
         // Put the media's own loader back: a missing validator is better
         // than a renamed loader nothing starts.
-        let undone = std::fs::rename(&moved, &original);
         return Err(HelperError::Operation(format!(
             "could not write the validation bootloader {}: {error}{}",
-            shown(&validator),
-            if undone.is_err() {
-                "; the original loader could not be put back"
-            } else {
-                ""
+            shown(&loader.validator),
+            match loader.undo() {
+                Ok(()) => String::new(),
+                Err(undo) => format!("; the original loader could not be put back: {undo}"),
             }
         )));
     }
-    copies[target].path = moved;
+    copies[target].path = loader.moved.clone();
     copies[target].list_as = copies[target].list_as.as_deref().map(moved_name);
     copies.extend(added);
     log(format!(
         "Created: {} ({} bytes)",
-        shown(&validator),
+        shown(&loader.validator),
         bytes.len()
     ));
-    Ok(())
+    Ok(loader)
 }
 
 /// Write a file Rufust adds, at its final length, adding its record.
@@ -304,11 +364,12 @@ fn write_new(
 
 /// The generated list's lines, in upstream's order: the image's files in the
 /// order upstream extracts them (`ranks`, one per record as it stood before
-/// the loaders moved), then whatever a later step listed after them.
+/// the loaders moved), then whatever a later step listed after them. The
+/// second list is the files the validator has no way to read the name of.
 fn generated_entries(
     copies: &[CopiedFile],
     ranks: &[usize],
-) -> Result<Vec<(String, [u8; 16], u64)>, HelperError> {
+) -> Result<(Vec<ListEntry>, Vec<String>), HelperError> {
     let mut listed: Vec<(usize, usize, &CopiedFile)> = copies
         .iter()
         .enumerate()
@@ -317,24 +378,40 @@ fn generated_entries(
         .collect();
     // Records with no place in the image keep the order they were added in.
     listed.sort_by_key(|(rank, index, _)| (*rank, *index));
-    listed
-        .into_iter()
-        .map(|(_, _, copy)| {
-            let name = copy.list_as.as_deref().unwrap_or_default();
-            let md5 = copy.md5.ok_or_else(|| {
-                HelperError::Operation(format!(
-                    "{name} was copied without an MD5 sum; media validation cannot list it"
-                ))
-            })?;
-            Ok((name.to_owned(), md5, copy.size))
-        })
-        .collect()
+    let (mut entries, mut unlistable) = (Vec::with_capacity(listed.len()), Vec::new());
+    for (_, _, copy) in listed {
+        let name = copy.list_as.as_deref().unwrap_or_default();
+        if is_listable(format!("./{name}").as_bytes()) {
+            entries.push((name.to_owned(), md5_for_list(copy, name)?, copy.size));
+        } else {
+            unlistable.push(name.to_owned());
+        }
+    }
+    Ok((entries, unlistable))
+}
+
+/// A line of a generated list: the path, its MD5, and the file's size.
+type ListEntry = (String, [u8; 16], u64);
+
+/// The sum a list gives `copy`, which the copy took when it was asked to.
+fn md5_for_list(copy: &CopiedFile, name: &str) -> Result<[u8; 16], HelperError> {
+    copy.md5.ok_or_else(|| {
+        HelperError::Operation(format!(
+            "{name} was copied without an MD5 sum; media validation cannot list it"
+        ))
+    })
+}
+
+/// Whether the validator accepts `path`, as a line writes it. It gives up on
+/// the whole list at the first one it does not.
+fn is_listable(path: &[u8]) -> bool {
+    !path.is_empty() && path.len() <= MAX_LISTED_PATH && path.iter().all(|byte| *byte >= b' ')
 }
 
 /// A new `md5sum.txt`, byte for byte what upstream writes: a
 /// `# md5sum_totalbytes` header (when the files total anything), then one
 /// `<md5>  ./<path>` line per file.
-pub(crate) fn render_list(entries: &[(String, [u8; 16], u64)]) -> String {
+fn render_list(entries: &[ListEntry]) -> String {
     let total: u64 = entries.iter().map(|(_, _, size)| size).sum();
     let mut text = String::new();
     if total != 0 {
@@ -346,95 +423,332 @@ pub(crate) fn render_list(entries: &[(String, [u8; 16], u64)]) -> String {
     text
 }
 
-/// One line of an existing list: where the 32 hex digits are, and the path.
-fn parse_line(line: &str) -> Option<&str> {
-    let line = line.strip_suffix('\r').unwrap_or(line);
-    let bytes = line.as_bytes();
-    if bytes.len() < 35 || !bytes[..32].iter().all(u8::is_ascii_hexdigit) {
-        return None;
-    }
-    if bytes[32] != b' ' || !matches!(bytes[33], b' ' | b'*') {
-        return None;
-    }
-    let path = &line[34..];
-    Some(path.strip_prefix("./").unwrap_or(path))
+/// What the validator makes of one line of a list, without its line break.
+#[derive(Debug, PartialEq, Eq)]
+enum Line {
+    /// Nothing but blanks, or a comment other than the total.
+    Ignored,
+    /// The `md5sum_totalbytes` header. The validator runs the digits of two
+    /// of them together, so a list must have one at most.
+    Total,
+    /// A sum at `hash..hash + 32`, and the path (after any `./`) to the end.
+    Entry { hash: usize, path: usize },
+    /// The validator rejects the whole list for this line, and then starts
+    /// the original loader without having checked anything.
+    Malformed,
 }
 
-/// Port of `UpdateMD5Sum`'s list edits for an image that ships its own
-/// `md5sum.txt`: refresh the sum of every listed file a later step rewrote,
-/// point the loader lines at `_original.efi`, and put the total in front.
-/// Returns the new text and the files whose sums changed.
-pub(crate) fn update_list(
-    text: &str,
+/// Read a line as the validator's `Parse` (uefi-md5sum, parse.c) does.
+fn parse_line(line: &[u8]) -> Line {
+    let control = |byte: &u8| *byte < b' ' && *byte != b'\t';
+    if line.iter().any(control) {
+        return Line::Malformed;
+    }
+    let blank = |byte: &u8| matches!(*byte, b' ' | b'\t');
+    // Blanks and anything that is not ASCII (a byte order mark) may lead.
+    let Some(start) = line.iter().position(|byte| !blank(byte) && *byte < 0x80) else {
+        return Line::Ignored;
+    };
+    if line[start] == b'#' {
+        let comment = line[start + 1..].trim_ascii_start();
+        return if comment.starts_with(b"md5sum_totalbytes") {
+            Line::Total
+        } else {
+            Line::Ignored
+        };
+    }
+    let after = start + 32;
+    if line.len() <= after
+        || !line[start..after].iter().all(u8::is_ascii_hexdigit)
+        || !blank(&line[after])
+    {
+        return Line::Malformed;
+    }
+    let Some(skipped) = line[after..].iter().position(|byte| !blank(byte)) else {
+        return Line::Malformed;
+    };
+    let mut path = after + skipped;
+    if line[path] == b'*' {
+        path += 1;
+    }
+    if !is_listable(&line[path..]) {
+        return Line::Malformed;
+    }
+    if line[path..].starts_with(b"./") {
+        path += 2;
+    }
+    Line::Entry { hash: start, path }
+}
+
+/// The lines of a list with their line breaks, which the validator takes in
+/// any of the three styles.
+fn split_lines(text: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let end = rest
+            .iter()
+            .position(|byte| matches!(byte, b'\r' | b'\n'))
+            .unwrap_or(rest.len());
+        let ending = match &rest[end..] {
+            [b'\r', b'\n', ..] => 2,
+            [] => 0,
+            _ => 1,
+        };
+        let (line, after) = rest.split_at(end + ending);
+        rest = after;
+        Some(line.split_at(end))
+    })
+}
+
+/// How files are compared with the names a list gives them: from the volume
+/// root, whatever the case, as the validator's file systems look them up.
+fn lookup_key(path: &str) -> String {
+    path.split('/')
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect::<Vec<_>>()
+        .join("/")
+        .to_lowercase()
+}
+
+/// An image's own list, brought up to date with the media, and what the log
+/// should say about it.
+#[derive(Debug, Default)]
+struct ListUpdate {
+    text: Vec<u8>,
+    /// Files whose sums were refreshed or added.
+    updated: Vec<String>,
+    /// Entries taken out: they name a file whose sum cannot be given.
+    removed: Vec<String>,
+    /// Lines the validator would reject the list for, now comments.
+    disabled: usize,
+    /// Entries that name no file the copy made. Kept: the validator reports
+    /// them.
+    missing: Vec<String>,
+    /// Entries whose sum the image's own file does not have. Kept likewise.
+    mismatched: Vec<String>,
+}
+
+/// `UpdateMD5Sum`'s list edits for an image that ships its own `md5sum.txt`:
+/// refresh the sum of every listed file a later step rewrote, point the loader
+/// lines at `_original.efi`, and put the total in front. Beyond upstream, a
+/// listed file the copy `split` becomes its parts, and what the validator
+/// would reject the list for is commented out. `added` are the image files
+/// that stand under a name the image does not have, which are listed last.
+fn update_list(
+    text: &[u8],
     root: &Path,
     archs: &[&str],
+    split: Option<&Split>,
+    added: &[&CopiedFile],
     copies: &[CopiedFile],
-) -> (String, Vec<String>) {
-    let mut by_path = std::collections::HashMap::new();
+) -> Result<ListUpdate, HelperError> {
+    let mut by_path = HashMap::new();
     for copy in copies {
         if let Some(path) = relative(root, &copy.path) {
-            by_path.insert(path.to_ascii_lowercase(), copy);
+            by_path.insert(lookup_key(&path), copy);
         }
     }
-    let mut updated = Vec::new();
+    let split = split.map(|(whole, parts)| (lookup_key(whole), parts));
+    let mut update = ListUpdate::default();
     let mut total = 0u64;
-    let mut out = String::with_capacity(text.len() + 64);
-    for line in text.split_inclusive('\n') {
-        let (body, ending) = if let Some(body) = line.strip_suffix("\r\n") {
-            (body, "\r\n")
-        } else if let Some(body) = line.strip_suffix('\n') {
-            (body, "\n")
-        } else if let Some(body) = line.strip_suffix('\r') {
-            (body, "\r")
-        } else {
-            (line, "")
-        };
-        let Some(listed) = parse_line(body) else {
-            out.push_str(line);
-            continue;
-        };
-        // Loader lines first, so the lookup below finds the moved file.
-        let mut listed = listed.to_owned();
-        let mut body = body.to_owned();
-        for arch in archs {
-            let wanted = loader_path(arch);
-            if listed.eq_ignore_ascii_case(&wanted) {
-                let renamed = moved_name(&listed);
-                let at = body.len() - listed.len();
-                body.replace_range(at.., &renamed);
-                listed = renamed;
-                break;
-            }
+    let mut seen = HashSet::new();
+    let mut line_break: &[u8] = b"";
+    let mut out = Vec::with_capacity(text.len() + 256);
+    for (line, ending) in split_lines(text) {
+        if line_break.is_empty() {
+            line_break = ending;
         }
-        if let Some(copy) = by_path.get(&listed.to_ascii_lowercase()) {
-            total = total.saturating_add(copy.size);
-            // Only files Rufust wrote or rewrote change; the image's own
-            // sums are left as the image has them.
-            if !copy.from_image {
-                if let Some(md5) = copy.md5 {
-                    body.replace_range(..32, &hex(&md5));
-                    updated.push(listed.clone());
+        let (hash, path) = match parse_line(line) {
+            Line::Ignored => {
+                out.extend_from_slice(line);
+                out.extend_from_slice(ending);
+                continue;
+            }
+            Line::Total => continue,
+            Line::Malformed => {
+                update.disabled += 1;
+                out.extend_from_slice(b"# ");
+                out.extend(line.iter().map(|byte| match byte {
+                    0..=0x1f => b'?',
+                    _ => *byte,
+                }));
+                out.extend_from_slice(ending);
+                continue;
+            }
+            Line::Entry { hash, path } => (hash, path),
+        };
+        let mut listed = String::from_utf8_lossy(&line[path..]).into_owned();
+        let mut body = line.to_vec();
+        // A split file's parts stand in its place.
+        if let Some((_, parts)) = split
+            .as_ref()
+            .filter(|(whole, _)| *whole == lookup_key(&listed))
+        {
+            // The preflight line budget reserves one set of parts, even
+            // when the image lists the same WIM under several spellings.
+            if !seen.insert(lookup_key(&listed)) {
+                continue;
+            }
+            for part in *parts {
+                let copy = by_path.get(&lookup_key(part)).ok_or_else(|| {
+                    HelperError::Operation(format!("{part} was not copied to the media"))
+                })?;
+                out.extend_from_slice(&line[..hash]);
+                out.extend_from_slice(hex(&md5_for_list(copy, part)?).as_bytes());
+                out.extend_from_slice(&line[hash + 32..path]);
+                out.extend_from_slice(part.as_bytes());
+                // Between parts even when the list ends without a break.
+                out.extend_from_slice(if ending.is_empty() { b"\n" } else { ending });
+                total = total.saturating_add(copy.size);
+                seen.insert(lookup_key(part));
+                update.updated.push(part.clone());
+            }
+            continue;
+        }
+        // Loader lines next, so the lookup below finds the moved file.
+        if archs
+            .iter()
+            .any(|arch| lookup_key(&listed) == loader_path(arch))
+        {
+            listed = moved_name(&listed);
+            body.truncate(path);
+            body.extend_from_slice(listed.as_bytes());
+        }
+        let key = lookup_key(&listed);
+        match by_path.get(&key) {
+            // No list can have its own sum.
+            _ if key == MD5SUM_NAME => {
+                update.removed.push(listed);
+                continue;
+            }
+            None if key == PATCHED_LATER && root.join(PATCHED_LATER).is_file() => {
+                update.removed.push(listed);
+                continue;
+            }
+            None => update.missing.push(listed),
+            Some(copy) => {
+                total = total.saturating_add(copy.size);
+                let md5 = md5_for_list(copy, &listed)?;
+                if !copy.from_image {
+                    // Only files Rufust wrote or rewrote change; the image's
+                    // own sums are left as the image has them.
+                    body[hash..hash + 32].copy_from_slice(hex(&md5).as_bytes());
+                    update.updated.push(listed);
+                } else if !body[hash..hash + 32].eq_ignore_ascii_case(hex(&md5).as_bytes()) {
+                    update.mismatched.push(listed);
                 }
             }
         }
-        out.push_str(&body);
-        out.push_str(ending);
+        seen.insert(key);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(ending);
+    }
+    if line_break.is_empty() {
+        line_break = b"\n";
+    }
+    for copy in added {
+        let name = copy.list_as.as_deref().unwrap_or_default();
+        if seen.contains(&lookup_key(name)) {
+            continue;
+        }
+        if !out.is_empty() && !out.ends_with(b"\n") && !out.ends_with(b"\r") {
+            out.extend_from_slice(line_break);
+        }
+        out.extend_from_slice(format!("{}  ./{name}", hex(&md5_for_list(copy, name)?)).as_bytes());
+        out.extend_from_slice(line_break);
+        total = total.saturating_add(copy.size);
+        update.updated.push(name.to_owned());
     }
     if total != 0 {
-        out.insert_str(0, &format!("{TOTAL_BYTES_KEY}{total:x}\n"));
+        update.text = format!("{TOTAL_BYTES_KEY}{total:x}\n").into_bytes();
     }
-    (out, updated)
+    update.text.extend_from_slice(&out);
+    Ok(update)
+}
+
+/// The first few of `names`, and how many more there are.
+fn name_some(names: &[String]) -> String {
+    let shown = names
+        .iter()
+        .take(NAMES_LOGGED)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    match names.len().saturating_sub(NAMES_LOGGED) {
+        0 => shown,
+        more => format!("{shown}, and {more} more"),
+    }
+}
+
+impl ListUpdate {
+    /// Say what changed and what the validator will find at boot.
+    fn report(&self, log: &mut dyn FnMut(String)) {
+        if !self.updated.is_empty() {
+            log(format!("Updating {MD5SUM_NAME}:"));
+            for name in &self.updated {
+                log(format!("● {name}"));
+            }
+        }
+        if !self.removed.is_empty() {
+            log(format!(
+                "WARNING: not validated at boot, as {MD5SUM_NAME} cannot hold their final sums: {}",
+                name_some(&self.removed)
+            ));
+        }
+        if self.disabled != 0 {
+            log(format!(
+                "WARNING: commented out invalid lines of the image's {MD5SUM_NAME} ({}); the \
+                 validator would have rejected the whole list",
+                self.disabled
+            ));
+        }
+        if !self.missing.is_empty() {
+            log(format!(
+                "WARNING: the image's {MD5SUM_NAME} lists files the image does not have ({}); the \
+                 validator will report them at boot: {}",
+                self.missing.len(),
+                name_some(&self.missing)
+            ));
+        }
+        if !self.mismatched.is_empty() {
+            log(format!(
+                "WARNING: files differ from the image's own {MD5SUM_NAME} ({}): the image may be \
+                 damaged, or was changed after it was listed; the validator will report them at \
+                 boot: {}",
+                self.mismatched.len(),
+                name_some(&self.mismatched)
+            ));
+        }
+    }
 }
 
 /// Finish validation once every file is on the volume mounted at `root`:
 /// move the media's UEFI loaders aside, put the validators in their place, and
 /// write the list they read. `copies` must describe the final bytes of every
 /// file, and every image file must carry its MD5 (the copy was asked for it).
+///
+/// When anything fails, every loader is put back, `copies` is as it was, and
+/// no list of Rufust's is left behind.
 pub(crate) fn finalize(
     root: &Path,
     plan: &Plan,
     copies: &mut Vec<CopiedFile>,
     log: &mut dyn FnMut(String),
+) -> Result<(), HelperError> {
+    finalize_with(root, plan, copies, log, &mut |path, bytes, records| {
+        write_new(root, path, bytes, records)
+    })
+}
+
+fn finalize_with(
+    root: &Path,
+    plan: &Plan,
+    copies: &mut Vec<CopiedFile>,
+    log: &mut dyn FnMut(String),
+    write: &mut FileWriter<'_>,
 ) -> Result<(), HelperError> {
     let list = winmedia::destination(root, MD5SUM_NAME)?;
     let existing = copies.iter().position(|copy| {
@@ -458,18 +772,118 @@ pub(crate) fn finalize(
             }
         )));
     }
+    let own = match existing {
+        Some(at) => Some((at, read_own_list(&copies[at])?)),
+        None => None,
+    };
     // Upstream leaves the media alone when the image's own list is empty or
-    // implausibly large (md5_size == 0 || md5_size > 64 MB).
-    if let Some(at) = existing {
-        let size = copies[at].size;
-        if size == 0 || size > MAX_LIST_BYTES {
-            log(format!(
-                "WARNING: the image's {MD5SUM_NAME} is empty or too large to use; \
-                 runtime UEFI media validation is not installed"
-            ));
-            return Ok(());
+    // implausibly large (md5_size == 0 || md5_size > 64 MB). The same goes for
+    // any list the validator would not read: it would say so, or nothing at
+    // all, and start the media unchecked.
+    let unusable = match &own {
+        Some((_, None)) => Some("is empty or too large to use"),
+        Some((_, Some(text))) => {
+            let parts = plan.split.as_ref().map_or(0, |(_, parts)| parts.len());
+            let (mut lines, mut entries) = (parts + 1, 0);
+            for (line, _) in split_lines(text) {
+                lines += 1;
+                if lines + 2 > MAX_LIST_LINES {
+                    break;
+                }
+                if let Line::Entry { path, .. } = parse_line(line) {
+                    let key = lookup_key(&String::from_utf8_lossy(&line[path..]));
+                    if key != MD5SUM_NAME
+                        && !(key == PATCHED_LATER && root.join(PATCHED_LATER).is_file())
+                    {
+                        entries += 1;
+                    }
+                }
+            }
+            if lines + 2 > MAX_LIST_LINES {
+                Some("has too many lines for the validator")
+            } else {
+                (entries == 0).then_some("has no line the validator can read")
+            }
+        }
+        None => {
+            let listed = copies.iter().filter(|copy| copy.list_as.is_some()).count();
+            (listed + 2 > MAX_LIST_LINES).then_some("would have too many lines for the validator")
+        }
+    };
+    if let Some(why) = unusable {
+        log(format!(
+            "WARNING: {} {MD5SUM_NAME} {why}; runtime UEFI media validation is not installed",
+            if plan.own_list { "the image's" } else { "the" }
+        ));
+        return Ok(());
+    }
+
+    let before = copies.clone();
+    let mut installed = Vec::new();
+    let result = install(
+        root,
+        plan,
+        own.and_then(|(at, text)| Some((at, text?))),
+        copies,
+        &mut installed,
+        log,
+        write,
+    );
+    let Err(error) = result else {
+        return Ok(());
+    };
+    *copies = before;
+    let mut stuck = Vec::new();
+    for loader in installed.iter().rev() {
+        match loader.undo() {
+            Ok(()) => log(format!(
+                "Put back: {}",
+                relative(root, &loader.original).unwrap_or_default()
+            )),
+            Err(undo) => stuck.push(format!(
+                "{} could not be put back: {undo}",
+                loader.original.display()
+            )),
         }
     }
+    if stuck.is_empty() {
+        Err(error)
+    } else {
+        Err(HelperError::Operation(format!(
+            "{error}; {}",
+            stuck.join("; ")
+        )))
+    }
+}
+
+/// The image's own list as it was copied, or `None` when its size alone makes
+/// it unusable.
+fn read_own_list(record: &CopiedFile) -> Result<Option<Vec<u8>>, HelperError> {
+    if record.size == 0 || record.size > MAX_LIST_BYTES {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&record.path)?;
+    let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+    if digest != record.sha256 {
+        return Err(HelperError::Operation(format!(
+            "{MD5SUM_NAME} on the media is not what was copied"
+        )));
+    }
+    Ok(Some(bytes))
+}
+
+/// Move the loaders, then write the list: `own` is the place and the text of
+/// the image's. The loaders in `installed` are the caller's to put back when
+/// this fails.
+fn install(
+    root: &Path,
+    plan: &Plan,
+    own: Option<(usize, Vec<u8>)>,
+    copies: &mut Vec<CopiedFile>,
+    installed: &mut Vec<InstalledLoader>,
+    log: &mut dyn FnMut(String),
+    write: &mut FileWriter<'_>,
+) -> Result<(), HelperError> {
     // Where each file sits in upstream's traversal, noted before the loaders
     // are renamed (a moved loader keeps the place it had).
     let ranks: Vec<usize> = copies
@@ -484,18 +898,11 @@ pub(crate) fn finalize(
         .collect();
     // The loaders on the media now: the image's, and any extracted from its
     // FAT boot image, as upstream's PathFileExists finds them.
-    let mut installed = Vec::new();
+    let mut archs = Vec::new();
     for (arch, bytes) in LOADERS {
         if has_record(root, &loader_path(arch), copies) {
-            install_loader(
-                root,
-                arch,
-                bytes,
-                copies,
-                log,
-                &mut |path, bytes, records| write_new(root, path, bytes, records),
-            )?;
-            installed.push(*arch);
+            installed.push(install_loader(root, arch, bytes, copies, log, write)?);
+            archs.push(*arch);
         }
     }
     if installed.is_empty() {
@@ -505,50 +912,75 @@ pub(crate) fn finalize(
                 .into(),
         ));
     }
-    match existing {
-        Some(at) => {
-            let record = &copies[at];
-            let bytes = std::fs::read(&record.path)?;
-            let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
-            if digest != record.sha256 {
-                return Err(HelperError::Operation(format!(
-                    "{MD5SUM_NAME} on the media is not what was copied"
-                )));
-            }
-            let text = String::from_utf8(bytes).map_err(|_| {
-                HelperError::Operation(format!("the image's {MD5SUM_NAME} is not text"))
-            })?;
-            let (new_text, updated) = update_list(&text, root, &installed, copies);
-            if !updated.is_empty() {
-                log(format!("Updating {MD5SUM_NAME}:"));
-                for name in &updated {
-                    log(format!("● {name}"));
-                }
-            }
-            rewrite_list(copies, at, new_text.as_bytes())?;
-            log(format!("Updated {MD5SUM_NAME} ({} bytes)", new_text.len()));
+    let Some((at, text)) = own else {
+        let (entries, unlistable) = generated_entries(copies, &ranks)?;
+        if !unlistable.is_empty() {
+            log(format!(
+                "WARNING: not validated at boot, as the validator cannot read their names: {}",
+                name_some(&unlistable)
+            ));
         }
-        None => {
-            let entries = generated_entries(copies, &ranks)?;
-            let text = render_list(&entries);
-            winmedia::add_file(root, MD5SUM_NAME, text.as_bytes(), copies)?;
-            log(format!("Created {MD5SUM_NAME} ({} bytes)", text.len()));
-        }
-    }
+        let text = render_list(&entries);
+        let path = winmedia::destination(root, MD5SUM_NAME)?;
+        write_or_remove(&path, text.as_bytes(), copies, write)?;
+        log(format!("Created {MD5SUM_NAME} ({} bytes)", text.len()));
+        return Ok(());
+    };
+    // The image's own files under names it does not have (setup.dll behind the
+    // Setup wrapper), which upstream adds to the list too.
+    let added: Vec<&CopiedFile> = copies
+        .iter()
+        .zip(&ranks)
+        .filter(|(copy, rank)| copy.from_image && copy.list_as.is_some() && **rank == usize::MAX)
+        .map(|(copy, _)| copy)
+        .collect();
+    let update = update_list(&text, root, &archs, plan.split.as_ref(), &added, copies)?;
+    update.report(log);
+    rewrite_list(&mut copies[at], &update.text, write)?;
+    log(format!(
+        "Updated {MD5SUM_NAME} ({} bytes)",
+        update.text.len()
+    ));
     Ok(())
 }
 
-/// Replace the content of the already copied list, keeping its place.
-fn rewrite_list(copies: &mut [CopiedFile], at: usize, bytes: &[u8]) -> Result<(), HelperError> {
-    use std::io::Write;
-    let record = &mut copies[at];
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(&record.path)?;
-    winmedia::preallocate(&file, bytes.len() as u64);
-    file.write_all(bytes)?;
-    file.sync_all()?;
+/// Write a new file, leaving nothing of it when that fails. A file that was
+/// already there is refused and stays.
+fn write_or_remove(
+    path: &Path,
+    bytes: &[u8],
+    records: &mut Vec<CopiedFile>,
+    write: &mut FileWriter<'_>,
+) -> Result<(), HelperError> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(HelperError::Operation(format!(
+            "{} already exists on the media",
+            path.display()
+        )));
+    }
+    write(path, bytes, records).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
+}
+
+/// Replace the content of the already copied list, keeping its place. The new
+/// one is written beside it and renamed over it, so that a failure leaves the
+/// image's list whole.
+fn rewrite_list(
+    record: &mut CopiedFile,
+    bytes: &[u8],
+    write: &mut FileWriter<'_>,
+) -> Result<(), HelperError> {
+    let staged = record
+        .path
+        .with_file_name(format!("{MD5SUM_NAME}.rufust-new"));
+    write_or_remove(&staged, bytes, &mut Vec::new(), write)?;
+    if let Err(error) = std::fs::rename(&staged, &record.path) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(HelperError::Operation(format!(
+            "could not replace {MD5SUM_NAME}: {error}"
+        )));
+    }
     record.rewrite(bytes);
     Ok(())
 }
@@ -1031,6 +1463,20 @@ mod tests {
                 crate::hex_lower(&Md5::digest(&patched))
             )
         );
+        // What will fail at boot is kept, and said: the file the image does
+        // not have, and the three whose made-up sums are not theirs.
+        assert!(
+            log.iter()
+                .any(|line| line.contains("does not have (1)") && line.ends_with(": missing")),
+            "{log:?}"
+        );
+        assert!(
+            log.iter().any(|line| line.contains("own md5sum.txt (3)")
+                && line.ends_with(
+                    ": EFI/boot/bootx64_original.efi, EFI/boot/grubx64.efi, EFI/boot/bootx64.efi.sig"
+                )),
+            "{log:?}"
+        );
         assert!(log.iter().any(|line| line == "● casper/vmlinuz"));
         assert!(!log.iter().any(|line| line.contains("Created md5sum.txt")));
         let cancel = CancellationToken::new();
@@ -1121,16 +1567,21 @@ mod tests {
         let before = copies.len();
         let original = std::fs::read(root.join("efi/boot/bootx64.efi")).expect("original");
         let mut log = Vec::new();
-        let error = install_loader(
+        let error = match install_loader(
             &root,
             "x64",
             LOADERS[1].1,
             &mut copies,
             &mut |line| log.push(line),
-            &mut |_, _, _| Err(HelperError::Operation("disk full".into())),
-        )
-        .expect_err("the write fails")
-        .to_string();
+            // Some of the validator reaches the volume first.
+            &mut |path, bytes, _| {
+                std::fs::write(path, &bytes[..1000])?;
+                Err(HelperError::Operation("disk full".into()))
+            },
+        ) {
+            Ok(_) => panic!("the write fails"),
+            Err(error) => error.to_string(),
+        };
         assert!(error.contains("disk full"), "{error}");
         // Back where it was, under its own name, and still recorded there.
         assert_eq!(
@@ -1146,23 +1597,510 @@ mod tests {
         winmedia::verify_copies(&copies, &root, &root, &cancel, &mut |_| {}).expect("verify");
     }
 
+    /// Every entry of a list as the validator reads it: no line it rejects, one
+    /// total at most, and the sum of each file that is on the volume.
+    fn validated(root: &Path) -> Vec<String> {
+        let text = std::fs::read(root.join("md5sum.txt")).expect("md5sum.txt");
+        let (mut totals, mut listed, mut size) = (Vec::new(), Vec::new(), 0);
+        for (line, _) in split_lines(&text) {
+            match parse_line(line) {
+                Line::Ignored => {}
+                Line::Total => totals.push(String::from_utf8(line.to_vec()).expect("total")),
+                Line::Entry { hash, path } => {
+                    let name = std::str::from_utf8(&line[path..]).expect("name");
+                    let bytes = std::fs::read(root.join(name)).expect("listed file exists");
+                    assert_eq!(&line[hash..hash + 32], hex(&md5_of(&bytes)).as_bytes());
+                    size += bytes.len();
+                    listed.push(name.to_owned());
+                }
+                Line::Malformed => panic!("{}", String::from_utf8_lossy(line)),
+            }
+        }
+        assert_eq!(totals, [format!("{TOTAL_BYTES_KEY}{size:x}")]);
+        listed
+    }
+
+    /// The sum `md5sum(1)` would give a fixture file of `size` bytes.
+    fn fixture_sum(size: u64) -> String {
+        hex(&md5_of(
+            &(0..size).map(fixture::pattern).collect::<Vec<_>>(),
+        ))
+    }
+
+    /// Windows media on FAT32 whose `install.wim` is split, through the same
+    /// steps as the engines: planned, copied, and validated.
+    fn split_media(dir: &TempDir, own: Option<&dyn Fn(&str) -> String>) -> (PathBuf, Vec<String>) {
+        use winmedia::tests::{assert_parts_rebuild, split_fixture_wim, SMALL_SPLIT};
+
+        let wim = split_fixture_wim();
+        let mut nodes = vec![
+            Node::File("bootmgr", 1000),
+            Node::Dir(
+                "sources",
+                vec![
+                    Node::File("boot.wim", 5000),
+                    Node::Bytes("install.wim", wim.bytes.clone()),
+                ],
+            ),
+            Node::Dir(
+                "efi",
+                vec![Node::Dir("boot", vec![Node::File("bootx64.efi", 4096)])],
+            ),
+        ];
+        if let Some(own) = own {
+            let text = own(&hex(&md5_of(&wim.bytes)));
+            nodes.push(Node::Bytes("md5sum.txt", text.into_bytes()));
+        }
+        let (mut iso, listing) = image(dir, nodes);
+        winmedia::TEST_SPLIT_LIMITS.with(|limits| limits.set(Some(SMALL_SPLIT)));
+        let copy_plan = winmedia::plan_copy(
+            &mut iso,
+            &listing,
+            rufust_core::plan::FileSystem::Fat32,
+            4096,
+            1 << 30,
+        );
+        winmedia::TEST_SPLIT_LIMITS.with(|limits| limits.set(None));
+        let copy_plan = copy_plan.expect("copy plan");
+        let mut log = Vec::new();
+        let planned =
+            crate::engine::plan_validation(&listing, copy_plan.split.as_ref(), false, &mut |_| {})
+                .expect("validation plan");
+        let root = dir.0.join("volume");
+        std::fs::create_dir(&root).expect("volume");
+        let cancel = CancellationToken::new();
+        let (mut copies, _) = winmedia::copy_listing_with(
+            &mut iso,
+            &listing,
+            &copy_plan,
+            &root,
+            &cancel,
+            winmedia::CopyOptions { md5: true },
+            &mut |_, _| {},
+        )
+        .expect("copy");
+        finalize(&root, &planned, &mut copies, &mut |line| log.push(line)).expect("finalize");
+        winmedia::verify_copies(&copies, &root, &root, &cancel, &mut |_| {}).expect("verify");
+        let split = copy_plan.split.expect("split");
+        let parts: Vec<_> = (0..split.plan.part_count())
+            .map(|index| std::fs::read(root.join(split.part_path(index))).expect("part"))
+            .collect();
+        assert!(parts.len() >= 4);
+        assert_parts_rebuild(&parts, &wim);
+        assert!(!root.join("sources/install.wim").exists());
+        (root, log)
+    }
+
+    fn part_names(root: &Path) -> Vec<String> {
+        (1..)
+            .map(|number| {
+                format!(
+                    "sources/{}",
+                    rufust_image::wim_split::part_name("install", number)
+                )
+            })
+            .take_while(|name| root.join(name).is_file())
+            .collect()
+    }
+
     #[test]
-    fn list_lines_are_parsed_like_md5sum_does() {
-        assert_eq!(
-            parse_line("d41d8cd98f00b204e9800998ecf8427e  ./a/b"),
-            Some("a/b")
+    fn a_generated_list_has_the_parts_of_a_split_install_wim() {
+        let dir = TempDir::new("split-generated");
+        let (root, log) = split_media(&dir, None);
+        let mut wanted = vec!["bootmgr".to_owned(), "sources/boot.wim".to_owned()];
+        wanted.extend(part_names(&root));
+        wanted.push("efi/boot/bootx64_original.efi".to_owned());
+        assert_eq!(validated(&root), wanted);
+        assert!(!log.iter().any(|line| line.contains("WARNING")), "{log:?}");
+    }
+
+    #[test]
+    fn an_images_own_list_gets_the_parts_of_a_split_install_wim() {
+        let dir = TempDir::new("split-own");
+        // As Rufus or Rufust leave a list, so with a total of its own, and
+        // with the split file last and no line break after it.
+        let own = |wim: &str| {
+            format!(
+                "# md5sum_totalbytes = 0x1234\r\n\
+                 {}  ./bootmgr\r\n\
+                 {} *EFI/BOOT/BOOTX64.EFI\r\n\
+                 {}  ./sources/boot.wim\r\n\
+                 {wim}  ./sources/install.wim\r\n\
+                 {wim}  ./Sources/Install.WIM",
+                fixture_sum(1000),
+                fixture_sum(4096),
+                fixture_sum(5000).to_uppercase(),
+            )
+        };
+        let (root, log) = split_media(&dir, Some(&own));
+        // Names as the list has them; compare without their case, and read the
+        // files by the names on the volume.
+        let text = std::fs::read_to_string(root.join("md5sum.txt")).expect("list");
+        assert!(
+            text.contains(" *EFI/BOOT/BOOTX64_original.efi\r\n"),
+            "{text}"
         );
+        assert!(!text.to_lowercase().contains("install.wim"), "{text}");
+        assert_eq!(text.matches("md5sum_totalbytes").count(), 1, "{text}");
+        let parts = part_names(&root);
+        let listed: Vec<_> = split_lines(text.as_bytes())
+            .filter_map(|(line, _)| match parse_line(line) {
+                Line::Entry { hash, path } => Some((
+                    String::from_utf8_lossy(&line[hash..hash + 32]).to_lowercase(),
+                    String::from_utf8_lossy(&line[path..]).into_owned(),
+                )),
+                Line::Malformed => panic!("{text}"),
+                _ => None,
+            })
+            .collect();
         assert_eq!(
-            parse_line("d41d8cd98f00b204e9800998ecf8427e *./a/b\r"),
-            Some("a/b")
+            listed[3..]
+                .iter()
+                .map(|(_, name)| name.clone())
+                .collect::<Vec<_>>(),
+            parts
         );
+        let mut total = 1000 + 4096 + 5000;
+        for (sum, name) in &listed[3..] {
+            let bytes = std::fs::read(root.join(name)).expect("part");
+            assert_eq!(*sum, hex(&md5_of(&bytes)), "{name}");
+            total += bytes.len();
+        }
+        assert!(
+            text.starts_with(&format!("# md5sum_totalbytes = 0x{total:x}\n")),
+            "{text}"
+        );
+        for part in &parts {
+            assert!(log.iter().any(|line| *line == format!("● {part}")));
+        }
+        assert!(!log.iter().any(|line| line.contains("WARNING")), "{log:?}");
+    }
+
+    /// A Linux image with its own list, finalized after `change`.
+    fn own_list_media(
+        dir: &TempDir,
+        list: Vec<u8>,
+        change: &mut dyn FnMut(&Path, &mut Vec<CopiedFile>),
+    ) -> (PathBuf, Vec<String>, Vec<CopiedFile>) {
+        let (mut iso, listing) = image(
+            dir,
+            vec![
+                Node::File("setup.exe", 700),
+                Node::Dir("casper", vec![Node::File("vmlinuz", 6000)]),
+                Node::Dir(
+                    "efi",
+                    vec![Node::Dir("boot", vec![Node::File("bootx64.efi", 4096)])],
+                ),
+                Node::Bytes("md5sum.txt", list),
+            ],
+        );
+        let root = dir.0.join("volume");
+        std::fs::create_dir(&root).expect("volume");
+        let mut copies = copy(&mut iso, &listing, &root, true);
+        change(&root, &mut copies);
+        let mut log = Vec::new();
+        finalize(
+            &root,
+            &plan(&listing, None, false).expect("plan"),
+            &mut copies,
+            &mut |line| log.push(line),
+        )
+        .expect("finalize");
+        winmedia::verify_copies(
+            &copies,
+            &root,
+            &root,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .expect("verify");
+        (root, log, copies)
+    }
+
+    #[test]
+    fn a_sound_linux_list_passes_without_a_warning() {
+        let dir = TempDir::new("sound");
+        let list = format!(
+            "{}  ./casper/vmlinuz\n{}  ./efi/boot/bootx64.efi\n",
+            fixture_sum(6000),
+            fixture_sum(4096)
+        );
+        let (root, log, _) = own_list_media(&dir, list.into_bytes(), &mut |_, _| {});
+        // setup.exe was not in the image's list, and is not put there.
         assert_eq!(
-            parse_line("d41d8cd98f00b204e9800998ecf8427e  plain"),
-            Some("plain")
+            validated(&root),
+            ["casper/vmlinuz", "efi/boot/bootx64_original.efi"]
         );
-        assert_eq!(parse_line("# md5sum_totalbytes = 0x10"), None);
-        assert_eq!(parse_line("d41d8cd98f00b204e9800998ecf8427z  ./a"), None);
-        assert_eq!(parse_line(""), None);
+        assert!(!log.iter().any(|line| line.contains("WARNING")), "{log:?}");
+    }
+
+    #[test]
+    fn lines_the_validator_would_reject_the_list_for_become_comments() {
+        let dir = TempDir::new("malformed");
+        let mut list = b"\xef\xbb\xbf".to_vec();
+        list.extend_from_slice(
+            format!(
+                "{vmlinuz}  ./casper/vmlinuz\n\
+                 MD5 (casper/vmlinuz) = {vmlinuz}\n\
+                 \n\
+                 {loader} efi/boot/bootx64.efi\r\n\
+                 {loader}  ./bell\x07\n\
+                 {loader}  ./{long}\n\
+                 {loader}  ./md5sum.txt\n\
+                 {loader}  ./ldlinux.sys\n\
+                 {loader}",
+                vmlinuz = fixture_sum(6000),
+                loader = fixture_sum(4096),
+                long = "x".repeat(MAX_LISTED_PATH),
+            )
+            .as_bytes(),
+        );
+        let (root, log, _) = own_list_media(&dir, list, &mut |root, _| {
+            std::fs::write(root.join("ldlinux.sys"), b"not patched yet").expect("ldlinux.sys");
+        });
+        assert_eq!(
+            validated(&root),
+            ["casper/vmlinuz", "efi/boot/bootx64_original.efi"]
+        );
+        let text = std::fs::read(root.join("md5sum.txt")).expect("list");
+        let text = String::from_utf8_lossy(&text);
+        // Nothing that was commented out is lost.
+        assert!(text.contains("\n# MD5 (casper/vmlinuz) = "), "{text}");
+        assert!(text.contains("./bell?\n"), "{text}");
+        assert!(
+            log.iter()
+                .any(|line| line.contains("invalid lines of the image's md5sum.txt (4)")),
+            "{log:?}"
+        );
+        assert!(
+            log.iter()
+                .any(|line| line.ends_with("final sums: md5sum.txt, ldlinux.sys")),
+            "{log:?}"
+        );
+    }
+
+    #[test]
+    fn a_list_the_validator_cannot_read_leaves_the_media_as_copied() {
+        for (name, list, why) in [
+            (
+                "self-only",
+                format!("{}  ./md5sum.txt\n", fixture_sum(6000)),
+                "no line the validator can read",
+            ),
+            (
+                "bsd",
+                format!("MD5 (casper/vmlinuz) = {}\n", fixture_sum(6000)),
+                "no line the validator can read",
+            ),
+            (
+                "long",
+                format!("{}  ./casper/vmlinuz\n", fixture_sum(6000)) + &"\n".repeat(MAX_LIST_LINES),
+                "too many lines",
+            ),
+        ] {
+            let dir = TempDir::new(name);
+            let (root, log, _) = own_list_media(&dir, list.clone().into_bytes(), &mut |_, _| {});
+            assert!(
+                log.iter()
+                    .any(|line| line.contains(why) && line.contains("not installed")),
+                "{log:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("md5sum.txt")).expect("list"),
+                list
+            );
+            assert!(!root.join("efi/boot/bootx64_original.efi").exists());
+        }
+    }
+
+    #[test]
+    fn a_listed_file_that_moved_aside_is_listed_where_it_is() {
+        let dir = TempDir::new("displaced");
+        let list = format!(
+            "{}  ./setup.exe\n{}  ./casper/vmlinuz",
+            fixture_sum(700),
+            fixture_sum(6000)
+        );
+        let (root, _, _) = own_list_media(&dir, list.into_bytes(), &mut |root, copies| {
+            // As the Setup wrapper goes in: setup.exe becomes setup.dll.
+            std::fs::rename(root.join("setup.exe"), root.join("setup.dll")).expect("rename");
+            let setup = copies
+                .iter_mut()
+                .find(|copy| copy.path.ends_with("setup.exe"))
+                .expect("setup.exe");
+            setup.path = root.join("setup.dll");
+            setup.list_as = Some("setup.dll".into());
+            winmedia::add_file(root, "setup.exe", b"wrapper", copies).expect("wrapper");
+        });
+        assert_eq!(
+            validated(&root),
+            ["setup.exe", "casper/vmlinuz", "setup.dll"]
+        );
+    }
+
+    /// Every file under `root` with its content.
+    fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let (mut pending, mut files) = (vec![root.to_owned()], Vec::new());
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(directory).expect("directory") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    let bytes = std::fs::read(&path).expect("file");
+                    files.push((path, bytes));
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    /// Finalize media of two loaders while the write of `failing` breaks off
+    /// half way: the error comes out and the media is as it was.
+    fn fails_whole(name: &str, own: bool, failing: &str) {
+        let dir = TempDir::new(name);
+        let mut nodes = windows_nodes();
+        if own {
+            let list = format!("{}  ./bootmgr\n", fixture_sum(1000));
+            nodes.push(Node::Bytes("md5sum.txt", list.into_bytes()));
+        }
+        let (mut iso, listing) = image(&dir, nodes);
+        let root = dir.0.join("volume");
+        std::fs::create_dir(&root).expect("volume");
+        let mut copies = copy(&mut iso, &listing, &root, true);
+        let describe = |copies: &[CopiedFile]| -> Vec<_> {
+            copies
+                .iter()
+                .map(|copy| (copy.path.clone(), copy.sha256, copy.list_as.clone()))
+                .collect()
+        };
+        let (media, records) = (snapshot(&root), describe(&copies));
+        let mut log = Vec::new();
+        let error = finalize_with(
+            &root,
+            &plan(&listing, None, false).expect("plan"),
+            &mut copies,
+            &mut |line| log.push(line),
+            &mut |path, bytes, records| {
+                if path.ends_with(failing) {
+                    std::fs::write(path, &bytes[..bytes.len() / 2])?;
+                    return Err(HelperError::Operation("disk full".into()));
+                }
+                write_new(&root, path, bytes, records)
+            },
+        )
+        .expect_err("a write fails")
+        .to_string();
+        assert!(error.contains("disk full"), "{error}");
+        assert!(!error.contains("could not be put back"), "{error}");
+        assert_eq!(snapshot(&root), media, "{failing}");
+        assert_eq!(describe(&copies), records, "{failing}");
+        assert!(
+            log.iter()
+                .any(|line| line == "Put back: efi/boot/bootia32.efi"),
+            "{log:?}"
+        );
+    }
+
+    #[test]
+    fn a_failure_anywhere_puts_every_loader_back() {
+        // ia32 goes first, so it is in place when x64 fails.
+        fails_whole("undo-second", false, "bootx64.efi");
+        fails_whole("undo-generated", false, "md5sum.txt");
+        fails_whole("undo-own", true, "md5sum.txt.rufust-new");
+    }
+
+    #[test]
+    fn a_stray_list_is_refused_and_kept() {
+        let dir = TempDir::new("stray");
+        let (mut iso, listing) = image(&dir, windows_nodes());
+        let root = dir.0.join("volume");
+        std::fs::create_dir(&root).expect("volume");
+        let mut copies = copy(&mut iso, &listing, &root, true);
+        std::fs::write(root.join("md5sum.txt"), b"someone else's").expect("stray");
+        let media = snapshot(&root);
+        let error = finalize(
+            &root,
+            &plan(&listing, None, false).expect("plan"),
+            &mut copies,
+            &mut |_| {},
+        )
+        .expect_err("not Rufust's to replace")
+        .to_string();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(snapshot(&root), media);
+    }
+
+    #[test]
+    fn a_name_the_validator_cannot_read_is_left_out_and_said() {
+        let dir = TempDir::new("unlistable");
+        let (mut iso, listing) = image(&dir, windows_nodes());
+        let root = dir.0.join("volume");
+        std::fs::create_dir(&root).expect("volume");
+        let mut copies = copy(&mut iso, &listing, &root, true);
+        let long = "n".repeat(MAX_LISTED_PATH);
+        copies[0].list_as = Some(long.clone());
+        let mut log = Vec::new();
+        finalize(
+            &root,
+            &plan(&listing, None, false).expect("plan"),
+            &mut copies,
+            &mut |line| log.push(line),
+        )
+        .expect("finalize");
+        assert!(!validated(&root).contains(&"bootmgr".to_owned()));
+        assert!(
+            log.iter()
+                .any(|line| line.contains("cannot read their names") && line.ends_with(&long)),
+            "{log:?}"
+        );
+    }
+
+    #[test]
+    fn list_lines_are_parsed_like_the_validator_does() {
+        const SUM: &str = "d41d8cd98f00b204e9800998ecf8427e";
+        let path = |line: &str| match parse_line(line.as_bytes()) {
+            Line::Entry { hash, path } => {
+                assert_eq!(&line[hash..hash + 32], SUM);
+                Some(line[path..].to_owned())
+            }
+            _ => None,
+        };
+        for line in ["  ./a/b", " *./a/b", " ./a/b", "\t./a/b", "   a/b"] {
+            assert_eq!(path(&format!("{SUM}{line}")).as_deref(), Some("a/b"));
+        }
+        assert_eq!(
+            path(&format!("\u{feff} {SUM}  a b ")).as_deref(),
+            Some("a b ")
+        );
+        let is = |line: &str| parse_line(line.as_bytes());
+        assert_eq!(is("# md5sum_totalbytes = 0x10"), Line::Total);
+        assert_eq!(is("#md5sum_totalbytes=0x10"), Line::Total);
+        assert_eq!(is("# a comment"), Line::Ignored);
+        assert_eq!(is(""), Line::Ignored);
+        assert_eq!(is(" \t"), Line::Ignored);
+        for line in [
+            "d41d8cd98f00b204e9800998ecf8427z  ./a",
+            "d41d8cd98f00b204e9800998ecf8427e",
+            "d41d8cd98f00b204e9800998ecf8427e  ",
+            "d41d8cd98f00b204e9800998ecf8427ef  ./a",
+            "d41d8cd98f00b204e9800998ecf8427e  ./a\tb",
+            "SHA256SUMS",
+        ] {
+            assert_eq!(is(line), Line::Malformed, "{line}");
+        }
+        let lines: Vec<_> = split_lines(b"a\r\nb\rc\n\nd").collect();
+        assert_eq!(
+            lines,
+            [
+                (&b"a"[..], &b"\r\n"[..]),
+                (b"b", b"\r"),
+                (b"c", b"\n"),
+                (b"", b"\n"),
+                (b"d", b"")
+            ]
+        );
         assert_eq!(
             moved_name("EFI/BOOT/BOOTX64.EFI"),
             "EFI/BOOT/BOOTX64_original.efi"
