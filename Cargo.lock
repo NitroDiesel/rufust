@@ -3957,7 +3957,7 @@ dependencies = [
 
 [[package]]
 name = "rufust"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "ashpd",
  "embed-resource",
@@ -3981,7 +3981,7 @@ dependencies = [
 
 [[package]]
 name = "rufust-boot"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "fatfs",
  "rufust-core",
@@ -3991,14 +3991,14 @@ dependencies = [
 
 [[package]]
 name = "rufust-core"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "rufust-downloads"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4008,7 +4008,7 @@ dependencies = [
 
 [[package]]
 name = "rufust-helper"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "bzip2",
  "crc32fast",
@@ -4031,7 +4031,7 @@ dependencies = [
 
 [[package]]
 name = "rufust-helper-protocol"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "rufust-boot",
  "rufust-core",
@@ -4042,11 +4042,11 @@ dependencies = [
 
 [[package]]
 name = "rufust-i18n"
-version = "1.3.0"
+version = "1.3.1"
 
 [[package]]
 name = "rufust-image"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "libc",
  "md-5",
@@ -4058,7 +4058,7 @@ dependencies = [
 
 [[package]]
 name = "rufust-platform"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "rufust-core",
  "windows-sys 0.59.0",
