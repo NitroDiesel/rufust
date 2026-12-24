@@ -205,6 +205,25 @@ fn focus_moves_to_close_when_the_operation_ends_in_the_background() {
     assert_eq!(workbench.presses(), (0, 1));
 }
 
+/// On X11 the modifiers held on return, such as Alt after Alt+Tab, arrive before
+/// any change handler runs. Slint drops the focus when a key arrives while a
+/// hidden control has it, so Close must have it before the window returns.
+#[test]
+fn a_modifier_held_on_return_keeps_the_focus_on_close() {
+    let workbench = Workbench::open();
+    workbench.start_operation();
+    workbench.set_active(false);
+    workbench.finish_operation();
+    let window = workbench.ui.window();
+    let alt = SharedString::from(Key::Alt);
+    window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+    window.dispatch_event(WindowEvent::KeyPressed { text: alt.clone() });
+    window.dispatch_event(WindowEvent::KeyReleased { text: alt });
+    workbench.settle();
+    workbench.press_key(" ");
+    assert_eq!(workbench.presses(), (0, 1));
+}
+
 /// Issue #50: Cancel and Close share a place, so the release landed on Close
 /// and quit Rufust.
 #[test]

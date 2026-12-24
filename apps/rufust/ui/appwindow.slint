@@ -47,10 +47,12 @@ export component AppWindow inherits Window {
     changed start-flow => { if !root.start-flow && !root.modal-open { start-button.focus-button(); } }
     // Focus Cancel after the footer settles rather than from a conditional
     // button's init hook, which runs while the outer layout cache is locked.
-    // Cancel hands the focus to Close when the operation ends.
+    // Cancel hands the focus to Close when the operation ends, even while the
+    // window is inactive: Slint drops the focus if the window returns with it
+    // on the hidden Cancel and a key arrives before a change handler runs.
     changed is-busy => {
         if root.is-busy && !root.modal-open { cancel-button.focus-button(); }
-        if !root.is-busy && cancel-button.has-keyboard-focus { close-button.focus-button(); }
+        if !root.is-busy && cancel-button.owns-focus { close-button.focus-button(); }
     }
 
     // —— Bound state from Rust ——
@@ -626,12 +628,6 @@ export component AppWindow inherits Window {
                             text: root.is-cancelling ? "Cancelling…" : "Cancel";
                             danger: true;
                             enabled: root.is-busy && !root.modal-open && !root.is-cancelling;
-                            // An inactive window has no focused control. Slint
-                            // returns the focus here even if the operation
-                            // ended while the user was in another window.
-                            changed has-keyboard-focus => {
-                                if self.has-keyboard-focus && !root.is-busy { close-button.focus-button(); }
-                            }
                             clicked => { root.cancel-clicked(); }
                         }
                         close-button := WorkbenchButton {
