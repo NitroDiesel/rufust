@@ -18,19 +18,72 @@ Debian/Ubuntu, Fedora, and Windows 10/11 (x64). Feature parity means
 implementing an upstream concept safely on each platform; it does not mean exposing a control before its full operation
 is implemented and verified.
 
-## Current baseline: 1.3.1
+## Current baseline: 1.3.2
 
-Version 1.3.1 is the continuation baseline. Its public installers belong in the
-[v1.3.1 release](https://github.com/NitroDiesel/rufust/releases/tag/v1.3.1).
+Version 1.3.2 is the continuation baseline. Its public installers belong in the
+[v1.3.2 release](https://github.com/NitroDiesel/rufust/releases/tag/v1.3.2).
 
-### Changes in 1.3.1
+### Changes in 1.3.2
 
-- Windows now consumes complete Zstandard streams with ruzstd 0.9.1 and
-  attempts a disk flush on interrupted raw copies. Both platforms recognize
-  LZMA. The analyzer and both writers use `rufust_image::Compression`.
-  XZ and LZMA have a 256 MiB decoder limit. Shared single-member ZIP
-  checks live in `zip_image.rs`. The Linux ZIP decoder runs as the invoking
-  user. Keep archive integrity tests separate from the device read-back test.
+- Starting an operation no longer panics with Slint's "Recursion detected"
+  ([#49](https://github.com/NitroDiesel/rufust/issues/49)). In 1.3.1 the
+  confirmation launched the worker, then the window crashed while it showed
+  Cancel.
+- Cancel and Close are two permanent buttons. A press on Cancel released after
+  the operation ends cannot reach Close
+  ([#50](https://github.com/NitroDiesel/rufust/issues/50)). Only the first fix
+  for #49 had that defect, and no release contained it.
+- Keyboard focus moves from Cancel to Close when an operation ends, even while
+  the window is in the background. The rules are under "UI and product
+  behavior", and `ui_tests.rs` covers them on Slint's headless backend.
+
+If the window's process dies during an operation, the outcome depends on the
+backend. A udisks2 job is a thread of that process and ends with it, though
+udisksd may finish a call it already received. The Windows worker exits if it
+has no request yet, and treats the closed control pipe as a cancellation after
+that. pkexec asks the kernel to end it with its parent, so a crash at the
+password prompt starts nothing. Once authorized, the helper gets no
+cancellation and ignores failed event writes, so it runs to the end.
+
+### Verification for 1.3.2
+
+Local Windows checks covered the locked workspace tests, including the seven
+headless UI tests, Slint accessibility in a standard desktop session, and
+Clippy for Windows and the Linux GNU target. Cargo audit reported no unsound
+or yanked packages and the same 13 unmaintained package warnings. CI passed
+the native Linux jobs, the Windows VHD tests and the package builds on
+[#51](https://github.com/NitroDiesel/rufust/pull/51). The notes on a dead
+window come from reading the code, not from a test. No release build was made
+locally and no USB drive was written for this release. These checks do not
+establish physical USB performance or firmware compatibility.
+
+### Earlier releases
+
+1.2.0 is the first release with Windows support (below); 1.2.1 limits the
+device warning to unusual targets and names the reason; 1.2.2 hardens the
+Windows worker (System32-only DLLs, static C runtime, disk rechecks before
+every write, never the drive Rufust runs from) and adds portable settings;
+1.3.0 adds FreeDOS and ISO file-copy media, the FAT32 `install.wim` split,
+and the Rufus 4.16 options listed under "Changes in 1.3.0" in
+[`CAPABILITIES.md`](CAPABILITIES.md); 1.3.1 corrects LZMA, Zstandard and ZIP
+image writes, refuses targets with active swap, adds details to the
+confirmation, and makes checksums cancellable. Release notes live in the
+publish step of `.github/workflows/release.yml`. Include only changes in that
+version. Keep each list item on one line because GitHub displays every line
+break. The project was
+named Rufus Linux (`rufus-linux`) up to 1.0.1; 1.1.0 renamed it to Rufust
+everywhere. Its packages replace `rufus-linux`, and the desktop app
+still reads preferences from `~/.config/rufus-linux` until it saves its own.
+Release titles are `v<version>`. [`PARITY.md`](PARITY.md) tracks every
+upstream Rufus feature and the order in which the rest will land.
+
+These rules from 1.3.1 still apply:
+
+- The analyzer and both writers use `rufust_image::Compression`. XZ and LZMA
+  have a 256 MiB decoder limit. Windows consumes complete Zstandard streams
+  with ruzstd. Shared single-member ZIP checks live in `zip_image.rs`, and the
+  Linux ZIP decoder runs as the invoking user. Keep archive integrity tests
+  separate from the device read-back test.
 - Linux discovery and revalidation include active swap from `/proc/swaps`.
   Rufust refuses that target and leaves swap enabled. The fallback DD path
   holds one kernel-exclusive handle for the surface test, write, flush,
@@ -45,40 +98,12 @@ Version 1.3.1 is the continuation baseline. Its public installers belong in the
   before each format attempt and flushes failed copies while locks are held.
 - Confirmation includes the current partition count or an unavailable
   indication, the write mode and boot code. Removing the selected device
-  requires another explicit choice. Checksum jobs are cancellable and tied
-  to the selected file. The results dialog offers selectable text and Copy all.
+  requires another explicit choice. Checksum jobs are tied to the selected
+  file.
 - Run `cargo audit --deny unsound --deny yanked` after dependency changes.
   The dependency workflow also runs weekly. Review unmaintained dependencies
-  separately when upgrading Slint or the Linux D-Bus stack.
-
-### Verification after the review
-
-Local Windows checks covered the locked workspace tests, Slint accessibility
-in a standard desktop session, and Clippy for Windows and the Linux GNU
-target with Rust 1.88. Cargo audit reported no known vulnerabilities,
-unsound or yanked packages and 13 unmaintained package warnings. The
-remaining warnings concern transitive dependencies. Recheck them at each
-dependency upgrade. Native Linux execution, elevated Windows VHD tests
-and release builds run separately in CI. These checks do not establish
-physical USB performance or firmware compatibility.
-
-### Earlier releases
-
-1.2.0 is the first release with Windows support (below); 1.2.1 limits the
-device warning to unusual targets and names the reason; 1.2.2 hardens the
-Windows worker (System32-only DLLs, static C runtime, disk rechecks before
-every write, never the drive Rufust runs from) and adds portable settings;
-1.3.0 adds FreeDOS and ISO file-copy media, the FAT32 `install.wim` split,
-and the Rufus 4.16 options listed under "Changes in 1.3.0" in
-[`CAPABILITIES.md`](CAPABILITIES.md). Release notes live in the publish step
-of `.github/workflows/release.yml`. Include only changes in that version.
-Keep each list item on one line because GitHub displays every line break.
-The project was
-named Rufus Linux (`rufus-linux`) up to 1.0.1; 1.1.0 renamed it to Rufust
-everywhere. Its packages replace `rufus-linux`, and the desktop app
-still reads preferences from `~/.config/rufus-linux` until it saves its own.
-Release titles are `v<version>`. [`PARITY.md`](PARITY.md) tracks every
-upstream Rufus feature and the order in which the rest will land.
+  separately when upgrading Slint or the Linux D-Bus stack. Recheck the 13
+  known warnings, all transitive, at each dependency upgrade.
 
 Completed product work includes:
 

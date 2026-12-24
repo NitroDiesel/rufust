@@ -20,7 +20,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  PACKAGE_VERSION: 1.3.1
+  PACKAGE_VERSION: 1.3.2
 
 jobs:
   debian:
@@ -426,16 +426,10 @@ jobs:
           # Include only changes in this version. Keep each list item
           # on one line because GitHub displays every line break.
           cat > /tmp/release-notes.md <<'EOF'
-          ## What's new in 1.3.1
+          ## What's new in 1.3.2
 
-          - Fixed incorrect writes of `.lzma` images on both platforms and incomplete writes of multi-frame Zstandard images on Windows. **Recreate affected drives made with 1.3.0, even if verification passed.**
-          - Added Zstandard checksum checks on Windows, stricter ZIP validation and a 256 MiB memory limit for XZ and LZMA decoding.
-          - Improved free-space estimates and fixed UEFI validation for split Windows installer files.
-          - Added the write mode, boot code and partition count to the confirmation dialog. Removing the selected drive now requires a new selection.
-          - Linux now blocks writes to drives with active swap and keeps exclusive access through DD verification.
-          - Windows now requests elevation only for disk operations, rechecks the disk before retrying a format and attempts to flush interrupted writes.
-          - Added cancellable checksum calculations and a Copy all button for results.
-          - Improved keyboard navigation, dialog focus and scrolling on small screens.
+          - Fixed a crash that closed Rufust 1.3.1 right after you confirmed a write or format (#49, thanks @byrizki). **If this happened to you, treat the drive as unfinished and write or format it again with 1.3.2.**
+          - Keyboard focus now moves to Cancel when an operation starts. When the operation ends, focus moves from Cancel to Close, even if Rufust is in the background.
           EOF
 
           if gh release view "$tag" \

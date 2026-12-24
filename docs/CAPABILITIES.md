@@ -93,6 +93,12 @@ Blocked only on Windows: ext2/3/4 creation (no Windows formatter) and ReFS
 creation (only Pro for Workstations, Enterprise, and Server editions allow it,
 through VDS).
 
+## Changes in 1.3.2
+
+No capability changed. Starting a write or format no longer crashes the window
+right after the confirmation, and keyboard focus moves from Cancel to Close
+when an operation ends.
+
 ## Changes in 1.3.1
 
 - Windows writes every frame of a Zstandard image. Both platforms decode

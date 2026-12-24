@@ -1,3 +1,11 @@
+rufust (1.3.2-1) unstable; urgency=medium
+
+  * Fix a crash that closed Rufust right after confirming a write or format.
+  * Move keyboard focus from Cancel to Close when an operation ends, even
+    while the window is in the background.
+
+ -- Rufust contributors <rufust@users.noreply.github.com>  Thu, 24 Dec 2026 22:30:00 +0800
+
 rufust (1.3.1-1) unstable; urgency=medium
 
   * Decode LZMA disk images and check ZIP sizes and checksums.
