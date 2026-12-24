@@ -26,6 +26,14 @@
   </replaces>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.3.2" date="2026-12-24">
+      <description>
+        <p>Rufust no longer crashes right after you confirm a write or
+        format. If 1.3.1 closed this way, write or format the drive again.
+        Keyboard focus moves from Cancel to Close when an operation ends,
+        even while the window is in the background.</p>
+      </description>
+    </release>
     <release version="1.3.1" date="2026-12-20">
       <description>
         <p>Rufust now decodes LZMA disk images, checks ZIP integrity and

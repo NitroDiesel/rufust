@@ -1,5 +1,5 @@
 Name:           rufust
-Version:        1.3.1
+Version:        1.3.2
 Release:        1%{?dist}
 Summary:        Format and create bootable USB drives
 License:        GPL-3.0-or-later
@@ -58,6 +58,10 @@ done
 %{_datadir}/icons/hicolor/*/apps/io.github.nitrodiesel.rufust.png
 
 %changelog
+* Thu Dec 24 2026 Rufust contributors - 1.3.2-1
+- Fix a crash that closed Rufust right after confirming a write or format
+- Move keyboard focus from Cancel to Close when an operation ends
+
 * Sun Dec 20 2026 Rufust contributors - 1.3.1-1
 - Decode LZMA disk images and check ZIP sizes and checksums
 - Refuse active swap and retain exclusive access for DD writes
