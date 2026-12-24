@@ -45,6 +45,11 @@ export component AppWindow inherits Window {
         if !root.show-checksums && !root.modal-open { checksum-tool.focus-button(); }
     }
     changed start-flow => { if !root.start-flow && !root.modal-open { start-button.focus-button(); } }
+    // Focus Cancel after the footer settles rather than from a conditional
+    // button's init hook, which runs while the outer layout cache is locked.
+    changed is-busy => {
+        if root.is-busy && !root.modal-open { close-or-cancel.focus-button(); }
+    }
 
     // —— Bound state from Rust ——
     in-out property <bool> dark-mode <=> Theme.dark-mode;
@@ -75,7 +80,6 @@ export component AppWindow inherits Window {
     property <bool> can-configure: !root.is-busy && !root.image-inspecting && !root.modal-open;
     property <bool> uses-image: root.boot-selection == "Disk or ISO image"
         || root.boot-selection == "Windows To Go";
-    property <bool> cancel-had-focus: false;
 
     in-out property <[string]> partition-choices;
     in-out property <string> partition-scheme: "GPT";
@@ -609,24 +613,17 @@ export component AppWindow inherits Window {
                         }
                     }
                     Rectangle { horizontal-stretch: 1; }
-                    // Cancel and Close trade places, so each passes keyboard
-                    // focus to the other instead of dropping it.
-                    if root.is-busy: WorkbenchButton {
-                        text: root.is-cancelling ? "Cancelling…" : "Cancel";
-                        danger: true;
-                        enabled: !root.modal-open && !root.is-cancelling;
-                        initial-focus: !root.modal-open;
-                        changed has-keyboard-focus => {
-                            if self.has-keyboard-focus { root.cancel-had-focus = true; }
-                            else if !root.is-cancelling { root.cancel-had-focus = false; }
+                    // Cancel and Close share one control so focus stays on it
+                    // across the switch instead of invoking focus() from a
+                    // conditional child's init during layout measurement.
+                    close-or-cancel := WorkbenchButton {
+                        text: root.is-busy ? (root.is-cancelling ? "Cancelling…" : "Cancel") : "Close";
+                        danger: root.is-busy;
+                        enabled: !root.modal-open && !(root.is-busy && root.is-cancelling);
+                        clicked => {
+                            if root.is-busy { root.cancel-clicked(); }
+                            else { root.close-clicked(); }
                         }
-                        clicked => { root.cancel-clicked(); }
-                    }
-                    if !root.is-busy: WorkbenchButton {
-                        text: "Close";
-                        enabled: !root.modal-open;
-                        initial-focus: root.cancel-had-focus && !root.modal-open;
-                        clicked => { root.close-clicked(); }
                     }
                     start-button := WorkbenchButton {
                         text: root.uses-image ? "Write image" : "Format device";
