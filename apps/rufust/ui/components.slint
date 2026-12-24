@@ -241,7 +241,9 @@ export component WorkbenchButton inherits Rectangle {
     in property <bool> in-scroll: false;
     // Names an icon-only button for sighted users.
     in property <string> tip: "";
-    out property <bool> has-keyboard-focus: button-focus.has-focus;
+    // The window's focused control, also while the window is inactive;
+    // `has-focus` is false then.
+    out property <bool> owns-focus: false;
     in property <string> accessible-name: text;
     callback clicked;
 
@@ -335,12 +337,16 @@ export component WorkbenchButton inherits Rectangle {
         focus-on-click: root.enabled;
         focus-on-tab-navigation: root.enabled;
         focus-gained(reason) => {
+            root.owns-focus = true;
             if reason == FocusReason.tab-navigation { root.offer-tip(true); }
             if root.in-scroll && reason != FocusReason.programmatic {
                 Traversal.reveal(touch.absolute-position.y, root.height);
             }
         }
-        focus-lost(reason) => { Tip.withdraw(root.tip); }
+        focus-lost(reason) => {
+            if reason != FocusReason.window-activation { root.owns-focus = false; }
+            Tip.withdraw(root.tip);
+        }
         key-pressed(event) => {
             if !root.enabled { return reject; }
             if event.text == " " || event.text == "\n" {

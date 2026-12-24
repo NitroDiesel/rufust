@@ -47,8 +47,12 @@ export component AppWindow inherits Window {
     changed start-flow => { if !root.start-flow && !root.modal-open { start-button.focus-button(); } }
     // Focus Cancel after the footer settles rather than from a conditional
     // button's init hook, which runs while the outer layout cache is locked.
+    // Cancel hands the focus to Close when the operation ends, even while the
+    // window is inactive: Slint drops the focus if the window returns with it
+    // on the hidden Cancel and a key arrives before a change handler runs.
     changed is-busy => {
-        if root.is-busy && !root.modal-open { close-or-cancel.focus-button(); }
+        if root.is-busy && !root.modal-open { cancel-button.focus-button(); }
+        if !root.is-busy && cancel-button.owns-focus { close-button.focus-button(); }
     }
 
     // —— Bound state from Rust ——
@@ -613,16 +617,24 @@ export component AppWindow inherits Window {
                         }
                     }
                     Rectangle { horizontal-stretch: 1; }
-                    // Cancel and Close share one control so focus stays on it
-                    // across the switch instead of invoking focus() from a
-                    // conditional child's init during layout measurement.
-                    close-or-cancel := WorkbenchButton {
-                        text: root.is-busy ? (root.is-cancelling ? "Cancelling…" : "Cancel") : "Close";
-                        danger: root.is-busy;
-                        enabled: !root.modal-open && !(root.is-busy && root.is-cancelling);
-                        clicked => {
-                            if root.is-busy { root.cancel-clicked(); }
-                            else { root.close-clicked(); }
+                    // Cancel and Close share a place, not a control: a press
+                    // that began on Cancel must not click Close when the
+                    // operation ends before the release. Both always exist, so
+                    // `changed is-busy` can move the focus between them.
+                    Rectangle {
+                        width: root.is-busy ? cancel-button.min-width : close-button.min-width;
+                        cancel-button := WorkbenchButton {
+                            visible: root.is-busy;
+                            text: root.is-cancelling ? "Cancelling…" : "Cancel";
+                            danger: true;
+                            enabled: root.is-busy && !root.modal-open && !root.is-cancelling;
+                            clicked => { root.cancel-clicked(); }
+                        }
+                        close-button := WorkbenchButton {
+                            visible: !root.is-busy;
+                            text: "Close";
+                            enabled: !root.is-busy && !root.modal-open;
+                            clicked => { root.close-clicked(); }
                         }
                     }
                     start-button := WorkbenchButton {

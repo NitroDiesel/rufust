@@ -335,6 +335,20 @@ these resolved decisions:
   spacer; Slint then gives the spacer zero width and centers everything;
 - normalized 36-pixel action buttons and 13-pixel action labels, with visible
   focus rings and Space/Enter activation;
+- never call `focus()` from the `init` of a conditional element inside a
+  measured layout: Slint creates it while it measures, `focus()` reads the same
+  layout, and Slint panics with "Recursion detected"
+  ([#49](https://github.com/NitroDiesel/rufust/issues/49)). Move focus from a
+  `changed` handler;
+- never let one button change its action while it can be pressed: the release
+  runs the new action
+  ([#50](https://github.com/NitroDiesel/rufust/issues/50)). Cancel and Close are
+  two permanent buttons that swap `visible`, and `changed is-busy` moves the
+  focus between them. Move it at once, even while the window is inactive: on
+  X11 a held modifier arrives with the window's return, before any `changed`
+  handler, and Slint drops the focus if a hidden control has it. `has-focus` is
+  false in an inactive window, so test `owns-focus` instead. `ui_tests.rs`
+  covers these rules without a desktop;
 - Log, About, Checksums, ISO mode, Windows customization, silent install and destructive confirmation overlays block all interaction with
   the workbench, support Escape, and give initial focus to the safe action;
 - essential status text and badges share a centerline, and progress uses one

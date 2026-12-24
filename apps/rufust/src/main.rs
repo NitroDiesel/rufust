@@ -16,6 +16,8 @@ mod session_log;
 mod settings;
 mod shortcuts;
 mod state;
+#[cfg(test)]
+mod ui_tests;
 mod units;
 mod window_events;
 mod wue;

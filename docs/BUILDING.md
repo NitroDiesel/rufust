@@ -40,10 +40,11 @@ The desktop pins the winit backend to the same version as Slint. The first
 OpenGL drawable. Keep the Rust initial dimensions and Slint preferred
 dimensions together when changing the default window size.
 
-Slint is pinned to 1.15.1 (`slint`, `i-slint-backend-winit`, `slint-build`, and
-`i-slint-common`, all with `=`), with AccessKit accessibility enabled. Slint
-1.9.2's AccessKit aborted the app when a dialog opened while a screen reader or
-other assistive technology was reading the window
+Slint is pinned to 1.15.1 (`slint`, `i-slint-backend-winit`, `slint-build`,
+`i-slint-common`, and `i-slint-backend-testing` for the tests, all with `=`),
+with AccessKit accessibility enabled. Slint 1.9.2's AccessKit aborted the app
+when a dialog opened while a screen reader or other assistive technology was
+reading the window
 ([#40](https://github.com/NitroDiesel/rufust/issues/40)). On Linux, Slint finds
 fonts through fontconfig; the `fontconfig-dlopen` feature of `i-slint-common`
 loads `libfontconfig.so.1` at run time, as winit loads the display libraries,
