@@ -57,6 +57,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+# A headless window for the interface tests.
+i-slint-backend-testing = { version = "=1.15.1", default-features = false }
+
 [build-dependencies]
 slint-build = "=1.15.1"
 
