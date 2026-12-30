@@ -341,7 +341,7 @@ impl Udf {
 
     /// Read a (Extended) File Entry and the location of its data.
     fn file_entry(&self, file: &mut File, block: u32) -> io::Result<Option<UdfEntry>> {
-        let mut entry = vec![0u8; SECTOR as usize];
+        let mut entry = [0u8; SECTOR as usize];
         let entry_offset = self.block_offset(block);
         if !read_at(file, entry_offset, &mut entry)? {
             return Ok(None);
@@ -416,7 +416,7 @@ impl Udf {
         }))
     }
 
-    fn read_directory(&self, file: &mut File, entry: &UdfEntry) -> io::Result<Option<Vec<u8>>> {
+    fn read_directory(file: &mut File, entry: UdfEntry) -> io::Result<Option<Vec<u8>>> {
         if entry.size > MAX_DIRECTORY_BYTES {
             return Ok(None);
         }
@@ -424,14 +424,10 @@ impl Udf {
             path: String::new(),
             size: entry.size,
             is_dir: false,
-            extents: entry.extents.clone(),
+            extents: entry.extents,
         };
-        let mut out = Vec::with_capacity(entry.size as usize);
-        let mut buffer = vec![0u8; 64 * 1024];
-        match copy_file(file, &listed, &mut buffer, |chunk| {
-            out.extend_from_slice(chunk);
-            Ok(())
-        }) {
+        let mut out = vec![0; listed.size as usize];
+        match read_exact_at(file, &listed, 0, &mut out) {
             Ok(()) => Ok(Some(out)),
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
             Err(e) => Err(e),
@@ -451,7 +447,7 @@ impl Udf {
             let Some(entry) = self.file_entry(file, block)?.filter(|entry| entry.is_dir) else {
                 return Ok(None);
             };
-            let Some(directory) = self.read_directory(file, &entry)? else {
+            let Some(directory) = Self::read_directory(file, entry)? else {
                 return Ok(None);
             };
             let mut at = 0usize;
@@ -977,6 +973,37 @@ mod tests {
             Some("sources/install.wim")
         );
         assert!(listing.find("efi/boot").is_some_and(|e| e.is_dir));
+    }
+
+    #[test]
+    fn udf_directory_handles_fragmented_sparse_and_truncated_data() {
+        let path = std::env::temp_dir().join(format!("rufust-udf-dir-{}", std::process::id()));
+        let mut file = File::create_new(&path).expect("new fixture");
+        file.write_all(b"abcd").expect("write fixture");
+        let directory = |size| UdfEntry {
+            is_dir: true,
+            size,
+            extents: vec![
+                Extent {
+                    offset: Some(2),
+                    len: 2,
+                },
+                Extent {
+                    offset: None,
+                    len: 2,
+                },
+                Extent {
+                    offset: Some(0),
+                    len: 8,
+                },
+            ],
+        };
+        let mut read = |size| Udf::read_directory(&mut file, directory(size)).expect("read");
+        assert_eq!(read(7).as_deref(), Some(&b"cd\0\0abc"[..]));
+        assert_eq!(read(9), None);
+        assert_eq!(read(MAX_DIRECTORY_BYTES + 1), None);
+        drop(file);
+        std::fs::remove_file(path).expect("remove fixture");
     }
 
     #[test]
