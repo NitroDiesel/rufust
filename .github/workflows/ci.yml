@@ -32,11 +32,11 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
       - name: Virtual disk provider integration
-        run: cargo test -p rufust-helper providers_roundtrip --locked -- --ignored
+        run: bash scripts/ci/run-ignored.sh virtual_disk::tests::providers_roundtrip_bound_sources_and_reject_oversized_targets
       - name: FreeDOS on a dosfstools-formatted disk image
-        run: cargo test -p rufust-helper helper_installs_freedos --locked -- --ignored
+        run: bash scripts/ci/run-ignored.sh tests::helper_installs_freedos_on_a_formatted_partition
       - name: Unprivileged desktop image inspection
-        run: cargo test -p rufust desktop_virtual_preview --locked -- --ignored
+        run: bash scripts/ci/run-ignored.sh image_inspection::tests::desktop_virtual_preview_reports_capacity_without_changing_source
       - name: Protected source integration (regular files only)
         shell: bash
         run: |
