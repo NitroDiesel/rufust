@@ -5,8 +5,15 @@ on:
     branches: [master, main]
   pull_request:
 
+# Only fresh revisions of the same PR compete. Keep reruns and pushes independent.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
 env:
   CARGO_TERM_COLOR: always
+  # Disposable runners never edit sources between Cargo commands.
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   quality:
@@ -78,7 +85,7 @@ jobs:
           dbus-run-session bash scripts/ci/desktop-render.sh
           target/release/rufust target/ui-validation/laptop laptop
       - name: Save light and dark desktop frames
-        if: always()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: linux-desktop-frames
@@ -144,6 +151,7 @@ jobs:
           docker run --rm
           -v "$PWD:/src"
           -w /src
+          -e CARGO_INCREMENTAL
           -e CARGO_TARGET_DIR=/tmp/rufust-target
           "${{ matrix.image }}"
           bash "${{ matrix.script }}"

@@ -15,6 +15,11 @@ on:
     tags:
       - "v*"
 
+# Never let a PR or another release cancel publication.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
 permissions:
   contents: read
 
@@ -37,7 +42,10 @@ jobs:
             libfontconfig1-dev libfreetype-dev libxkbcommon-dev \
             libwayland-dev libx11-dev libxcb1-dev
       - name: Prime the locked Cargo cache
-        run: cargo fetch --locked
+        run: |
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          test -n "$host"
+          cargo fetch --locked --target "$host"
       - name: Build Debian installer
         run: |
           ln -s packaging/debian debian

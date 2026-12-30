@@ -10,6 +10,10 @@ on:
     - cron: '17 4 * * 1'
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
 permissions:
   contents: read
 
@@ -17,11 +21,32 @@ jobs:
   audit:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      AUDIT_VERSION: "0.23.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      # Reuse only the tool. Always check the current lockfile and advisory database.
+      - name: Restore cargo-audit
+        id: audit-tool
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/audit/bin/cargo-audit
+          key: cargo-audit-ubuntu-24.04-${{ runner.arch }}-${{ env.AUDIT_VERSION }}
+      - name: Build cargo-audit
+        if: steps.audit-tool.outputs.cache-hit != 'true'
+        run: cargo +stable install cargo-audit --version "$AUDIT_VERSION" --locked --root "$RUNNER_TEMP/audit"
       - name: Check the locked dependency graph against RustSec
         run: |
-          cargo +stable install cargo-audit --version 0.23.0 --locked
+          export PATH="$RUNNER_TEMP/audit/bin:$PATH"
           cargo +stable audit --deny unsound --deny yanked
+      - name: Cache the tool from the default branch
+        if: >-
+          steps.audit-tool.outputs.cache-hit != 'true' &&
+          github.event_name != 'pull_request' &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/audit/bin/cargo-audit
+          key: ${{ steps.audit-tool.outputs.cache-primary-key }}
