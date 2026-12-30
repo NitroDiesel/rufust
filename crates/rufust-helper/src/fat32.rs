@@ -286,7 +286,10 @@ mod tests {
     fn writes_a_mountable_layout() {
         let size = 40 * MIB;
         let layout = plan(size, 512, Some(512)).expect("layout");
-        let mut disk = vec![0xEEu8; size as usize];
+        // Keep the full volume geometry, but back only the system area and
+        // one guard sector. Any write beyond that will fail the slice check.
+        let end = (layout.system_sectors() * 512) as usize;
+        let mut disk = vec![0xEEu8; end + 512];
         write(
             &layout,
             2048,
@@ -297,6 +300,7 @@ mod tests {
                 assert_eq!(offset % 512, 0);
                 assert_eq!(bytes.len() % 512, 0);
                 let at = offset as usize;
+                assert!(at + bytes.len() <= end);
                 disk[at..at + bytes.len()].copy_from_slice(bytes);
                 Ok(())
             },
@@ -329,9 +333,8 @@ mod tests {
         }
         // The root directory cluster is empty, and nothing past it was touched.
         let root = (layout.system_sectors() - u64::from(layout.sectors_per_cluster)) * 512;
-        let end = layout.system_sectors() * 512;
-        assert!(disk[root as usize..end as usize].iter().all(|b| *b == 0));
-        assert_eq!(disk[end as usize], 0xEE);
+        assert!(disk[root as usize..end].iter().all(|b| *b == 0));
+        assert_eq!(disk[end..], [0xEE; 512]);
     }
 
     #[test]
