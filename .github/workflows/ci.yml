@@ -9,7 +9,31 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.pr.outputs.docs_only }}
+      packages: ${{ steps.pr.outputs.packages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # This checks BUILDING.md, CAPABILITIES.md and PROJECT_CONTEXT.md too.
+      - name: Version consistency
+        run: scripts/version.sh check
+      - name: Select PR builds
+        id: pr
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash scripts/ci/pr-scope.sh "$BASE" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
   quality:
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -25,8 +49,6 @@ jobs:
             xvfb xauth xdotool x11-utils imagemagick libgl1-mesa-dri \
             libxkbcommon-x11-0 libxcursor1 libx11-xcb1 libxi6 \
             libwayland-client0 libwayland-egl1 libgl1 libegl1 btrfs-progs strace
-      - name: Version consistency
-        run: scripts/version.sh check
       - name: Format
         run: cargo fmt --all -- --check
       - name: Test
@@ -93,6 +115,8 @@ jobs:
         run: target/release/rufust-helper --dry-run /dev/null
 
   windows:
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
     name: Windows
     runs-on: windows-2022
     timeout-minutes: 60
@@ -121,6 +145,8 @@ jobs:
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\vhd-tests.ps1
 
   distro-builds:
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -140,8 +166,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Build in distribution container
+        # The Debian installer builds on Ubuntu, so keep the Bookworm build.
+        env:
+          RUFUST_SKIP_RELEASE_BUILD: ${{ needs.scope.outputs.packages == 'true' && (matrix.distro == 'Fedora' || matrix.distro == 'Arch') }}
         run: >-
           docker run --rm
+          -e RUFUST_SKIP_RELEASE_BUILD
           -v "$PWD:/src"
           -w /src
           -e CARGO_TARGET_DIR=/tmp/rufust-target

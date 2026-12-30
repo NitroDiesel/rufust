@@ -122,6 +122,22 @@ desktop_virtual_preview --locked -- --ignored`. See
 [`VIRTUAL_DISKS.md`](VIRTUAL_DISKS.md) for remaining boot and physical-media
 gates.
 
+## Pull request checks
+
+CI checks the release version before it selects builds. A PR confined to
+root Markdown files and `docs/` stops there. Keep Markdown inside crates
+in the test matrix because the boot tests read asset provenance files.
+
+For small PRs that add or modify package inputs, the Fedora and Arch
+installer jobs build the release binaries. Their CI containers still run
+the workspace and provider tests. Debian CI also builds the release on
+Bookworm because the Debian installer job runs on Ubuntu. Pushes to
+`main` and `master` keep all three workspace release builds.
+
+Keep the package paths in `scripts/ci/pr-scope.sh` within the PR triggers
+in `.github/workflows/release.yml`. To inspect a change locally, run
+`bash scripts/ci/pr-scope.sh origin/main HEAD`. No output means full CI.
+
 ## Packaging metadata
 
 The `packaging/` directory contains integration metadata and starter recipes:
