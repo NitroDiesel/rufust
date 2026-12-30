@@ -8,6 +8,13 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+# Share the generated window across the desktop and its two previews. The
+# headless window tests live in the binary alongside the application state.
+[lib]
+name = "rufust_ui"
+test = false
+doctest = false
+
 [[bin]]
 name = "rufust"
 path = "src/main.rs"

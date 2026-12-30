@@ -6,15 +6,11 @@
 #[allow(dead_code)]
 #[path = "../src/wue.rs"]
 mod wue;
-mod generated_ui {
-    #![allow(clippy::todo, clippy::unwrap_used)]
-    slint::include_modules!();
-}
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use generated_ui::{AppWindow, WueRow};
 use rufust_image::windows::{WindowsEdition, WindowsImage};
+use rufust_ui::{AppWindow, WueRow};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use wue::WueOption;
 

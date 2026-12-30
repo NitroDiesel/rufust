@@ -32,6 +32,7 @@ use helper_client::{RunningHelper, WorkerMessage};
 use hotplug::BlockDeviceWatcher;
 use rufust_core::plan::BadBlockPasses;
 use rufust_helper_protocol::{HelperEvent, HelperResult};
+use rufust_ui::{AppWindow, ConfirmParagraph, WueRow};
 use settings::ThemePreference;
 use shortcuts::Shortcut;
 use slint::{
@@ -46,12 +47,6 @@ type InspectionResult = (
     u64,
     Result<rufust_image::ImageReport, rufust_image::ImageError>,
 );
-
-mod generated_ui {
-    #![allow(clippy::todo, clippy::unwrap_used)]
-    slint::include_modules!();
-}
-use generated_ui::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
