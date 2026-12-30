@@ -2661,7 +2661,10 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("rufust-labels-{}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("scratch directory");
         let backing = directory.join("volume.img");
-        std::fs::write(&backing, vec![0u8; 64 * 1024 * 1024]).expect("backing file");
+        File::create_new(&backing)
+            .expect("create backing file")
+            .set_len(64 * 1024 * 1024)
+            .expect("size backing file");
         let attached = Command::new(losetup)
             .args(["--find", "--show", "--"])
             .arg(&backing)
