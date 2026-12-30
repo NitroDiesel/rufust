@@ -59,9 +59,15 @@ function Invoke-Step([string] $step, [scriptblock] $action) {
         if ($process.HasExited) { Stop-WithCrash $step }
         throw
     }
-    Start-Sleep -Milliseconds 700
     if ($process.HasExited) { Stop-WithCrash $step }
     return ,$result
+}
+
+# Give a posted action a short turn before walking the changing tree.
+# Keep the longer delay for retries when the expected controls aren't ready.
+function Wait-ForTreeUpdate([string] $step, [int] $attempt) {
+    $delay = if ($attempt -eq 0) { 100 } else { 700 }
+    if ($process.WaitForExit($delay)) { Stop-WithCrash $step }
 }
 
 function Get-Nodes($root) {
@@ -142,6 +148,7 @@ function Select-Option($window, [string] $name, [string[]] $options, [string] $c
                     ([System.Windows.Automation.InvokePattern]::Pattern) $name).Invoke()
             } | Out-Null
         }
+        Wait-ForTreeUpdate "open $name" $attempt
         $items = @(Invoke-Step "read $name" { Read-Tree $window "with $name list" } | ForEach-Object { $_ } |
             Where-Object { $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::ListItem })
     }
@@ -153,6 +160,7 @@ function Select-Option($window, [string] $name, [string[]] $options, [string] $c
     } | Out-Null
     $left = 1
     for ($attempt = 0; $attempt -lt 20 -and $left -ne 0; $attempt++) {
+        Wait-ForTreeUpdate "choose $choice" $attempt
         $nodes = Invoke-Step "read after $name" { Read-Tree $window "after $name = $choice" }
         $left = @($nodes | Where-Object {
             $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::ListItem
@@ -221,6 +229,7 @@ try {
         Invoke-Step "open $label" { Invoke-Button $window $open } | Out-Null
         $opened = $false
         for ($attempt = 0; $attempt -lt 20 -and -not $opened; $attempt++) {
+            Wait-ForTreeUpdate "open $label" $attempt
             $nodes = Invoke-Step "read $label" { Read-Tree $window "with $label" }
             $opened = Test-Control $nodes $type $mark
         }
@@ -229,6 +238,7 @@ try {
         Invoke-Step "close $label" { Invoke-Button $window $close } | Out-Null
         $closed = $false
         for ($attempt = 0; $attempt -lt 20 -and -not $closed; $attempt++) {
+            Wait-ForTreeUpdate "close $label" $attempt
             $nodes = Invoke-Step "read after $label" { Read-Tree $window "after $label" }
             $closed = -not (Test-Control $nodes $type $mark)
         }
@@ -237,6 +247,8 @@ try {
 
     $themes = @('System', 'Light', 'Dark')
     foreach ($theme in 'Light', 'Dark', 'System') { Select-Option $window 'Theme' $themes $theme }
+    # Still catch a delayed crash after the last successful tree read.
+    if ($process.WaitForExit(700)) { Stop-WithCrash 'final tree read' }
     Write-Host 'accessibility tree stayed consistent through every dialog and list'
 } finally {
     if (-not $process.HasExited) { $process.Kill() }
