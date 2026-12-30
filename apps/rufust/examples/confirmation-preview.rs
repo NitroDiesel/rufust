@@ -4,10 +4,7 @@
 #[allow(dead_code)]
 #[path = "../src/confirmation.rs"]
 mod confirmation;
-mod generated_ui {
-    #![allow(clippy::todo, clippy::unwrap_used)]
-    slint::include_modules!();
-}
+use rufust_ui::{AppWindow, ConfirmParagraph};
 use slint::ComponentHandle;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -29,7 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .build()?;
     slint::platform::set_platform(Box::new(backend))?;
-    let ui = generated_ui::AppWindow::new()?;
+    let ui = AppWindow::new()?;
     ui.set_fit_height(height as f32);
     let action = if std::env::args().any(|arg| arg == "--format") {
         "Format device"
@@ -71,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_dark_mode(std::env::var("RUFUST_THEME").as_deref() == Ok("dark"));
     ui.set_confirm_title(action.into());
     let body: Vec<_> = confirmation::paragraphs(&body)
-        .map(|(text, has_path)| generated_ui::ConfirmParagraph {
+        .map(|(text, has_path)| ConfirmParagraph {
             text: text.into(),
             has_path,
         })
