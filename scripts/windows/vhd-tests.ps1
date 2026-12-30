@@ -48,18 +48,25 @@ function Mount-TestDisk([string] $path, [int] $megabytes) {
     throw "Windows did not report a disk number for $path"
 }
 
+# The pipe tests launch this worker. Fail before attaching either disk if
+# the current source cannot be built.
 try {
+    cargo build -p rufust-helper --locked
+    if ($LASTEXITCODE -ne 0) {
+        throw 'could not build the worker for the virtual disk tests'
+    }
     $env:RUFUST_TEST_DISK = Mount-TestDisk $small 2048
     $env:RUFUST_TEST_LARGE_DISK = Mount-TestDisk $large 40960
     Invoke-DiskPart @("create vdisk file=`"$source`" maximum=16 type=fixed")
     $env:RUFUST_TEST_VHD_SOURCE = $source
     Write-Host "Testing on disk $env:RUFUST_TEST_DISK and large disk $env:RUFUST_TEST_LARGE_DISK"
-    cargo build -p rufust-helper --locked
-    cargo test -p rufust-helper --locked windows::vhd_tests -- --ignored --test-threads=1
+    # Match CI's workspace feature set so Cargo reuses the test binaries.
+    # Keep the engine tests and desktop tests in separate, serial phases.
+    cargo test --workspace --locked --lib --bins -- windows::vhd_tests --ignored --test-threads=1
     if ($LASTEXITCODE -ne 0) {
         throw 'virtual disk tests failed'
     }
-    cargo test -p rufust --locked -- --ignored --test-threads=1 helper_client::windows::tests image_inspection::windows_tests
+    cargo test --workspace --locked --lib --bins -- --ignored --test-threads=1 helper_client::windows::tests image_inspection::windows_tests
     if ($LASTEXITCODE -ne 0) {
         throw 'worker pipe tests failed'
     }
