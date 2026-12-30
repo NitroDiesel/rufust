@@ -148,8 +148,11 @@ mod tests {
             .expect("start watcher");
 
         fs::create_dir_all(root.join("sdb")).expect("add device fixture");
+        // This tests delivery and shutdown. Leave room for a slow directory
+        // scan or a descheduled worker during concurrent builds. A successful
+        // receive returns immediately, independent of the watchdog.
         receiver
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(5))
             .expect("receive device change");
 
         drop(watcher);
