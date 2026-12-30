@@ -17,6 +17,26 @@ cargo test
 cargo run
 ```
 
+### Working with limited disk space or memory
+
+Development and test builds keep line numbers for backtraces. To inspect
+local variables and types in a debugger, enable full debug information for
+that build with `cargo build --config profile.dev.debug=2` or
+`cargo test --config profile.dev.debug=2`. Switching debug levels rebuilds
+affected crates. Release settings are unchanged.
+
+During iteration, test the package you changed. For example,
+`cargo test --locked -p rufust-image --lib` skips the desktop build.
+Use `cargo test --locked -p rufust --bin rufust ui_tests` for the headless
+window tests without linking the previews. Run the full workspace checks
+before submitting.
+
+Keep one target directory per active checkout and reuse it across edits.
+On a constrained machine, run full checks one at a time. Limit concurrent
+compiler processes with `-j 2` if memory is tight. For a disposable build,
+set `CARGO_INCREMENTAL=0` to avoid writing an incremental cache. Leave it
+enabled for repeated edits.
+
 After changing dependencies, run `cargo +stable audit --deny unsound --deny yanked`
 with cargo-audit 0.23.0. The dependency workflow checks lockfile and manifest
 pull requests and runs weekly. Review maintenance warnings separately.
