@@ -8,15 +8,46 @@
 # "Changes in" section of docs/CAPABILITIES.md, and the baseline and release
 # notes. `check` then names any that are still missing.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+script_dir=${0%/*}
+[[ "$script_dir" != "$0" ]] || script_dir=.
+cd "$script_dir/.."
 
 current() {
-  sed -n 's/^version = "\([0-9][0-9.]*\)"\r\{0,1\}$/\1/p' Cargo.toml | head -n 1
+  local line pattern='^version = "([0-9][0-9.]*)"$'
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ ${line%$'\r'} =~ $pattern ]]; then
+      echo "${BASH_REMATCH[1]}"
+      return
+    fi
+  done < Cargo.toml
 }
 
-# file|extended regex that must match, with @V@ standing for the version.
-entries() {
-  cat <<'LIST'
+check() {
+  local version
+  version="$(current)"
+  [ -n "$version" ] || { echo "no workspace version in Cargo.toml" >&2; exit 1; }
+  # One awk process for every rule. The optional third column limits a
+  # match to the first line that fits it (the newest changelog entry).
+  awk -F '[|]' -v version="$version" '
+    BEGIN { gsub(/[.]/, "[.]", version) }
+    {
+      file = $1
+      pattern = $2
+      gsub(/@V@/, version, pattern)
+      found = 0
+      while ((getline line < file) > 0) {
+        if ($3 != "" && line !~ $3) continue
+        found = (line ~ pattern)
+        if (found || $3 != "") break
+      }
+      close(file)
+      if (!found) {
+        print file ": expected " pattern ($3 != "" ? " in newest entry" : "")
+        failed = 1
+      }
+    }
+    END { if (failed) exit 1 }
+  ' >&2 <<'LIST' || return 1
 apps/rufust/ui/appwindow.slint|app-version: "@V@"
 .github/workflows/release.yml|PACKAGE_VERSION: @V@
 packaging/arch/PKGBUILD|^pkgver=@V@
@@ -25,32 +56,12 @@ packaging/windows/rufust.iss|/DVersion=@V@
 docs/BUILDING.md|/DVersion=@V@
 docs/BUILDING.md|rufust\.AppImage @V@ 
 packaging/rpm/rufust.spec|^\* .* - @V@-1
-packaging/debian/changelog|^rufust \(@V@-1\)
-packaging/metainfo/io.github.nitrodiesel.rufust.metainfo.xml|<release version="@V@"
+packaging/debian/changelog|^rufust \(@V@-1\)|^
+packaging/metainfo/io.github.nitrodiesel.rufust.metainfo.xml|<release version="@V@"|<release version=
 docs/CAPABILITIES.md|^## Changes in @V@
 docs/PROJECT_CONTEXT.md|^## Current baseline: @V@
 .github/workflows/release.yml|## What's new in @V@
 LIST
-}
-
-check() {
-  local version failed=0 file pattern
-  version="$(current)"
-  [ -n "$version" ] || { echo "no workspace version in Cargo.toml" >&2; exit 1; }
-  while IFS='|' read -r file pattern; do
-    pattern="${pattern//@V@/${version//./\.}}"
-    if ! grep -Eq -- "$pattern" "$file"; then
-      echo "$file: nothing matches '$pattern'" >&2
-      failed=1
-    fi
-  done < <(entries)
-  # The newest changelog entries must be this version, not just mention it.
-  head -n 1 packaging/debian/changelog | grep -q "($version-1)" ||
-    { echo "packaging/debian/changelog: newest entry is not $version-1" >&2; failed=1; }
-  grep -m 1 '<release version=' packaging/metainfo/io.github.nitrodiesel.rufust.metainfo.xml |
-    grep -q "\"$version\"" ||
-    { echo "metainfo: newest release is not $version" >&2; failed=1; }
-  [ "$failed" -eq 0 ] || exit 1
   echo "version $version is consistent"
 }
 
