@@ -273,22 +273,31 @@ jobs:
           packaging/appimage/verify-appimage.sh \
             "$appimage" "$PACKAGE_VERSION" 2.28
 
-          set +e
+          # Observe the GUI for the full eight seconds while the containers
+          # check the same read-only artifact. Join it even on loader failure.
           timeout 8s xvfb-run -a env APPIMAGE_EXTRACT_AND_RUN=1 \
-            "$appimage" >/tmp/rufust-appimage-gui.log 2>&1
-          status=$?
-          set -e
-          if [ "$status" -ne 124 ]; then
-            cat /tmp/rufust-appimage-gui.log
-            exit "$status"
-          fi
+            "$appimage" >"$RUNNER_TEMP/rufust-appimage-gui.log" 2>&1 &
+          gui=$!
 
+          loader_status=0
           for image in debian:11-slim fedora:42 archlinux:base; do
-            docker pull "$image"
-            docker run --rm -v "$PWD/dist:/artifacts:ro" "$image" \
-              "/artifacts/rufust-${PACKAGE_VERSION}-x86_64.AppImage" \
-              --appimage-extract-and-run --version
+            if ! docker pull "$image" ||
+               ! docker run --rm -v "$PWD/dist:/artifacts:ro" "$image" \
+                 "/artifacts/rufust-${PACKAGE_VERSION}-x86_64.AppImage" \
+                 --appimage-extract-and-run --version; then
+              loader_status=1
+              break
+            fi
           done
+
+          gui_status=0
+          wait "$gui" || gui_status=$?
+          if [ "$gui_status" -ne 124 ]; then
+            cat "$RUNNER_TEMP/rufust-appimage-gui.log"
+            echo "AppImage exited before the smoke timeout (status $gui_status)" >&2
+            exit 1
+          fi
+          exit "$loader_status"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: installer-appimage
